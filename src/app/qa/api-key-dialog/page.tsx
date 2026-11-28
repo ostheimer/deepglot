@@ -6,9 +6,8 @@ import { CreateApiKeyDialog } from "@/components/projekte/create-api-key-dialog"
 /**
  * QA-only harness page. Renders the "create API key" dialog in isolation so
  * it can be exercised by Playwright without a database or authenticated
- * session. Gated behind the same flag as the test-login button (dev /
- * preview / DEEPGLOT_ENABLE_TEST_LOGIN=true) so it never ships reachable in
- * production.
+ * session. Gated behind the same flag as the test-login button
+ * (DEEPGLOT_ENABLE_TEST_LOGIN=true) so it never ships reachable in production.
  */
 export default function ApiKeyDialogQaPage() {
   if (!isTestLoginEnabled()) {
