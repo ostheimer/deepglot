@@ -1,21 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import {
-  getTestLoginConfig,
-  isTestLoginEnabled,
-} from "@/lib/test-login-config";
+import * as testLoginConfig from "@/lib/test-login-config";
 
-test("enables test login automatically in development", () => {
-  assert.equal(isTestLoginEnabled({ NODE_ENV: "development" }), true);
-});
-
-test("enables test login automatically on preview deployments", () => {
-  assert.equal(
-    isTestLoginEnabled({ NODE_ENV: "production", VERCEL_ENV: "preview" }),
-    true
-  );
-});
+const { getTestLoginConfig, isTestLoginEnabled } = testLoginConfig;
+const isTestLoginAccountBlocked = (
+  email: string,
+  env: Record<string, string | undefined>
+): boolean => {
+  const fn = (testLoginConfig as Record<string, unknown>).isTestLoginAccountBlocked;
+  assert.equal(typeof fn, "function", "isTestLoginAccountBlocked must be exported");
+  return (fn as (e: string, v: Record<string, string | undefined>) => boolean)(email, env);
+};
 
 test("disables test login automatically on production", () => {
   assert.equal(
@@ -67,4 +63,44 @@ test("accepts explicit test login overrides", () => {
   assert.equal(config.email, "qa@example.com");
   assert.equal(config.name, "QA User");
   assert.equal(config.projectDomain, "preview.example.com");
+});
+
+test("keeps test login off unless explicitly enabled", () => {
+  assert.equal(isTestLoginEnabled({ NODE_ENV: "development" }), false);
+  assert.equal(
+    isTestLoginEnabled({ NODE_ENV: "production", VERCEL_ENV: "preview" }),
+    false
+  );
+  assert.equal(isTestLoginEnabled({}), false);
+  assert.equal(
+    isTestLoginEnabled({ NODE_ENV: "development", DEEPGLOT_ENABLE_TEST_LOGIN: "true" }),
+    true
+  );
+});
+
+test("has no built-in test login password", () => {
+  assert.equal(getTestLoginConfig({ NODE_ENV: "development" }).password, null);
+  assert.equal(
+    getTestLoginConfig({ TEST_LOGIN_PASSWORD: "  configured-value  " }).password,
+    "configured-value"
+  );
+});
+
+test("blocks password sign-in for the test account while test login is off", () => {
+  assert.equal(
+    isTestLoginAccountBlocked("preview@deepglot.local", { VERCEL_ENV: "production" }),
+    true
+  );
+  assert.equal(
+    isTestLoginAccountBlocked("PREVIEW@deepglot.local ", { VERCEL_ENV: "production" }),
+    true
+  );
+  assert.equal(
+    isTestLoginAccountBlocked("preview@deepglot.local", { DEEPGLOT_ENABLE_TEST_LOGIN: "true" }),
+    false
+  );
+  assert.equal(
+    isTestLoginAccountBlocked("customer@example.com", { VERCEL_ENV: "production" }),
+    false
+  );
 });

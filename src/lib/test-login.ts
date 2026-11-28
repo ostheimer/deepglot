@@ -392,7 +392,8 @@ export async function ensureTestLoginUser() {
   }
 
   const config = getTestLoginConfig();
-  const hashedPassword = await bcrypt.hash(config.password, 12);
+  // Without TEST_LOGIN_PASSWORD the account has no password and only the one-click test login works.
+  const hashedPassword = config.password ? await bcrypt.hash(config.password, 12) : null;
   const existingUser = await db.user.findUnique({
     where: { email: config.email },
   });

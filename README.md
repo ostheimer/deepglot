@@ -622,12 +622,11 @@ The canonical language list lives in `src/lib/supported-languages.ts` and is the
 
 ## Test login and demo workspace
 
-The app now includes an instant test login for local work and Preview deployments:
+The app includes an instant test login for local work and Preview deployments:
 
-- enabled automatically in local development
-- enabled automatically on Vercel Preview
-- disabled by default on Production
-- optionally overrideable via `DEEPGLOT_ENABLE_TEST_LOGIN=true|false`
+- disabled by default everywhere; enable it with `DEEPGLOT_ENABLE_TEST_LOGIN=true`
+- no built-in password: set `TEST_LOGIN_PASSWORD` only if the test account should also sign in with a password
+- while the test login is disabled, the test account cannot sign in with a password
 
 On the first test login, the app automatically provisions a shared test user, a test workspace, and a demo project with sample data for the dashboard, activity feed, page views, and project subpages.
 
