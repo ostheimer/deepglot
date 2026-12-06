@@ -20,3 +20,19 @@ test("documented production apply dispatch carries the reviewed plan digest", ()
   const readme = readFileSync("README.md", "utf8");
   assert.match(readme, /-f apply=true -f schema_sha=<printed commit> -f target_schema=current -f plan_digest=<printed digest>/);
 });
+
+test("a preview plan digest cannot be used to apply to production", () => {
+  const schema = Buffer.from("model A { id String }");
+  const sql = Buffer.from("CREATE TABLE a (id TEXT);");
+  const preview = schemaPlanAttestation("current@preview", schema, sql);
+  assert.notEqual(preview, schemaPlanAttestation("current", schema, sql));
+  assert.throws(() => verifySchemaPlanAttestation(true, preview, "current", schema, sql));
+  assert.equal(verifySchemaPlanAttestation(true, preview, "current@preview", schema, sql), preview);
+});
+
+test("schema-push workflow keeps production protected and targets preview separately", () => {
+  const wf = readFileSync(".github/workflows/schema-push.yml", "utf8");
+  assert.match(wf, /environment: \$\{\{ inputs\.target == 'production' && 'Production' \|\| 'Preview' \}\}/);
+  assert.match(wf, /GITHUB_REF" != "refs\/heads\/main"/);
+  assert.match(wf, /check-schema-plan-safety/);
+});

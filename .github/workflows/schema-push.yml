@@ -1,7 +1,16 @@
 name: Schema push (production)
 
 # Applies main's prisma/schema.prisma to the database configured in Vercel's
-# Production environment. Only merged, reviewed schema is ever applied.
+# Production environment (target=production, default) or Preview environment
+# (target=preview, the Neon `preview` branch used by Preview and Development
+# builds). Only merged, reviewed schema is ever applied.
+#
+# target=production runs in the GitHub environment `Production` (restricted to
+# main, holds the production Vercel token). target=preview runs in the
+# unprotected GitHub environment `Preview`, which has no secrets of its own and
+# therefore uses the repository-level VERCEL_TOKEN; it never receives the
+# Production environment's token. Both targets require the workflow to be
+# dispatched from main and use the same destructive-SQL guard and digest check.
 #
 #   1. Dispatch with apply=false: computes the SQL plan (schema-plan.sql) with
 #      `prisma migrate diff`, prints it, and warns if it contains destructive
@@ -41,20 +50,27 @@ on:
         description: "For apply=true: the reviewed target/schema/SQL digest printed by the plan run."
         type: string
         default: ""
+      target:
+        description: "Database to plan/apply against: the Vercel Production or Preview environment."
+        type: choice
+        default: "production"
+        options:
+          - production
+          - preview
 
 permissions:
   contents: read
 
 concurrency:
-  group: schema-push-production
+  group: schema-push-${{ inputs.target }}
   cancel-in-progress: false
 
 jobs:
   schema:
-    name: ${{ inputs.apply && 'Apply' || 'Plan' }}
+    name: ${{ inputs.apply && 'Apply' || 'Plan' }} (${{ inputs.target }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    environment: Production
+    environment: ${{ inputs.target == 'production' && 'Production' || 'Preview' }}
     env:
       NEXT_TELEMETRY_DISABLED: "1"
       VERCEL_ORG_ID: ${{ vars.VERCEL_ORG_ID }}
@@ -63,7 +79,15 @@ jobs:
       SCHEMA_SHA: ${{ inputs.schema_sha }}
       TARGET_SCHEMA_CHOICE: ${{ inputs.target_schema }}
       PLAN_DIGEST: ${{ inputs.plan_digest }}
+      DB_TARGET: ${{ inputs.target }}
     steps:
+      - name: Require dispatch from main
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/main" ]; then
+            echo "::error::Dispatch this workflow from main (got $GITHUB_REF)."
+            exit 1
+          fi
+
       - name: Check out main
         uses: actions/checkout@v4
         with:
@@ -84,6 +108,15 @@ jobs:
           esac
           echo "::notice title=Schema source::$target_schema from reviewed main commit $head"
           echo "TARGET_SCHEMA=$target_schema" >> "$GITHUB_ENV"
+          # Production keeps the historical digest input ("current"); preview
+          # is bound separately so a digest never transfers between targets.
+          if [ "$DB_TARGET" = "production" ]; then
+            echo "ATTESTATION_TARGET=$TARGET_SCHEMA_CHOICE" >> "$GITHUB_ENV"
+          elif [ "$DB_TARGET" = "preview" ]; then
+            echo "ATTESTATION_TARGET=$TARGET_SCHEMA_CHOICE@preview" >> "$GITHUB_ENV"
+          else
+            echo "::error::Unknown database target."; exit 1
+          fi
           sha256sum "$target_schema"
 
       - name: Set up Node.js
@@ -95,7 +128,7 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Read production database URL from Vercel
+      - name: Read database URL from Vercel (${{ inputs.target }} scope)
         env:
           VERCEL_TOKEN: ${{ secrets.VERCEL_TOKEN }}
         run: |
@@ -117,10 +150,13 @@ jobs:
               const listRes = await fetch(listUrl, { headers: authHeaders });
               if (!listRes.ok) throw await vercelError(listRes, "project env list");
               const { envs } = await listRes.json();
-              const pick = (key) => envs.find((e) => e.key === key && e.target.includes("production"));
+              const scope = process.env.DB_TARGET; // "production" | "preview"
+              // Preview: entries bound to a single git branch are ignored, only
+              // the scope-wide value is the shared preview database.
+              const pick = (key) => envs.find((e) => e.key === key && e.target.includes(scope) && (scope === "production" || !e.gitBranch));
               // Same precedence as prisma.config.ts and src/lib/database-url.ts.
               const entry = pick("DEEPGLOT_DATABASE_URL") || pick("DATABASE_URL");
-              if (!entry) throw new Error("Neither DEEPGLOT_DATABASE_URL nor DATABASE_URL is present in the Vercel Production scope");
+              if (!entry) throw new Error(`Neither DEEPGLOT_DATABASE_URL nor DATABASE_URL is present in the Vercel ${scope} scope`);
 
               if (entry.type === "sensitive") {
                 throw new Error(`${entry.key} is a Vercel "sensitive" environment variable; its value cannot be read back via the API. Provide it another way (e.g. a GitHub Actions secret).`);
