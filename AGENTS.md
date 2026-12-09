@@ -4,6 +4,12 @@ Deepglot is a website translation SaaS (Next.js dashboard and API) with a WordPr
 its main client. Setup and product documentation are in `README.md`; operations in
 `OPERATIONS.md`; self-hosting in `SELFHOSTING.md`; plugin code in `wordpress-plugin/deepglot/`.
 
+## Program for this project
+
+This project runs in **Codex**: the PM chat and all work chats live there. No work on this project is
+started from Claude Code. Overlaps with other projects are coordinated through a GitHub issue.
+(Owner's decision, 2026-12-09)
+
 ## Stack
 
 - Next.js 16 App Router (TypeScript, Tailwind CSS, shadcn/ui)
