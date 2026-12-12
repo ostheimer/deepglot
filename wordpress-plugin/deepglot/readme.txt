@@ -247,7 +247,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 == Upgrade Notice ==
 
 = 0.12.18 =
-Keep WP-Cron running. Translations with a previous language generation will warm once on demand. Clear affected pages separately if a page cache already holds mixed content.
+Keep WP-Cron running. Clear affected pages separately if a page cache already holds mixed content.
 
 = 0.12.17 =
 Fixes a redirect loop on translated URLs whose slugs contain percent-encoded characters written in lowercase. After updating, clear any stale page or CDN redirect cache and verify the affected URLs.

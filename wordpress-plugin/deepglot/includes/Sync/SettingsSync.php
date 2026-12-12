@@ -411,12 +411,11 @@ class SettingsSync
             }
             $nextCursor = $id;
         }
-        $cache = new TranslationCache();
-        foreach ($batch['entries'] as $entry) {
-            $digest = (string) $entry['cacheKey'];
-            if (!$cache->deleteByDigest($digest)) return false;
+        if ($batch['entries'] !== []) {
+            $cache = new TranslationCache();
+            if (!$cache->deleteByDigests(array_column($batch['entries'], 'cacheKey'))) return false;
+            $this->purgeMediaPageCaches();
         }
-        if ($batch['entries'] !== []) $this->purgeMediaPageCaches();
         if ($nextCursor !== $cursor) {
             update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, ['identity' => $identity, 'cursor' => $nextCursor], false);
             if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== ['identity' => $identity, 'cursor' => $nextCursor]) return false;

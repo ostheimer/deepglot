@@ -25,6 +25,28 @@ class TranslationCache
     private const ENVELOPE_PREFIX = 'deepglot-cache:';
     private const ENVELOPE_VERSION = 'v1';
 
+    private const UPGRADE_OPTION = 'deepglot_epoch_upgrade_01218';
+
+    /** Only languages already in a positive epoch can have old scoped values. */
+    public static function beginEpochUpgrade(): void
+    {
+        $state = get_option(self::UPGRADE_OPTION, false);
+        if ($state === false) {
+            $epochs = (array) get_option(self::LANGUAGE_EPOCHS_OPTION, []);
+            unset($epochs['__url_cache_cursor']);
+            $epochs = array_filter($epochs, static fn($epoch) => is_numeric($epoch) && (int) $epoch > 0);
+            // Keep the one-time snapshot separate from subsequent edits.
+            add_option(self::UPGRADE_OPTION, $epochs ? [
+                'until' => time() + self::TTL, 'epochs' => $epochs,
+            ] : [], '', false);
+        } elseif ($state && ($state['until'] ?? 0) <= time()) {
+            update_option(self::UPGRADE_OPTION, [], false);
+            foreach (str_split('0123456789abcdef') as $bucket) {
+                delete_option(self::UPGRADE_OPTION . '_' . $bucket);
+            }
+        }
+    }
+
     /**
      * Returns the cached translation or null if not found.
      */
@@ -40,7 +62,21 @@ class TranslationCache
         }
 
         if ($epoch > 0) {
-            return null;
+            // Paused languages cannot warm on demand. Honor existing values
+            // until their original expiry, without extending their lifetime.
+            $upgrade = get_option(self::UPGRADE_OPTION, []);
+            $original = $sourceLang . '|' . $targetLang . '|' . $text;
+            if (($upgrade['until'] ?? 0) <= time()
+                || (int) ($upgrade['epochs'][strtolower($targetLang)] ?? 0) !== $epoch) return null;
+
+            $oldKey = self::ENVELOPE_KEY_PREFIX . sha1($original . '|' . $epoch);
+            $old = get_transient($oldKey);
+            if (!is_string($old)) return null;
+            $digest = sha1($original);
+            $edited = get_option(self::UPGRADE_OPTION . '_' . $digest[0], []);
+            if (!is_array($edited) || isset($edited[$digest])) return null;
+            $decoded = $this->decodeEnvelope($old, $oldKey);
+            return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
         }
 
         // Only a missing versioned key may fall back to the legacy plain
@@ -116,14 +152,44 @@ class TranslationCache
     /** Delete both current and legacy transients for one SaaS-provided digest. */
     public function deleteByDigest(string $digest): bool
     {
-        if (preg_match('/^[a-f0-9]{40}$/D', $digest) !== 1) {
-            return false;
+        return $this->deleteByDigests([$digest]);
+    }
+
+    /** Called under the runtime refresh lock, once per validated feed page. */
+    public function deleteByDigests(array $digests): bool
+    {
+        foreach ($digests as $digest) {
+            if (!is_string($digest) || preg_match('/^[a-f0-9]{40}$/D', $digest) !== 1) return false;
         }
-        $base = self::ENVELOPE_KEY_PREFIX . $digest;
-        foreach ([$base, $base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest] as $key) {
-            if (get_transient($key) === false) continue;
-            delete_transient($key);
-            if (get_transient($key) !== false) return false;
+        // Old epoch keys cannot be reconstructed from a digest. Block old
+        // reads durably before deletion, even if an object cache evicts the
+        // new value. Split edits by the first hex digit to avoid loading or
+        // rewriting the complete history for each read or small batch.
+        $state = get_option(self::UPGRADE_OPTION, false);
+        if ($state === false && function_exists('add_option')) {
+            self::beginEpochUpgrade();
+            $state = get_option(self::UPGRADE_OPTION, false);
+            if ($state === false) return false;
+        }
+        if (($state['until'] ?? 0) > time()) {
+            $buckets = [];
+            foreach ($digests as $digest) $buckets[$digest[0]][$digest] = true;
+            foreach ($buckets as $bucket => $edits) {
+                $option = self::UPGRADE_OPTION . '_' . $bucket;
+                $previous = get_option($option, []);
+                if (!is_array($previous)) return false;
+                $next = $previous + $edits;
+                update_option($option, $next, false);
+                if (get_option($option, false) !== $next) return false;
+            }
+        }
+        foreach (array_unique($digests) as $digest) {
+            $base = self::ENVELOPE_KEY_PREFIX . $digest;
+            foreach ([$base, $base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest] as $key) {
+                if (get_transient($key) === false) continue;
+                delete_transient($key);
+                if (get_transient($key) !== false) return false;
+            }
         }
         return true;
     }
@@ -156,7 +222,7 @@ class TranslationCache
     /**
      * A digest event must address the transient without knowing the source
      * text or epoch. Bind the generation to its value instead of hashing it
-     * into the lookup key. Never fall back to unaddressable old epoch keys.
+     * into the lookup key.
      *
      * @return array{string,string,int} Transient key, checksum binding, epoch.
      */

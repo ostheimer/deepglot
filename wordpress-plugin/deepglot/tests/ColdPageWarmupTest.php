@@ -902,6 +902,41 @@ update_option(Options::OPTION_KEY, array_merge(Options::defaults(), [
     'target_languages' => ['en'],
 ]));
 
+// A paused language cannot warm after upgrading. Seed the 0.12.17 key
+// format and apply an edit before either translation has been read.
+warmResetEnvironment();
+$enabledSettings = get_option(Options::OPTION_KEY);
+update_option(Options::OPTION_KEY, array_merge($enabledSettings, ['automatic_translation' => false]));
+$cache = new TranslationCache();
+$cache->setMany(['Hallo|2' => 'Hello', 'Welt|2' => 'Old world'], 'de', 'en');
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => 2]);
+TranslationCache::beginEpochUpgrade();
+warmAssert($cache->deleteByDigest(sha1('de|en|Welt')), 'The upgrade must accept an edit before first read.');
+TranslationCache::beginEpochUpgrade();
+$client = new DeepglotWarmFakeClient();
+$paused = new Options();
+$warmer = new TranslationWarmer($client, $paused, $cache);
+$translator = new HtmlTranslator($client, $paused, $cache, null, $warmer);
+$upgraded = $translator->translateSourcePage('<html><body><p>Hallo</p></body></html>', 'en', 'https://example.org/en/');
+warmAssert(!$paused->shouldAutomaticallyTranslateTarget('en') && str_contains($upgraded, 'Hello')
+    && empty($warmer->pending()) && empty($client->batchCalls),
+    'Paused languages must keep valid translations without scheduling or sending requests.');
+warmAssert($cache->get('Welt', 'de', 'en') === null, 'An edited old translation cannot return on the next request.');
+$cache->set('Welt', 'de', 'en', 'World');
+delete_transient('dgv1_' . sha1('de|en|Welt') . '_e');
+warmAssert($cache->get('Welt', 'de', 'en') === null, 'Object-cache eviction must not resurrect stale text.');
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => 3]);
+warmAssert($cache->get('Hallo', 'de', 'en') === null, 'A new generation must retire inherited entries.');
+$upgradeOption = 'deepglot_epoch_upgrade_01218';
+$expired = get_option($upgradeOption);
+$expired['until'] = time() - 1;
+update_option($upgradeOption, $expired);
+TranslationCache::beginEpochUpgrade();
+warmAssert(get_option($upgradeOption) === [] && !get_option($upgradeOption . '_' . sha1('de|en|Welt')[0]),
+    'Expired upgrade metadata must be retired and cleaned up.');
+delete_option(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+update_option(Options::OPTION_KEY, $enabledSettings);
+
 // A successful warm job does not make the current mixed response cacheable.
 warmResetEnvironment();
 $client = new DeepglotWarmFakeClient();

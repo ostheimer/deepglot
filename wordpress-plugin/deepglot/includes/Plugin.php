@@ -50,6 +50,7 @@ class Plugin
 
     public function register(): void
     {
+        TranslationCache::beginEpochUpgrade();
         add_action('init', [$this, 'loadTextDomain']);
 
         // Redirect to settings page on first activation.
