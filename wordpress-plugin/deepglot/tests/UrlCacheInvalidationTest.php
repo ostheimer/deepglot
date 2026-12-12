@@ -123,6 +123,8 @@ if (($drained['cursor'] ?? '') !== '751' || $drainClient->calls !== 3
 }
 $GLOBALS['_dg_url_cache_options']['deepglot_language_cache_epochs'] = ['en' => 2, 'fr' => 3];
 $cache->set('Änderung', 'de', 'en', 'Stale at epoch two');
+$cache->set('Anders', 'de', 'en', 'Keep English');
+$cache->set('Änderung', 'de', 'fr', 'Keep French');
 if ($cache->get('Änderung', 'de', 'en') !== 'Stale at epoch two') {
     throw new RuntimeException('Epoch-scoped cache fixture was not stored.');
 }
@@ -130,32 +132,39 @@ $apply->invoke($drainSync, ['cacheInvalidations' => ['entries' => [[
     'id' => '752', 'urlPath' => '/en/test', 'cacheKey' => $digest, 'targetLang' => 'en',
 ]]]], $identity, '751');
 $epochs = get_option('deepglot_language_cache_epochs', []);
-unset($epochs['__url_cache_cursor']);
-if ($epochs !== ['en' => 3, 'fr' => 3]
-    || $cache->get('Änderung', 'de', 'en') !== null) {
-    throw new RuntimeException('Digest invalidation must retire only matching language epoch-scoped entries.');
+if ($epochs !== ['en' => 2, 'fr' => 3]
+    || $cache->get('Änderung', 'de', 'en') !== null
+    || $cache->get('Anders', 'de', 'en') !== 'Keep English'
+    || $cache->get('Änderung', 'de', 'fr') !== 'Keep French') {
+    throw new RuntimeException('An edit must invalidate only the matching digest, even at a positive epoch.');
 }
+$cache->set('Änderung', 'de', 'en', 'Edited');
 $apply->invoke($drainSync, ['cacheInvalidations' => ['entries' => [[
     'id' => '753', 'urlPath' => '/en/test', 'cacheKey' => $digest,
 ]]]], $identity, '752');
-$epochs = get_option('deepglot_language_cache_epochs', []);
-unset($epochs['__url_cache_cursor']);
-if ($epochs !== ['en' => 4, 'fr' => 4]) {
-    throw new RuntimeException('Legacy feed entries must retire all positive language epochs.');
+if ($cache->get('Änderung', 'de', 'en') !== null
+    || $cache->get('Änderung', 'de', 'fr') !== 'Keep French'
+    || $cache->get('Anders', 'de', 'en') !== 'Keep English') {
+    throw new RuntimeException('Legacy events without a language still identify exactly one digest.');
 }
+$GLOBALS['_dg_url_cache_options']['deepglot_language_cache_epochs']['en']++;
+if ($cache->get('Anders', 'de', 'en') !== null || $cache->get('Änderung', 'de', 'fr') !== 'Keep French') {
+    throw new RuntimeException('A generation change must still retire the previous language epoch.');
+}
+$cache->set('Änderung', 'de', 'en', 'Another edit');
 $GLOBALS['_dg_url_cache_fail_cursor'] = true;
-$apply->invoke($drainSync, ['cacheInvalidations' => ['entries' => [[
+$retry = ['cacheInvalidations' => ['entries' => [[
     'id' => '754', 'urlPath' => '/en/test', 'cacheKey' => $digest, 'targetLang' => 'en',
-]]]], $identity, '753');
-$epochs = get_option('deepglot_language_cache_epochs', []);
-if (($epochs['en'] ?? null) !== 5 || (get_option('deepglot_url_cache_invalidation_cursor', [])['cursor'] ?? '') !== '753') {
-    throw new RuntimeException('The epoch and page marker must persist before cursor advancement.');
-}
-$apply->invoke($drainSync, ['cacheInvalidations' => ['entries' => [[
-    'id' => '754', 'urlPath' => '/en/test', 'cacheKey' => $digest, 'targetLang' => 'en',
-]]]], $identity, '753');
-if ((get_option('deepglot_language_cache_epochs', [])['en'] ?? null) !== 5) {
-    throw new RuntimeException('Retrying a failed cursor write must not rotate an epoch twice.');
+]]]];
+if ($apply->invoke($drainSync, $retry, $identity, '753')
+    || $cache->get('Änderung', 'de', 'en') !== null
+    || get_option('deepglot_url_cache_invalidation_cursor')['cursor'] !== '753') {
+    throw new RuntimeException('Delete before cursor advancement and report failed cursor writes.');
 }
 $GLOBALS['_dg_url_cache_fail_cursor'] = false;
+if (!$apply->invoke($drainSync, $retry, $identity, '753')
+    || get_option('deepglot_url_cache_invalidation_cursor')['cursor'] !== '754'
+    || get_option('deepglot_language_cache_epochs') !== ['en' => 3, 'fr' => 3]) {
+    throw new RuntimeException('A retried event must advance the cursor without rotating epochs.');
+}
 echo "UrlCacheInvalidationTest: OK\n";

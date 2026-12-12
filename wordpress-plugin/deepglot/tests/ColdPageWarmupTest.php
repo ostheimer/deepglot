@@ -902,6 +902,25 @@ update_option(Options::OPTION_KEY, array_merge(Options::defaults(), [
     'target_languages' => ['en'],
 ]));
 
+// A successful warm job does not make the current mixed response cacheable.
+warmResetEnvironment();
+$client = new DeepglotWarmFakeClient();
+$cache = new DeepglotWarmArrayCache();
+$warmer = new TranslationWarmer($client, $options, $cache);
+$translator = new HtmlTranslator($client, $options, $cache, null, $warmer);
+$html = '<html><body><p>Hallo</p><p>Welt</p></body></html>';
+$cache->setMany(['Hallo' => 'Hello', 'Welt' => 'World'], 'de', 'en');
+$complete = $translator->translateSourcePage($html, 'en', 'https://example.org/en/');
+warmAssert(str_contains($complete, 'World') && !defined('DONOTCACHEPAGE')
+    && $GLOBALS['_deepglot_nocache_header_calls'] === 0, 'Complete translations must remain cacheable.');
+unset($cache->entries['de|en|Welt']);
+$mixed = $translator->translateSourcePage($html, 'en', 'https://example.org/en/');
+warmAssert(str_contains($mixed, 'Hello') && str_contains($mixed, 'Welt')
+    && ($warmer->pending()['de|en'] ?? []) === ['Welt'] && empty($client->batchCalls),
+    'Keep source fallback and enqueue only the missing segment without inline work.');
+warmAssert(defined('DONOTCACHEPAGE') && DONOTCACHEPAGE && $GLOBALS['_deepglot_nocache_header_calls'] === 1,
+    'A mixed response must bypass page caches even when enqueue succeeds.');
+
 // How many inline batches the opt-in sections below allow. The shipped default
 // is 0 (cache-only renders); sections 1–3 exercise the inline path a site
 // enables through `deepglot_max_sync_batches`.

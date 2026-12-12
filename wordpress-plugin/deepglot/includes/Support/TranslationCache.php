@@ -14,6 +14,9 @@ class TranslationCache
     private const LEGACY_PREFIX = 'dg_';
     /** Prefix for versioned, ASCII-safe envelope values. */
     private const ENVELOPE_KEY_PREFIX = 'dgv1_';
+    // Keep positive epochs separate from both epoch zero and pre-0.12.18
+    // keys. The epoch itself is checked by the envelope checksum.
+    private const EPOCH_SUFFIX = '_e';
     private const TTL    = 30 * DAY_IN_SECONDS;
     /**
      * ASCII-only transient payload marker. Keeping this distinct from ordinary
@@ -27,16 +30,16 @@ class TranslationCache
      */
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
-        $envelopeKey = $this->envelopeKey($text, $sourceLang, $targetLang);
+        [$envelopeKey, $binding, $epoch] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         $value = get_transient($envelopeKey);
 
         if ($value !== false) {
-            $decoded = is_string($value) ? $this->decodeEnvelope($value, $envelopeKey) : null;
+            $decoded = is_string($value) ? $this->decodeEnvelope($value, $binding) : null;
 
             return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
         }
 
-        if ($this->languageEpoch($targetLang) > 0) {
+        if ($epoch > 0) {
             return null;
         }
 
@@ -58,8 +61,8 @@ class TranslationCache
             return false;
         }
 
-        $key = $this->envelopeKey($text, $sourceLang, $targetLang);
-        $envelope = $this->encodeEnvelope($translated, $key);
+        [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+        $envelope = $this->encodeEnvelope($translated, $binding);
 
         if (set_transient($key, $envelope, self::TTL)) {
             return true;
@@ -116,36 +119,13 @@ class TranslationCache
         if (preg_match('/^[a-f0-9]{40}$/D', $digest) !== 1) {
             return false;
         }
-        foreach ([self::ENVELOPE_KEY_PREFIX, self::LEGACY_PREFIX] as $prefix) {
-            $key = $prefix . $digest;
+        $base = self::ENVELOPE_KEY_PREFIX . $digest;
+        foreach ([$base, $base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest] as $key) {
             if (get_transient($key) === false) continue;
             delete_transient($key);
             if (get_transient($key) !== false) return false;
         }
         return true;
-    }
-
-    /** Invalidate epoch-scoped entries whose keys cannot be derived from an epoch-free SaaS digest. */
-    public function invalidatePositiveLanguageEpochs(?array $targetLanguages = null, string $identity = '', string $cursor = ''): bool
-    {
-        if (!function_exists('get_option') || !function_exists('update_option')) return false;
-        $epochs = get_option(self::LANGUAGE_EPOCHS_OPTION, []);
-        if (!is_array($epochs)) return false;
-        $marker = ['identity' => $identity, 'cursor' => $cursor];
-        if (($epochs['__url_cache_cursor'] ?? null) === $marker) return true;
-        $next = $epochs;
-        $targetSet = $targetLanguages === null ? null : array_fill_keys($targetLanguages, true);
-        foreach ($epochs as $language => $epoch) {
-            if ($language === '__url_cache_cursor') continue;
-            if ($targetSet !== null && !isset($targetSet[$language])) continue;
-            if ((int) $epoch > 0) {
-                if ((int) $epoch >= PHP_INT_MAX) return false;
-                $next[$language] = (int) $epoch + 1;
-            }
-        }
-        $next['__url_cache_cursor'] = $marker;
-        update_option(self::LANGUAGE_EPOCHS_OPTION, $next, false);
-        return get_option(self::LANGUAGE_EPOCHS_OPTION, []) === $next;
     }
 
     /**
@@ -173,10 +153,21 @@ class TranslationCache
         return self::LEGACY_PREFIX . sha1($sourceLang . '|' . $targetLang . '|' . $text);
     }
 
-    private function envelopeKey(string $text, string $sourceLang, string $targetLang): string
+    /**
+     * A digest event must address the transient without knowing the source
+     * text or epoch. Bind the generation to its value instead of hashing it
+     * into the lookup key. Never fall back to unaddressable old epoch keys.
+     *
+     * @return array{string,string,int} Transient key, checksum binding, epoch.
+     */
+    private function envelopeKeys(string $text, string $sourceLang, string $targetLang): array
     {
         $epoch = $this->languageEpoch($targetLang);
-        return self::ENVELOPE_KEY_PREFIX . sha1($sourceLang . '|' . $targetLang . '|' . $text . ($epoch > 0 ? '|' . $epoch : ''));
+        $key = self::ENVELOPE_KEY_PREFIX . sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        if ($epoch === 0) return [$key, $key, 0];
+
+        $key .= self::EPOCH_SUFFIX;
+        return [$key, $key . '|' . $epoch, $epoch];
     }
 
     private function languageEpoch(string $targetLang): int

@@ -388,7 +388,6 @@ class HtmlTranslator
                 // durable. Do not let a full-page cache turn that transient
                 // result into an unbounded cache entry; retry it via warming.
                 $deferred = array_values(array_unique(array_merge($deferred, $cacheFailures)));
-                $this->markResponseNonCacheable();
             }
         }
 
@@ -397,19 +396,9 @@ class HtmlTranslator
             array_keys($cacheOnlyMisses)
         )));
 
-        if (
-            $this->lastPendingSegmentCount > 0
-            && (
-                $cacheOnlyResponseSeen
-                || !$automaticTranslationEnabled
-                || $bot >= BotDetector::OTHER
-                || $this->warmer === null
-            )
-        ) {
-            // No warm job exists that can later purge a target-language page
-            // containing these source fallbacks. Prevent WP Rocket, LiteSpeed,
-            // WP Super Cache and compatible caches from making that fallback
-            // durable across a later automatic-translation re-enable.
+        // A successful enqueue cannot make this response complete. The page
+        // cache may write it even after the warm job has already purged the URL.
+        if ($this->lastPendingSegmentCount > 0) {
             $this->markResponseNonCacheable();
         }
 
@@ -422,9 +411,7 @@ class HtmlTranslator
             && $automaticTranslationEnabled
             && !$cacheOnlyResponseSeen
         ) {
-            if (!$this->warmer->enqueue($deferred, $sourceLang, $targetLanguage, $requestUrl)) {
-                $this->markResponseNonCacheable();
-            }
+            $this->warmer->enqueue($deferred, $sourceLang, $targetLanguage, $requestUrl);
         }
 
         $all = array_merge($cached, $apiResults);
