@@ -100,7 +100,7 @@ GitHub and Google sign-in are only registered when both provider secrets are con
 
 Passkey sign-in uses Auth.js WebAuthn with discoverable, user-verified credentials. Users can add or remove passkeys only from their authenticated account settings; the public login flow does not create new accounts. Existing password and OAuth sign-in remain available.
 
-Before enabling a build with passkey support against an existing database, run `npx prisma db push` for that exact environment so the required `Authenticator` table exists. The same applies to the `ProjectSettings.runtimeSyncSiteHost`, `runtimeSyncApiKeyId` and `runtimeSyncConflicts` columns that record the last plugin sync: apply the schema with the `Schema push (production)` workflow (`gh workflow run schema-push.yml --ref main -f apply=false -f target_schema=current`, review its SQL and printed digest, then `gh workflow run schema-push.yml --ref main -f apply=true -f schema_sha=<printed commit> -f target_schema=current -f plan_digest=<printed digest>`) before deploying a build that includes them, because Prisma selects them on every settings page. Use `target_schema=current` for the reviewed schema on main. The same workflow can plan and apply against the Neon `preview` branch used by Preview and Development builds: add `-f target=preview` (default `production`); it then reads the Vercel Preview-scope database URL, runs in the unprotected GitHub environment `Preview` with the repository-level `VERCEL_TOKEN`, and its digest is bound to the preview target. Preview builds fail the target-schema gate while that database lags behind main, so plan and apply it after schema changes. Production WebAuthn requires HTTPS and a stable application origin matching the relying-party hostname. Auth.js currently marks its WebAuthn implementation as experimental. Because passkey credential identifiers, public keys, counters, device type, and backup status are stored, review the approved privacy notice before production rollout; private keys and biometric data are not stored by Deepglot.
+Before enabling a build with passkey support against an existing database, run `npx prisma db push` for that exact environment so the required `Authenticator` table exists. The same applies to the `ProjectSettings.runtimeSyncSiteHost`, `runtimeSyncApiKeyId` and `runtimeSyncConflicts` columns that record the last plugin sync: apply the schema with the `Schema push (production)` workflow (`gh workflow run schema-push.yml --ref main -f apply=false -f target_schema=current`, review its SQL and printed digest, then `gh workflow run schema-push.yml --ref main -f apply=true -f schema_sha=<printed commit> -f target_schema=current -f plan_digest=<printed digest>`) before deploying a build that includes them, because Prisma selects them on every settings page. Use `target_schema=current` for the reviewed schema on main. For Preview add `-f target=preview` on both runs. The main-only GitHub environment `Preview-Schema` must hold a dedicated direct `PREVIEW_DATABASE_URL` secret, the `PREVIEW_BRANCH_ID` variable and a `PREVIEW_TARGET_SHA256` variable (SHA-256 of the direct host, Neon branch ID and database name separated by LF, without a trailing LF). Independently match the Preview endpoint to Vercel and exclude Production before provisioning. The workflow verifies the live identity and binds it to the digest. The restricted role can create tables and reference approved keys, not alter existing app-owned tables. Review the full SQL and permissions before applying, then require an empty plan and a successful Preview build. Production WebAuthn requires HTTPS and a stable application origin matching the relying-party hostname. Auth.js currently marks its WebAuthn implementation as experimental. Because passkey credential identifiers, public keys, counters, device type, and backup status are stored, review the approved privacy notice before production rollout; private keys and biometric data are not stored by Deepglot.
 
 ## API compatibility
 
@@ -409,13 +409,13 @@ For self-hosting with Docker Compose, see [SELFHOSTING.md](SELFHOSTING.md).
 
 The repository now uses `.github/workflows/ci-cd.yml` plus Vercel's native Git integration with this branch and environment mapping:
 
-- Local development: Vercel `Local` / `Development` variables + Neon `preview`
-- Any pushed non-`main` branch: GitHub Actions verify job, then Vercel `Preview` deploy + Neon `preview`
+- Local development: Vercel `Local` / `Development` variables + Neon `main` (Preview)
+- Any pushed non-`main` branch: GitHub Actions verify job, then Vercel `Preview` deploy + Neon `main` (Preview)
 - `main`: GitHub Actions verify job, then Vercel `Production` deploy + Neon `prod`
 
 Recommended database topology:
 
-- Neon branch `preview`: used by Vercel `Development` and `Preview`
+- Neon branch `main`: used by Vercel `Development` and `Preview`
 - Neon branch `prod`: used only by Vercel `Production`
 
 The verification stage currently runs:
@@ -499,11 +499,11 @@ Recommended environment matrix:
   - set `AUTH_URL=http://localhost:3000`
   - set `NEXT_PUBLIC_APP_URL=http://localhost:3000`
   - set `TRANSLATION_PROVIDER=mock` unless a dedicated development provider key is available
-  - point both database URLs to Neon `preview`
+  - point both database URLs to Neon `main` (Preview)
 - `Preview`
   - do not hardcode `AUTH_URL` or `NEXT_PUBLIC_APP_URL` to `localhost`
   - set `TRANSLATION_PROVIDER=mock` unless Preview should spend real provider credits
-  - point both database URLs to Neon `preview`
+  - point both database URLs to Neon `main` (Preview)
 - `Production`
   - set `AUTH_URL`, `NEXTAUTH_URL`, and `NEXT_PUBLIC_APP_URL` to the canonical production domain
   - set `TRANSLATION_PROVIDER=openai`
