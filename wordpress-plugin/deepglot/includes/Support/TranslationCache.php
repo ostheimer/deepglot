@@ -14,8 +14,8 @@ class TranslationCache
     private const LEGACY_PREFIX = 'dg_';
     /** Prefix for versioned, ASCII-safe envelope values. */
     private const ENVELOPE_KEY_PREFIX = 'dgv1_';
-    // Keep positive epochs separate from both epoch zero and pre-0.12.18
-    // keys. The epoch itself is checked by the envelope checksum.
+    // Separate digest-addressed entries from ambiguous pre-0.12.18 keys.
+    // The epoch itself is checked by the envelope checksum.
     private const EPOCH_SUFFIX = '_e';
     private const TTL    = 30 * DAY_IN_SECONDS;
     /**
@@ -39,8 +39,9 @@ class TranslationCache
             add_option(self::UPGRADE_OPTION, $epochs ? [
                 'until' => time() + self::TTL, 'epochs' => $epochs,
             ] : [], '', false);
-        } elseif ($state && ($state['until'] ?? 0) <= time()) {
-            update_option(self::UPGRADE_OPTION, [], false);
+        } elseif (isset($state['epochs']) && $state['until'] <= time()) {
+            // Keep the new namespace for writes made during the upgrade.
+            update_option(self::UPGRADE_OPTION, ['until' => 0], false);
             foreach (str_split('0123456789abcdef') as $bucket) {
                 delete_option(self::UPGRADE_OPTION . '_' . $bucket);
             }
@@ -52,7 +53,7 @@ class TranslationCache
      */
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
-        [$envelopeKey, $binding, $epoch] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+        [$envelopeKey, $binding, $epoch, $upgrade] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         $value = get_transient($envelopeKey);
 
         if ($value !== false) {
@@ -61,22 +62,23 @@ class TranslationCache
             return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
         }
 
-        if ($epoch > 0) {
+        if ($epoch > 0 || $upgrade) {
             // Paused languages cannot warm on demand. Honor existing values
             // until their original expiry, without extending their lifetime.
-            $upgrade = get_option(self::UPGRADE_OPTION, []);
-            $original = $sourceLang . '|' . $targetLang . '|' . $text;
             if (($upgrade['until'] ?? 0) <= time()
                 || (int) ($upgrade['epochs'][strtolower($targetLang)] ?? 0) !== $epoch) return null;
 
-            $oldKey = self::ENVELOPE_KEY_PREFIX . sha1($original . '|' . $epoch);
-            $old = get_transient($oldKey);
-            if (!is_string($old)) return null;
+            $original = $sourceLang . '|' . $targetLang . '|' . $text;
             $digest = sha1($original);
             $edited = get_option(self::UPGRADE_OPTION . '_' . $digest[0], []);
             if (!is_array($edited) || isset($edited[$digest])) return null;
-            $decoded = $this->decodeEnvelope($old, $oldKey);
-            return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
+
+            $oldKey = self::ENVELOPE_KEY_PREFIX . ($epoch > 0 ? sha1($original . '|' . $epoch) : $digest);
+            $old = get_transient($oldKey);
+            if ($old !== false || $epoch > 0) {
+                $decoded = is_string($old) ? $this->decodeEnvelope($old, $oldKey) : null;
+                return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
+            }
         }
 
         // Only a missing versioned key may fall back to the legacy plain
@@ -185,7 +187,11 @@ class TranslationCache
         }
         foreach (array_unique($digests) as $digest) {
             $base = self::ENVELOPE_KEY_PREFIX . $digest;
-            foreach ([$base, $base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest] as $key) {
+            $keys = [$base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest];
+            // During migration the base key for literal "text|2" may be
+            // the old translation of "text" at epoch 2. Only block its digest.
+            if (($state['until'] ?? 0) <= time()) $keys[] = $base;
+            foreach ($keys as $key) {
                 if (get_transient($key) === false) continue;
                 delete_transient($key);
                 if (get_transient($key) !== false) return false;
@@ -224,16 +230,17 @@ class TranslationCache
      * text or epoch. Bind the generation to its value instead of hashing it
      * into the lookup key.
      *
-     * @return array{string,string,int} Transient key, checksum binding, epoch.
+     * @return array{string,string,int,array} Key, checksum binding, epoch, upgrade state.
      */
     private function envelopeKeys(string $text, string $sourceLang, string $targetLang): array
     {
         $epoch = $this->languageEpoch($targetLang);
         $key = self::ENVELOPE_KEY_PREFIX . sha1($sourceLang . '|' . $targetLang . '|' . $text);
-        if ($epoch === 0) return [$key, $key, 0];
+        $upgrade = function_exists('get_option') ? (array) get_option(self::UPGRADE_OPTION, []) : [];
+        if ($epoch === 0 && !$upgrade) return [$key, $key, 0, []];
 
         $key .= self::EPOCH_SUFFIX;
-        return [$key, $key . '|' . $epoch, $epoch];
+        return [$key, $key . '|' . $epoch, $epoch, $upgrade];
     }
 
     private function languageEpoch(string $targetLang): int

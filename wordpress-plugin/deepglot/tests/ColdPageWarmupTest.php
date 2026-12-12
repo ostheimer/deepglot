@@ -909,10 +909,17 @@ $enabledSettings = get_option(Options::OPTION_KEY);
 update_option(Options::OPTION_KEY, array_merge($enabledSettings, ['automatic_translation' => false]));
 $cache = new TranslationCache();
 $cache->setMany(['Hallo|2' => 'Hello', 'Welt|2' => 'Old world'], 'de', 'en');
+$cache->setMany(['Hallo' => 'Bonjour', 'Welt' => 'Monde'], 'de', 'fr');
 update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => 2]);
 TranslationCache::beginEpochUpgrade();
 warmAssert($cache->deleteByDigest(sha1('de|en|Welt')), 'The upgrade must accept an edit before first read.');
 TranslationCache::beginEpochUpgrade();
+warmAssert($cache->deleteByDigests([sha1('de|en|Hallo|2'), sha1('de|fr|Welt')])
+    && $cache->get('Hallo', 'de', 'en') === 'Hello'
+    && $cache->get('Hallo', 'de', 'fr') === 'Bonjour'
+    && $cache->get('Welt', 'de', 'fr') === null,
+    'An edit to a literal suffix must preserve the matching old epoch key and still invalidate epoch zero.');
+$cache->set('Welt', 'de', 'fr', 'Nouvelle version');
 $client = new DeepglotWarmFakeClient();
 $paused = new Options();
 $warmer = new TranslationWarmer($client, $paused, $cache);
@@ -932,7 +939,7 @@ $expired = get_option($upgradeOption);
 $expired['until'] = time() - 1;
 update_option($upgradeOption, $expired);
 TranslationCache::beginEpochUpgrade();
-warmAssert(get_option($upgradeOption) === [] && !get_option($upgradeOption . '_' . sha1('de|en|Welt')[0]),
+warmAssert($cache->get('Welt', 'de', 'fr') === 'Nouvelle version' && !get_option($upgradeOption . '_' . sha1('de|en|Welt')[0]),
     'Expired upgrade metadata must be retired and cleaned up.');
 delete_option(TranslationCache::LANGUAGE_EPOCHS_OPTION);
 update_option(Options::OPTION_KEY, $enabledSettings);
