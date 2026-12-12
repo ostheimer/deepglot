@@ -37,7 +37,7 @@ npm run check:docs-language # Markdown docs must be English (AGENTS.md and the P
 - Vercel Git integration plus `.github/workflows/ci-cd.yml` (verify job on every push and PR).
   Every push to `main` creates a Vercel **Production** deployment. Non-`main` branches get a
   Preview deployment only when they have a pull request (`scripts/vercel-ignore-build.mjs`).
-- Databases: Neon branch `prod` is used only by Vercel Production, Neon branch `preview` by
+- Databases: Neon branch `prod` is used only by Vercel Production, Neon branch `main` by
   Preview and Development (`DEEPGLOT_DATABASE_URL`, falls back to `DATABASE_URL`). Details in
   `README.md`, section "CI / CD".
 - The production build runs a target-schema gate (`npm run build`). **Schema changes are not

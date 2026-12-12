@@ -32,7 +32,14 @@ test("a preview plan digest cannot be used to apply to production", () => {
 
 test("schema-push workflow keeps production protected and targets preview separately", () => {
   const wf = readFileSync(".github/workflows/schema-push.yml", "utf8");
-  assert.match(wf, /environment: \$\{\{ inputs\.target == 'production' && 'Production' \|\| 'Preview' \}\}/);
+  assert.match(wf, /environment: \$\{\{ inputs\.target == 'production' && 'Production' \|\| 'Preview-Schema' \}\}/);
   assert.match(wf, /GITHUB_REF" != "refs\/heads\/main"/);
   assert.match(wf, /check-schema-plan-safety/);
+});
+
+test("Preview uses only the protected connection and verifies it before planning", () => {
+  const wf = readFileSync(".github/workflows/schema-push.yml", "utf8");
+  assert.match(wf, /if: inputs.target == 'preview'\s+env:\s+PREVIEW_DATABASE_URL: \$\{\{ secrets.PREVIEW_DATABASE_URL \}\}/);
+  assert.match(wf, /if: inputs.target == 'production'\s+env:\s+VERCEL_TOKEN:/);
+  assert.match(wf, /preview-schema-target\.ts[\s\S]*prisma migrate diff[\s\S]*schema-plan-attestation\.ts[\s\S]*check-schema-plan-safety\.ts[\s\S]*prisma db execute/);
 });
