@@ -398,8 +398,6 @@ class SettingsSync
             return false;
         }
         $nextCursor = $cursor;
-        $targetLanguages = [];
-        $hasLegacyTarget = false;
         foreach ($batch['entries'] as $entry) {
             if (!is_array($entry)) return false;
             $id = (string) ($entry['id'] ?? '');
@@ -407,23 +405,17 @@ class SettingsSync
             if (preg_match('/^\d{1,20}$/D', $id) !== 1 || preg_match('/^[a-f0-9]{40}$/D', $digest) !== 1 || (int) $id <= (int) $nextCursor) {
                 return false;
             }
-            if (!array_key_exists('targetLang', $entry) || $entry['targetLang'] === null) {
-                $hasLegacyTarget = true;
-            } elseif (!is_string($entry['targetLang']) || preg_match('/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/D', $entry['targetLang']) !== 1) {
+            if (isset($entry['targetLang']) && (!is_string($entry['targetLang'])
+                || preg_match('/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/D', $entry['targetLang']) !== 1)) {
                 return false;
-            } else {
-                $targetLanguages[$entry['targetLang']] = true;
             }
             $nextCursor = $id;
         }
-        $cache = new TranslationCache();
-        foreach ($batch['entries'] as $entry) {
-            $digest = (string) $entry['cacheKey'];
-            if (!$cache->deleteByDigest($digest)) return false;
+        if ($batch['entries'] !== []) {
+            $cache = new TranslationCache();
+            if (!$cache->deleteByDigests(array_column($batch['entries'], 'cacheKey'))) return false;
+            $this->purgeMediaPageCaches();
         }
-        if ($batch['entries'] !== [] && !$cache->invalidatePositiveLanguageEpochs(
-            $hasLegacyTarget ? null : array_keys($targetLanguages), $identity, $nextCursor)) return false;
-        if ($batch['entries'] !== []) $this->purgeMediaPageCaches();
         if ($nextCursor !== $cursor) {
             update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, ['identity' => $identity, 'cursor' => $nextCursor], false);
             if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== ['identity' => $identity, 'cursor' => $nextCursor]) return false;

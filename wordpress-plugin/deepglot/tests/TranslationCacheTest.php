@@ -52,6 +52,7 @@ if (!function_exists('get_transient')) {
 
     function delete_transient(string $key): bool
     {
+        if (($GLOBALS['_transient_stubborn'] ?? '') === $key) return true;
         unset($GLOBALS['_transient_store'][$key]);
         return true;
     }
@@ -129,11 +130,20 @@ function test_removed_language_epoch_invalidates_only_its_cache(): void
     $cache = new TranslationCache();
     $cache->set('Hallo', 'de', 'en', 'Old English');
     $cache->set('Hallo', 'de', 'fr', 'Bonjour');
+    // This is also the old positive-epoch key for "Hallo". Never fall
+    // back to it, even after an edit removes the new entry.
+    $cache->set('Hallo|1', 'de', 'en', 'Obsolete');
     $GLOBALS['_deepglot_test_options'][TranslationCache::LANGUAGE_EPOCHS_OPTION] = ['en' => 1];
     assertCache($cache->get('Hallo', 'de', 'en') === null, 'Removed target must not read its old transient after reactivation.');
     assertCache($cache->get('Hallo', 'de', 'fr') === 'Bonjour', 'Unrelated target cache must remain readable.');
     $cache->set('Hallo', 'de', 'en', 'New English');
     assertCache($cache->get('Hallo', 'de', 'en') === 'New English', 'Re-added target must use its new cache namespace.');
+    $digest = sha1('de|en|Hallo');
+    $GLOBALS['_transient_stubborn'] = 'dgv1_' . $digest . '_e';
+    assertCache(!$cache->deleteByDigest($digest), 'Failed epoch-key deletion must block the feed.');
+    unset($GLOBALS['_transient_stubborn']);
+    assertCache($cache->deleteByDigest($digest) && $cache->get('Hallo', 'de', 'en') === null,
+        'Deleting a digest must not expose pre-upgrade entries.');
     $GLOBALS['_deepglot_test_options'] = [];
 }
 

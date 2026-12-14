@@ -902,6 +902,67 @@ update_option(Options::OPTION_KEY, array_merge(Options::defaults(), [
     'target_languages' => ['en'],
 ]));
 
+// A paused language cannot warm after upgrading. Seed the 0.12.17 key
+// format and apply an edit before either translation has been read.
+warmResetEnvironment();
+$enabledSettings = get_option(Options::OPTION_KEY);
+update_option(Options::OPTION_KEY, array_merge($enabledSettings, ['automatic_translation' => false]));
+$cache = new TranslationCache();
+$cache->setMany(['Hallo|2' => 'Hello', 'Welt|2' => 'Old world'], 'de', 'en');
+$cache->setMany(['Hallo' => 'Bonjour', 'Welt' => 'Monde'], 'de', 'fr');
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => 2]);
+TranslationCache::beginEpochUpgrade();
+warmAssert($cache->deleteByDigest(sha1('de|en|Welt')), 'The upgrade must accept an edit before first read.');
+TranslationCache::beginEpochUpgrade();
+warmAssert($cache->deleteByDigests([sha1('de|en|Hallo|2'), sha1('de|fr|Welt')])
+    && $cache->get('Hallo', 'de', 'en') === 'Hello'
+    && $cache->get('Hallo', 'de', 'fr') === 'Bonjour'
+    && $cache->get('Welt', 'de', 'fr') === null,
+    'An edit to a literal suffix must preserve the matching old epoch key and still invalidate epoch zero.');
+$cache->set('Welt', 'de', 'fr', 'Nouvelle version');
+$client = new DeepglotWarmFakeClient();
+$paused = new Options();
+$warmer = new TranslationWarmer($client, $paused, $cache);
+$translator = new HtmlTranslator($client, $paused, $cache, null, $warmer);
+$upgraded = $translator->translateSourcePage('<html><body><p>Hallo</p></body></html>', 'en', 'https://example.org/en/');
+warmAssert(!$paused->shouldAutomaticallyTranslateTarget('en') && str_contains($upgraded, 'Hello')
+    && empty($warmer->pending()) && empty($client->batchCalls),
+    'Paused languages must keep valid translations without scheduling or sending requests.');
+warmAssert($cache->get('Welt', 'de', 'en') === null, 'An edited old translation cannot return on the next request.');
+$cache->set('Welt', 'de', 'en', 'World');
+delete_transient('dgv1_' . sha1('de|en|Welt') . '_e');
+warmAssert($cache->get('Welt', 'de', 'en') === null, 'Object-cache eviction must not resurrect stale text.');
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => 3]);
+warmAssert($cache->get('Hallo', 'de', 'en') === null, 'A new generation must retire inherited entries.');
+$upgradeOption = 'deepglot_epoch_upgrade_01218';
+$expired = get_option($upgradeOption);
+$expired['until'] = time() - 1;
+update_option($upgradeOption, $expired);
+TranslationCache::beginEpochUpgrade();
+warmAssert($cache->get('Welt', 'de', 'fr') === 'Nouvelle version' && !get_option($upgradeOption . '_' . sha1('de|en|Welt')[0]),
+    'Expired upgrade metadata must be retired and cleaned up.');
+delete_option(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+update_option(Options::OPTION_KEY, $enabledSettings);
+
+// A successful warm job does not make the current mixed response cacheable.
+warmResetEnvironment();
+$client = new DeepglotWarmFakeClient();
+$cache = new DeepglotWarmArrayCache();
+$warmer = new TranslationWarmer($client, $options, $cache);
+$translator = new HtmlTranslator($client, $options, $cache, null, $warmer);
+$html = '<html><body><p>Hallo</p><p>Welt</p></body></html>';
+$cache->setMany(['Hallo' => 'Hello', 'Welt' => 'World'], 'de', 'en');
+$complete = $translator->translateSourcePage($html, 'en', 'https://example.org/en/');
+warmAssert(str_contains($complete, 'World') && !defined('DONOTCACHEPAGE')
+    && $GLOBALS['_deepglot_nocache_header_calls'] === 0, 'Complete translations must remain cacheable.');
+unset($cache->entries['de|en|Welt']);
+$mixed = $translator->translateSourcePage($html, 'en', 'https://example.org/en/');
+warmAssert(str_contains($mixed, 'Hello') && str_contains($mixed, 'Welt')
+    && ($warmer->pending()['de|en'] ?? []) === ['Welt'] && empty($client->batchCalls),
+    'Keep source fallback and enqueue only the missing segment without inline work.');
+warmAssert(defined('DONOTCACHEPAGE') && DONOTCACHEPAGE && $GLOBALS['_deepglot_nocache_header_calls'] === 1,
+    'A mixed response must bypass page caches even when enqueue succeeds.');
+
 // How many inline batches the opt-in sections below allow. The shipped default
 // is 0 (cache-only renders); sections 1–3 exercise the inline path a site
 // enables through `deepglot_max_sync_batches`.
