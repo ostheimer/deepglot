@@ -427,7 +427,13 @@ class SettingsSync
     private function purgeMediaPageCaches(): void
     {
         if (function_exists('rocket_clean_domain')) {
-            rocket_clean_domain();
+            // Rocket loads the purge function before its helpers on plugins_loaded.
+            // One named callback coalesces multiple purges from the same refresh.
+            if (function_exists('doing_action') && doing_action('plugins_loaded')) {
+                add_action('init', 'rocket_clean_domain', 0, 0);
+            } else {
+                rocket_clean_domain();
+            }
         }
         if (function_exists('w3tc_flush_all')) {
             w3tc_flush_all();
