@@ -94,3 +94,41 @@ test("parallel warnings use one existing operations recipient and never expose t
   assert.equal(log.mock.callCount(), 1);
   assert.equal(calls.length, 1);
 });
+
+const pair = {
+  ...env, ...allocation,
+  TRANSLATION_ALLOCATION_NEXT_END: "2031-04-04T06:00:00.010Z",
+  TRANSLATION_ALLOCATION_NEXT_CENTS: "11",
+  TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "4",
+};
+const boundary = Date.parse(allocation.TRANSLATION_ALLOCATION_END);
+const end = Date.parse(pair.TRANSLATION_ALLOCATION_NEXT_END);
+
+test("one explicit successor starts exactly at the exclusive end without changing the first key", () => {
+  const first = readAllocation({ ...env, ...allocation }, now)!;
+  assert.equal(readAllocation(pair, new Date(boundary - 1))!.fingerprint, first.fingerprint);
+  const second = readAllocation(pair, new Date(boundary))!;
+  assert.equal(second.from, first.until);
+  assert.equal(second.until, end);
+  assert.equal(second.limit, 70_000);
+  assert.notEqual(second.fingerprint, first.fingerprint);
+  assert.equal(readAllocation(pair, new Date(end - 1))!.fingerprint, second.fingerprint);
+  assert.throws(() => readAllocation(pair, new Date(end)), TranslationRecoveryLimit);
+  assert.throws(() => readAllocation(pair, new Date(end + end - boundary)), TranslationRecoveryLimit);
+});
+
+test("incomplete or invalid successor never disturbs the first allowance or enables late work", () => {
+  const first = readAllocation({ ...env, ...allocation }, now)!;
+  for (const edit of [
+    { TRANSLATION_ALLOCATION_NEXT_CENTS: undefined }, { TRANSLATION_ALLOCATION_NEXT_END: "" },
+    { TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "0" }, { TRANSLATION_ALLOCATION_NEXT_CENTS: "4" },
+    { TRANSLATION_ALLOCATION_NEXT_END: allocation.TRANSLATION_ALLOCATION_END },
+    { TRANSLATION_ALLOCATION_NEXT_END: "2031-03-13T04:30:00Z" },
+    { TRANSLATION_ALLOCATION_NEXT_END: "2031-04-31T04:30:00Z" },
+  ]) {
+    assert.equal(readAllocation({ ...pair, ...edit }, now)!.fingerprint, first.fingerprint);
+    assert.throws(() => readAllocation({ ...pair, ...edit }, new Date(boundary)), TranslationRecoveryLimit);
+  }
+  assert.throws(() => readAllocation({ ...env, TRANSLATION_ALLOCATION_NEXT_END: pair.TRANSLATION_ALLOCATION_NEXT_END }, now),
+    TranslationRecoveryLimit);
+});

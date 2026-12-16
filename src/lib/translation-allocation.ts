@@ -5,6 +5,7 @@ import type { TranslationEnv } from "./translation-types";
 // One durable row for the whole deployment. Never derive the row key from
 // editable dates, amounts, project IDs or a rolling calendar boundary.
 export const allocationId = "translation:allocation";
+const scheduleScope = "translation:allocation:next";
 const warningScope = "translation:allocation:warning";
 
 export class TranslationRecoveryLimit extends Error {
@@ -29,26 +30,50 @@ function cents(value?: string) {
   return Number(value);
 }
 
-/** A bridge and a billing allocation have the same non-renewing semantics. */
-export function readAllocation(env: TranslationEnv, now: Date) {
-  const { TRANSLATION_ALLOCATION_START: start, TRANSLATION_ALLOCATION_END: end,
-    TRANSLATION_ALLOCATION_CENTS: share, TRANSLATION_ALLOCATION_RESERVE_CENTS: reserve } = env;
-  if ([start, end, share, reserve].every(value => value === undefined)) return null;
-  const from = timestamp(start);
-  const until = timestamp(end);
+type Allocation = {
+  from: number; until: number; limit: number; fingerprint: string; predecessor?: string;
+};
+
+function windowFor(from: number, until: number, share?: string, reserve?: string): Allocation {
   const limit = (cents(share) - cents(reserve)) * 10_000;
-  if (env.TRANSLATION_RECOVERY_MODE !== "regular" || env.VERCEL_ENV !== "production" ||
-      !(from <= +now && +now < until) || limit <= 0) throw new TranslationRecoveryLimit(3600);
+  if (from >= until || limit <= 0) throw new TranslationRecoveryLimit(3600);
+  // Keep the deployed key format. Scheduling cannot change the active key.
   const fingerprint = hashRateLimitSubject(allocationId, [from, until, share, reserve].join("/"));
   return { from, until, limit, fingerprint };
 }
 
-type Allocation = NonNullable<ReturnType<typeof readAllocation>>;
+function successor(env: TranslationEnv, first: Allocation): Allocation {
+  return {
+    ...windowFor(first.until, timestamp(env.TRANSLATION_ALLOCATION_NEXT_END),
+      env.TRANSLATION_ALLOCATION_NEXT_CENTS, env.TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS),
+    predecessor: first.fingerprint,
+  };
+}
+
+export function readAllocation(env: TranslationEnv, now: Date): Allocation | null {
+  const { TRANSLATION_ALLOCATION_START: start, TRANSLATION_ALLOCATION_END: end,
+    TRANSLATION_ALLOCATION_CENTS: share, TRANSLATION_ALLOCATION_RESERVE_CENTS: reserve } = env;
+  if ([start, end, share, reserve, env.TRANSLATION_ALLOCATION_NEXT_END, env.TRANSLATION_ALLOCATION_NEXT_CENTS,
+    env.TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS].every(value => value === undefined)) return null;
+  const first = windowFor(timestamp(start), timestamp(end), share, reserve);
+  if (env.TRANSLATION_RECOVERY_MODE !== "regular" || env.VERCEL_ENV !== "production" ||
+      !(first.from <= +now)) throw new TranslationRecoveryLimit(3600);
+  if (+now < first.until) return first;
+  if (!env.TRANSLATION_ALLOCATION_NEXT_END) throw new TranslationRecoveryLimit(3600);
+  const second = successor(env, first);
+  if (+now >= second.until) throw new TranslationRecoveryLimit(3600);
+  return second;
+}
+
 export class AllocationExhausted extends TranslationRecoveryLimit {}
 
 export function planAllocation(allocation: Allocation, cost: number,
   existing: { subjectHash: string; resetAt: Date; count: number } | null) {
   const same = existing?.subjectHash === allocation.fingerprint;
+  if (allocation.predecessor && !same &&
+      (existing?.subjectHash !== allocation.predecessor || +existing.resetAt !== allocation.from)) {
+    throw new TranslationRecoveryLimit(3600);
+  }
   if (existing && !same && allocation.from < +existing.resetAt) {
     // Includes edited dates, amount changes, overlapping and stale deployments.
     throw new TranslationRecoveryLimit(3600);
@@ -63,12 +88,39 @@ function allocationRow(allocation: Allocation, count: number) {
     createdAt: new Date(allocation.from), resetAt: new Date(allocation.until) };
 }
 
-// Persist first activation independently of spend. Even if the first request
-// cannot fit, stale deployments must not revert to daily-only admission.
-export async function armAllocation(allocation: Allocation) {
+function scheduleKey(first: string, second: string) {
+  return {
+    id: hashRateLimitSubject(scheduleScope, first),
+    subjectHash: hashRateLimitSubject(scheduleScope, first + "/" + second),
+  };
+}
+
+// Pin at most one successor per first window. This row authorizes no spend
+// by itself, and an edited or missing schedule cannot disturb the first row.
+export async function armAllocation(allocation: Allocation, env: TranslationEnv) {
+  if (allocation.predecessor) return;
   const { db } = await import("@/lib/db");
-  await db.rateLimitBucket.createMany({
-    data: [{ id: allocationId, ...allocationRow(allocation, 0) }], skipDuplicates: true,
+  const now = new Date();
+  if (+now < allocation.from || +now >= allocation.until) throw new TranslationRecoveryLimit();
+  const data = [{ id: allocationId, ...allocationRow(allocation, 0) }];
+  if (env.TRANSLATION_ALLOCATION_NEXT_END) {
+    try {
+      const next = successor(env, allocation);
+      data.push({ ...scheduleKey(allocation.fingerprint, next.fingerprint), scope: scheduleScope,
+        count: 0, createdAt: now, resetAt: new Date(next.until) });
+    } catch (error) {
+      if (!(error instanceof TranslationRecoveryLimit)) throw error;
+      // A malformed successor stays disabled. Keep the current allowance.
+    }
+  }
+  if (data.length === 1) {
+    await db.rateLimitBucket.createMany({ data, skipDuplicates: true });
+    return;
+  }
+  await db.$transaction(async tx => {
+    await tx.rateLimitBucket.createMany({ data, skipDuplicates: true });
+    // The insert can wait on another instance. Never backdate a late pin.
+    if (Date.now() >= allocation.until) throw new TranslationRecoveryLimit();
   });
 }
 
@@ -76,6 +128,16 @@ export async function armAllocation(allocation: Allocation) {
 export async function chargeAllocation(tx: Prisma.TransactionClient, allocation: Allocation, cost: number) {
   const where = { id: allocationId };
   const existing = await tx.rateLimitBucket.findUniqueOrThrow({ where });
+  if (allocation.predecessor) {
+    const { id, subjectHash } = scheduleKey(allocation.predecessor, allocation.fingerprint);
+    const pin = await tx.rateLimitBucket.findUnique({ where: { id } });
+    if (pin?.subjectHash !== subjectHash || +pin.createdAt >= allocation.from) {
+      throw new TranslationRecoveryLimit(3600);
+    }
+  }
+  // An admission can wait for another instance across the boundary.
+  const now = Date.now();
+  if (now < allocation.from || now >= allocation.until) throw new TranslationRecoveryLimit();
   const { count, warning } = planAllocation(allocation, cost, existing);
   await tx.rateLimitBucket.update({ where, data: allocationRow(allocation, count) });
   return warning;
