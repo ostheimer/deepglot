@@ -1,4 +1,4 @@
-import { reserveRecovery } from "./translation-recovery";
+import { reserveDispatch, type DispatchReservation } from "./translation-recovery";
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { AiBudgetError } from "./ai-budget-math";
@@ -35,7 +35,7 @@ const receiptStore = new PrismaApiIdempotencyStore();
 async function readAiScope(input: { projectId: string; userId: string; translationId: string;
   expectedUpdatedAt: Date; action: WorkspaceAiAction; previewExpiresAt: Date },
   locked: boolean, reserveWords = false, expectedFingerprint?: string,
-  receipt?: { scope: string; keyHash: string; ownerToken: string }) {
+  receipt?: { scope: string; keyHash: string; ownerToken: string; reservation?: DispatchReservation }) {
   return db.$transaction(async (tx) => {
     if (!(await lockAndValidateProjectLanguageWrite(tx, { projectId: input.projectId })))
       throw new TranslationWorkflowError("NOT_FOUND", "Project not found.");
@@ -144,6 +144,8 @@ async function readAiScope(input: { projectId: string; userId: string; translati
           AND "status" = 'PROCESSING' AND "ownerToken" = ${receipt.ownerToken}
       `;
       if (marked !== 1) throw new TranslationWorkflowError("STALE_UPDATE", "The AI dispatch claim expired. Preview again.");
+      // Roll back quota, tenant funds and the receipt if a lock spanned the cutover.
+      receipt.reservation?.assertCurrent();
     }
     return { row, project, config, rules, words, limit, used, month, fingerprint, dispatchInput, approval };
   }, { timeout: 15_000 });
@@ -210,13 +212,13 @@ export async function runWorkspaceAi(input: { projectId: string; userId: string;
 
   let velocityReservation: { organizationId: string; words: number; reservationResetAt: Date } | null = null;
   let state: Awaited<ReturnType<typeof readAiScope>>;
-  let restartLimit: number | undefined;
+  let reservation: DispatchReservation | undefined;
   try {
     if (Date.now() > input.previewExpiresAt.getTime())
       throw new TranslationWorkflowError("STALE_UPDATE", "The AI preview expired. Preview again.");
     const first = await readAiScope(input, true, false, input.fingerprint);
     if (needsRecovery(first.config, process.env)) {
-      restartLimit = await reserveRecovery([first.config], [first.dispatchInput], process.env);
+      reservation = await reserveDispatch([first.config], [first.dispatchInput], process.env);
     }
     const velocity = await consumeTranslateWordVelocity({ organizationId: first.project.organizationId,
       words: first.words, limit: getTranslateWordVelocityPolicy(first.limit).limit });
@@ -226,7 +228,7 @@ export async function runWorkspaceAi(input: { projectId: string; userId: string;
       reservationResetAt: velocity.resetAt };
     // Final locked permission, settings, glossary, version and quota boundary.
     // Reserve monthly words atomically under the organization row lock.
-    state = await readAiScope(input, true, true, input.fingerprint, { scope, keyHash, ownerToken });
+    state = await readAiScope(input, true, true, input.fingerprint, { scope, keyHash, ownerToken, reservation });
   } catch (error) {
     if (velocityReservation) await releaseTranslateWordVelocity(velocityReservation).catch(() => {});
     await receiptStore.release({ scope, keyHash, ownerToken }).catch(() => {});
@@ -239,9 +241,9 @@ export async function runWorkspaceAi(input: { projectId: string; userId: string;
     let result: Awaited<ReturnType<typeof translateWorkspaceSuggestionOnce>>;
     try {
       result = await translateWorkspaceSuggestionOnce(state.dispatchInput, {
-        ...state.config, maxOutputUnits: Math.min(state.approval.maxOutputUnits, restartLimit ?? Infinity),
+        ...state.config, maxOutputUnits: Math.min(state.approval.maxOutputUnits, reservation?.limit ?? Infinity),
         onUsage: (reported) => { usage = reported; },
-      });
+      }, process.env, reservation);
     } finally {
       await settleAiSpend(state.approval.reservationId, usage);
     }

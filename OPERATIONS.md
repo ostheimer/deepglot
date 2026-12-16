@@ -532,3 +532,88 @@ make the fallback work.
    persistence and actual spend again after promotion and at the first reset.
    Existing API, velocity, monthly and any enabled tenant limits still apply.
    Never enable tenant enforcement as a substitute for this shared limit.
+
+### Non-renewing translation allowance
+
+Keep the existing regular daily and minute settings. For a one-time bridge or
+one billing period, set **all four** values together on Production. Use only a
+verified, already available share. Exclude pending credits, other workloads,
+prior consumption and unresolved charges before assigning the share.
+
+| Variable | Required value |
+| --- | --- |
+| `TRANSLATION_ALLOCATION_START` | Inclusive UTC instant, ISO 8601 with seconds and Z |
+| `TRANSLATION_ALLOCATION_END` | Exclusive UTC instant in the same format, optional three-digit milliseconds |
+| `TRANSLATION_ALLOCATION_CENTS` | Available local share in positive whole USD cents |
+| `TRANSLATION_ALLOCATION_RESERVE_CENTS` | Positive safety margin in cents, strictly smaller than the share |
+
+The technical integer limit for each amount is 214748 cents. The usable limit
+is the share minus the margin. Keep headroom for unreported and in-flight usage
+at cutover. This covers the guarded translation path only. Other project models,
+external applications and organization-wide usage require separate accounting.
+Do not allocate the same funds twice.
+
+1. Before first activation, verify the existing operations recipient and sender.
+   Deploy the guard everywhere first. Retire deployments without this guard and
+   allow in-flight work to finish before fixing the available balance. With no
+   allocation ever booked and all allocation settings absent the daily policy continues.
+   Partial, malformed, future or expired settings block new guarded work.
+2. Use a fixed end for the bridge even if the credit date is unknown. A period
+   may span calendar boundaries. The first valid admission attempt pins
+   the initial window even when it cannot afford that request. Removing
+   settings, changing amounts or overlapping this window cannot refill it.
+   Preserve the persistent allocation row even after expiry.
+   Only a newly approved, explicitly configured window starting at or after the
+   previous end can open a fresh allowance. Use a fresh balance assessment.
+   Never roll back to an older build without the guard. Pause with
+   `TRANSLATION_RECOVERY_MODE=off` if needed.
+3. With the allowance active, each admission locks the same minute and daily counters and reserves the
+   period cost in one transaction. Retry requests and separately approved repair
+   calls need fresh capacity. A rejected admission rolls back all three counters.
+   The same cost is checked against both money limits, never added twice to the
+   period. Cache hits need no new allocation. Seven slots admit one full 50-item
+   batch or seven single calls per fixed window. A full batch leaves no slot for
+   repairs. Respect 429 and Retry-After. Do not drain a backlog or raise limits.
+4. At 75% of usable reservations or the first attempted overrun, one warning per
+   allocation uses the existing operations email path. Verify receipt separately.
+   A missing or unconfirmed receipt logs `allocation notification unavailable`.
+   Inspect remaining funds and the end date before any change. Warnings require
+   traffic and do not renew or raise the limit.
+5. Keep conservative reservations, including timeouts and unknown outcomes.
+   Token receipts alone cannot safely release funds. Any future settlement must
+   match a unique attempt, confirmed model, complete billable usage and tariff,
+   then atomically replace that attempt's hold once in its original windows.
+   Never subtract aggregate provider totals or release against a later window.
+
+#### Schedule one adjacent allowance
+
+Keep the four current values unchanged. To authorize exactly one additional
+window, deploy these three optional settings together **before** the current
+end. The next start is always the current exclusive end. The same formats
+and safety margin rules apply to both windows.
+
+| Variable | Required value for the successor |
+| --- | --- |
+| `TRANSLATION_ALLOCATION_NEXT_END` | Exclusive UTC instant strictly later than the current end |
+| `TRANSLATION_ALLOCATION_NEXT_CENTS` | Separately approved share in whole USD cents |
+| `TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS` | Positive reserve below that share |
+
+The first valid schedule seen during a current guarded admission is pinned
+even if the minute limit rejects the request. Before cutover, verify on
+organic traffic that a `translation:allocation:next` row exists for this
+schedule with the expected end. Cache hits do not arm it. A deployment alone
+does not prove activation. Do not edit the pinned schedule or delete its row.
+Missing or invalid successor settings leave the current allowance unchanged.
+
+At cutover, only a matching pre-recorded schedule can open the successor.
+Missing, late or conflicting settings keep new guarded work paused.
+Unused funds expire. Minute and daily limits continue independently.
+A queued call or fallback reserved under the old allowance cannot use that
+reservation after cutover. Each allowance has its own warning. The second
+end stops admission without a third window or automatic renewal.
+
+Run the shared-counter integration test only against a fresh, disposable local
+PostgreSQL database with the project schema. Set
+`DEEPGLOT_ALLOCATION_TEST_DATABASE_URL` to that same test database URL.
+The test refuses existing translation counters and leaves its test rows in place.
+It uses simulated provider and notification responses.

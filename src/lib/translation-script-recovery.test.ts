@@ -256,3 +256,40 @@ test("no regular retry when tenant enforcement lacks its gate or the root was a 
   assert.equal(f.calls.length, 2);
   assert.equal(f.buckets.length, 4);
 });
+
+test("regular repair rechecks hosted approval after the individual gate", async t => {
+  const f = harness(t, true);
+  const settings = { ...hosted };
+  const gate = f.options.spendControl!;
+  f.options.spendControl = { beforeAttempt: async (candidate, batch) => {
+    const approval = await gate.beforeAttempt(candidate, batch);
+    if (batch.texts.length === 1) settings.TRANSLATION_RECOVERY_MODE = "trial";
+    return approval;
+  } };
+  const result = await translateTexts(input, settings, null, f.options);
+  assert.equal(result[0].originalFallback, true);
+  assert.equal(result[1].text, valid);
+  assert.deepEqual(f.calls, ["primary"]);
+  assert.deepEqual(f.counts(), { dispatches: 1, missing: 0, approvals: 2, settled: 2 });
+});
+
+test("the last primary check rejects a newly required allocation before counting a dispatch", async t => {
+  const f = harness(t, true);
+  const settings: Record<string, string> = { ...hosted };
+  const receipts: unknown[] = [];
+  f.options.spendControl = { beforeAttempt: async () => ({
+    get maxOutputUnits() {
+      Object.assign(settings, {
+        TRANSLATION_ALLOCATION_START: new Date(Date.now() - 60_000).toISOString(),
+        TRANSLATION_ALLOCATION_END: new Date(Date.now() + 60_000).toISOString(),
+        TRANSLATION_ALLOCATION_CENTS: "10", TRANSLATION_ALLOCATION_RESERVE_CENTS: "1",
+      });
+      return 2000;
+    },
+    settle: async usage => { receipts.push(usage); },
+  }) };
+  await assert.rejects(translateTexts(input, settings, null, f.options), TranslationRecoveryLimit);
+  assert.deepEqual(f.calls, []);
+  assert.equal(f.counts().dispatches, 0);
+  assert.deepEqual(receipts, [{ inputUnits: 0, outputUnits: 0 }]);
+});

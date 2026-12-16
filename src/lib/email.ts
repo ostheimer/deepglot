@@ -939,7 +939,17 @@ export async function sendActivityDigestEmail({
 }
 
 /** Operations only. Never infer an address from a tenant, sender or billing contact. */
-export async function sendTranslationFailureAlert() {
+export function sendTranslationFailureAlert() {
+  return sendTranslationOperationsAlert("Deepglot translation failures",
+    "At least five requests encountered translation errors within five minutes. Check provider availability, model settings and recovery limits in OPERATIONS.md.");
+}
+
+export function sendTranslationAllocationAlert() {
+  return sendTranslationOperationsAlert("Deepglot translation budget warning",
+    "Translation reservations have reached 75% of the local allowance or a request would exceed it. Check remaining funds and the approved end date in OPERATIONS.md before any change.");
+}
+
+async function sendTranslationOperationsAlert(subject: string, text: string) {
   const config = getCloudflareEmailConfig();
   const to = process.env.DEEPGLOT_TRANSLATION_ALERT_EMAIL?.trim();
   if (!config || !to) return false;
@@ -949,8 +959,7 @@ export async function sendTranslationFailureAlert() {
     headers: { Authorization: `Bearer ${config.apiToken}`, "Content-Type": "application/json" },
     body: JSON.stringify({
       from: config.from, to,
-      subject: "Deepglot translation failures",
-      text: "At least five requests encountered translation errors within five minutes. Check provider availability, model settings and recovery limits in OPERATIONS.md.",
+      subject, text,
     }),
   });
   const result = await response.json() as CloudflareEmailResponse;
