@@ -173,3 +173,14 @@ test("preview test-login seed locks and validates its fixed de target-language w
   assert.match(testLogin.slice(guard, firstSeedWrite), /sourceLanguages:\s*\["de"\]/);
   assert.match(testLogin.slice(guard, firstSeedWrite), /targetLanguages:\s*\["en", "fr"\]/);
 });
+
+test("machine writes recheck late manual edits under the project lock before any upsert", () => {
+  const route = source("src/app/api/translate/route.ts");
+  const lock = route.indexOf("lockProjectRuntimeConfiguration(tx, project.id)");
+  const read = route.indexOf("const manualEdits = await tx.translation.findMany", lock);
+  const write = route.indexOf("tx.translation.upsert(", lock);
+  assert.ok(lock >= 0 && read > lock && write > read);
+  const protectedSection = route.slice(read, write);
+  assert.match(protectedSection, /isManual: true/);
+  assert.match(protectedSection, /translatedTexts\[item.index\] = manualText;\s+continue;/);
+});

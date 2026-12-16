@@ -1,4 +1,6 @@
 export type TranslationResult = {
+  /** Unmasked original after a rejected machine result. */
+  originalFallback?: true;
   detectedSourceLanguage?: string;
   text: string;
 };

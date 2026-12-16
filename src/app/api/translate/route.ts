@@ -779,6 +779,7 @@ export async function executeAuthenticatedTranslateRequest(
           undefined,
           providerSettings,
           {
+            scriptCheckOriginals: pendingTranslations.map((item) => texts[item.index]),
             spendControl: selectAiBudgetSpendControl(aiBudgetEnforcement, {
               beforeAttempt: async (candidate, input) => {
                 validateTranslationProviderConfig(candidate);
@@ -913,10 +914,9 @@ export async function executeAuthenticatedTranslateRequest(
             }
 
             for (const [resultIndex, item] of pendingTranslations.entries()) {
-              const translated = restoreGlossaryTerms(
-                results[resultIndex].text,
-                item.protection,
-              );
+              const translated = results[resultIndex].originalFallback
+                ? texts[item.index]
+                : restoreGlossaryTerms(results[resultIndex].text, item.protection);
 
               assertPostgresTextFields(
                 {

@@ -1,3 +1,5 @@
+import { AiBudgetError } from "@/lib/ai-budget-math";
+import { unexpectedTranslationScript } from "@/lib/translation-script";
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
 import { translateWithOpenAICompatible } from "@/lib/openai";
@@ -12,6 +14,7 @@ import {
   TranslationProviderCountMismatchError,
   TranslationProviderResponseError,
   providerAbortSignal,
+  resolveProviderTimeoutMs,
   type TranslateTextsInput,
   type TranslationEnv,
   type TranslationProviderName,
@@ -263,6 +266,8 @@ function countMismatchIsolationLimits(
 export const DEFAULT_TRANSLATION_REQUEST_TIMEOUT_MS = 100_000;
 
 export type TranslationExecutionOptions = {
+  /** Fresh machine work only, in input order, before glossary masking. */
+  scriptCheckOriginals?: readonly string[];
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -332,6 +337,7 @@ export class TranslationCountMismatchDeadlineError extends Error {
 }
 
 type TranslationChunkBudget = {
+  successfulProvider?: TranslationProviderConfig;
   providerCalls: number;
   maxProviderCalls: number;
   /**
@@ -403,6 +409,7 @@ type ProviderCallSlots = ReturnType<typeof createProviderCallSlots>;
 type TranslationRootChunkResult =
   | {
       kind: "translated";
+      budget: TranslationChunkBudget;
       translations: TranslationResult[];
     }
   | {
@@ -538,7 +545,7 @@ export async function translateTexts(
             true,
             executionOptions?.spendControl,
           );
-          return { kind: "translated", translations };
+          return { kind: "translated", translations, budget };
         } catch (error) {
           if (error instanceof TranslationRootCountMismatchError) {
             return {
@@ -559,15 +566,56 @@ export async function translateTexts(
       }
     );
 
+    // Run after all normal work. A successful multi-text root has unused
+    // singleton slots in its existing preflight quote. Reuse at most ONE of
+    // those slots for the same provider, never another chain or a new timer.
+    const finish = async (results: TranslationResult[]) => {
+      const originals = executionOptions?.scriptCheckOriginals;
+      if (!originals) return results;
+      let attempted = false;
+      for (const [index, result] of results.entries()) {
+        const original = originals[index];
+        if (!unexpectedTranslationScript(original, result.text, input.targetLang)) continue;
+        results[index] = { text: original, originalFallback: true };
+        const root = rootChunks[Math.floor(index / size)];
+        const spendControl = executionOptions.spendControl;
+        if (attempted || !spendControl || root.kind !== "translated" ||
+            chunks[Math.floor(index / size)].length < 2 ||
+            !root.budget.successfulProvider ||
+            root.budget.providerCalls >= root.budget.maxProviderCalls ||
+            requestDeadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) continue;
+
+        attempted = true;
+        try {
+          const [replacement] = await translateChunk(
+            { ...input, texts: [input.texts[index]] }, env,
+            [root.budget.successfulProvider], requestSignal, root.budget,
+            providerCallSlots, 1, false, spendControl,
+          );
+          if (replacement?.text.trim() &&
+              !unexpectedTranslationScript(original, replacement.text, input.targetLang)) {
+            results[index] = replacement;
+          }
+        } catch (error) {
+          // A denied spend or a failed optional repair leaves the original.
+          // Never mask revocation, stale configuration or caller cancellation.
+          executionOptions.signal?.throwIfAborted();
+          if (!(error instanceof AiBudgetError && error.code === "budget_exhausted") &&
+              !isProviderFailoverError(error)) throw error;
+        }
+      }
+      return results;
+    };
+
     const mismatchTextCount = rootChunks.reduce(
       (total, root) =>
         total + (root.kind === "count_mismatch" ? root.texts.length : 0),
       0
     );
     if (mismatchTextCount === 0) {
-      return rootChunks.flatMap((root) =>
+      return await finish(rootChunks.flatMap((root) =>
         root.kind === "translated" ? root.translations : []
-      );
+      ));
     }
 
     // A real calibration wave must not start when the completed root phase has
@@ -731,11 +779,11 @@ export async function translateTexts(
       recoveredByRoot.set(rootIndex, recovered);
     }
 
-    return rootChunks.flatMap((root, rootIndex) =>
+    return await finish(rootChunks.flatMap((root, rootIndex) =>
       root.kind === "translated"
         ? root.translations
         : (recoveredByRoot.get(rootIndex) ?? [])
-    );
+    ));
   } finally {
     clearTimeout(requestTimeoutTimer);
   }
@@ -807,6 +855,7 @@ async function translateChunk(
           );
         }
       }
+      if (isolationDepth === 0) budget.successfulProvider = candidate;
       return results;
     } catch (error) {
       lastError = error;

@@ -8,14 +8,16 @@ const bad = "Kılavuzu порталдан okuyun";
 const good = "Kılavuzu portaldan okuyun";
 const env = { TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "offline" };
 
-function fixture(t: TestContext, answers: string[][]) {
+function fixture(t: TestContext, answers: (string[] | number)[]) {
   const calls: string[][] = [];
   const reserved: string[][] = [];
   let settled = 0;
   t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     calls.push(JSON.parse(body.messages[1].content).texts);
-    const translations = (answers.shift() ?? []).map(text => ({ text }));
+    const answer = answers.shift() ?? [];
+    if (typeof answer === "number") return new Response("fixture", { status: answer });
+    const translations = answer.map(text => ({ text }));
     return Response.json({ choices: [{ message: { content: JSON.stringify({ translations }) } }] });
   });
   const control: NonNullable<TranslationExecutionOptions["spendControl"]> = {
@@ -74,4 +76,26 @@ test("keep copied text, original scripts, regional variants and multilingual wri
   assert.deepEqual(await f.run(source, {}, "unknown"), ["東京", "Δοκιμή"]);
   assert.deepEqual(await f.run(source, { scriptCheckOriginals: undefined }), [bad, good]);
   assert.equal(f.calls.length, 6);
+});
+
+test("failed optional provider response cannot discard good siblings or leak the response", async t => {
+  const logged = t.mock.method(console, "error", () => {});
+  const f = fixture(t, [[bad, good], 400]);
+  assert.deepEqual(await f.run(), [source[0], good]);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.settled(), 2);
+  assert.equal(logged.mock.callCount(), 0);
+});
+
+test("do not swallow revoked access or settlement failures during repair", async t => {
+  const f = fixture(t, [[bad, good], [bad, good], [good]]);
+  const spendControl = { beforeAttempt: async (...args: Parameters<typeof f.control.beforeAttempt>) => {
+    if (f.calls.length === 1) throw new AiBudgetError("actor_revoked", "revoked");
+    return f.control.beforeAttempt(...args);
+  }};
+  await assert.rejects(f.run(source, { spendControl }), /revoked/);
+  const accounting = { beforeAttempt: async () => ({ maxOutputUnits: 500, settle: async () => {
+    if (f.calls.length === 3) throw new Error("accounting 503");
+  }}) };
+  await assert.rejects(f.run(source, { spendControl: accounting }), /accounting 503/);
 });

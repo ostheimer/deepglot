@@ -253,6 +253,8 @@ $script = '<script>const sample = ' . json_encode($literal) . ';</script>';
 $fixture = '<html><head>' . $script . '</head><body>'
     . $heading . '<p>Outside</p><H6 data-test="a > b"> <P class="inner">Another</P><p>Last</p></H6>'
     . '<h3></h3><p>Sibling</p><!--' . $literal . '--></body></html>';
+$large = '<html><head><script>' . str_repeat('x', 1200000) . '</script></head><body>' . $heading . '</body></html>';
+rawAssert(str_contains($buffer->processSource($large), $heading), 'Large inline scripts must not disable heading protection');
 $source = $buffer->processSource($fixture);
 $target = $buffer->process($fixture, 'en');
 rawAssert(str_contains($source, $heading . '<p>Outside</p>'), 'Source heading must contain its paragraph only');
