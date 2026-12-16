@@ -937,3 +937,25 @@ export async function sendActivityDigestEmail({
     result: data.result,
   };
 }
+
+/** Operations only. Never infer an address from a tenant, sender or billing contact. */
+export async function sendTranslationFailureAlert() {
+  const config = getCloudflareEmailConfig();
+  const to = process.env.DEEPGLOT_TRANSLATION_ALERT_EMAIL?.trim();
+  if (!config || !to) return false;
+  const response = await fetch(buildCloudflareEmailApiUrl(config.accountId), {
+    method: "POST",
+    signal: AbortSignal.timeout(3000),
+    headers: { Authorization: `Bearer ${config.apiToken}`, "Content-Type": "application/json" },
+    body: JSON.stringify({
+      from: config.from, to,
+      subject: "Deepglot translation failures",
+      text: "At least five requests encountered translation errors within five minutes. Check provider availability, model settings and recovery limits in OPERATIONS.md.",
+    }),
+  });
+  const result = await response.json() as CloudflareEmailResponse;
+  const includesRecipient = (addresses?: string[]) =>
+    addresses?.some(address => address.trim().toLowerCase() === to.toLowerCase()) ?? false;
+  return response.ok && result.success && !includesRecipient(result.result?.permanent_bounces) &&
+    (includesRecipient(result.result?.queued) || includesRecipient(result.result?.delivered));
+}
