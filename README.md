@@ -507,7 +507,7 @@ Recommended environment matrix:
 - `Production`
   - set `AUTH_URL`, `NEXTAUTH_URL`, and `NEXT_PUBLIC_APP_URL` to the canonical production domain
   - set `TRANSLATION_PROVIDER=openai`
-  - set `OPENAI_TRANSLATION_MODEL=gpt-5-mini`
+  - set `OPENAI_TRANSLATION_MODEL=gpt-6-luna`
   - point both database URLs to Neon `prod`
 
 Stripe acceptance can be checked without creating charges:
@@ -584,7 +584,7 @@ The translation flow uses a provider abstraction:
 
 - `TRANSLATION_PROVIDER` accepts `openai`, `openrouter`, `ollama`, `openai-compatible`, `deepl`, `gemini`, or `mock`.
 - Without an explicit `TRANSLATION_PROVIDER`, the app auto-selects by the first credential present, in this order: `gemini` (`GEMINI_API_KEY`) → `openai` (`OPENAI_API_KEY`) → `openrouter` (`OPENROUTER_API_KEY`) → `deepl` (`DEEPL_API_KEY`) → `ollama` (`OLLAMA_BASE_URL`), otherwise `mock` in `development` and `test`.
-- `OPENAI_TRANSLATION_MODEL` controls the model for the OpenAI provider (current production default: `gpt-5-mini`).
+- `OPENAI_TRANSLATION_MODEL` controls the model for the OpenAI provider (code default: `gpt-6-luna`).
 - `GEMINI_API_KEY`, `GEMINI_TRANSLATION_MODEL`, and `GEMINI_BASE_URL` configure the Gemini provider (default model: `gemini-3.1-flash-lite` — the stable id; never point the default at a `-preview` alias, Google retires those once the stable ships).
 - `OPENROUTER_API_KEY` and `OPENROUTER_TRANSLATION_MODEL` configure the OpenRouter gateway.
 - `OLLAMA_BASE_URL` and `OLLAMA_TRANSLATION_MODEL` configure a local Ollama instance.
@@ -595,7 +595,9 @@ The translation flow uses a provider abstraction:
 
 ### Fallback provider configuration
 
-When the primary provider fails with quota exhaustion, a rate limit (429), a server error (5xx), a supported connection-level failure such as `ETIMEDOUT`/`ECONNRESET`, or an invalid provider-response contract, Deepglot automatically tries the configured fallback chain. Auth errors, validation errors, and other 4xx failures propagate immediately. If every attempted provider returns only a count mismatch for the same multi-text chunk, the bounded isolation described above runs after the chain is exhausted; other failure classes never enter that split path.
+On Vercel the new default is gated. Read [the recovery procedure](OPERATIONS.md#translation-recovery) before deploying. A configured fallback still requires its own authorization. An expired or missing recovery grant pauses affected fresh requests with HTTP 429. Cache hits remain available. Check both the project model and the provider-specific and generic environment overrides. Retired environment aliases on official endpoints resolve to Luna. Project selections are preserved. The OpenRouter code default is `openai/gpt-6-luna` for self-hosted use.
+
+When OpenAI returns HTTP 404 with the exact JSON field `error.code=model_not_found`, or the primary provider fails with quota exhaustion, a rate limit (429), a server error (5xx), a supported connection-level failure such as `ETIMEDOUT`/`ECONNRESET`, or an invalid provider-response contract, Deepglot automatically tries the configured fallback chain. Auth errors, validation errors, and other 4xx failures propagate immediately. If every attempted provider returns only a count mismatch for the same multi-text chunk, the bounded isolation described above runs after the chain is exhausted; other failure classes never enter that split path.
 
 - `TRANSLATION_FALLBACK_PROVIDERS` accepts a comma-separated list of provider names (e.g. `gemini,openai`).
 - Default fallback chain when the variable is unset: `gemini,openai` — these providers are only included if they have valid API credentials configured; unconfigured providers are silently skipped (defined in `src/lib/translation-config.ts`).

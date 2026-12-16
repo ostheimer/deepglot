@@ -9,6 +9,7 @@ import {
 import {
   DEFAULT_OPENAI_BASE_URL,
   DEFAULT_OPENAI_TRANSLATION_MODEL,
+  resolveTranslationProviderConfig,
   type TranslationProviderConfig,
   validateTranslationProviderConfig,
 } from "@/lib/translation-config";
@@ -29,9 +30,15 @@ function getChatCompletionsUrl(baseUrl: string) {
     : `${trimmed}/chat/completions`;
 }
 
+export class OpenAIHttpError extends Error {
+  constructor(readonly status: number, readonly missingModel: boolean, label: string, code: string) {
+    super(`${label} API error ${status}: ${code}`);
+  }
+}
+
 function shouldOmitTemperature(model: string) {
   const lower = model.toLowerCase();
-  return lower.startsWith("gpt-5") || lower.startsWith("o1") || lower.startsWith("o3");
+  return /^(openai\/)?gpt-[56]/.test(lower) || lower.startsWith("o1") || lower.startsWith("o3");
 }
 
 function getProviderErrorLabel(provider: TranslationProviderName) {
@@ -44,6 +51,8 @@ function getProviderErrorLabel(provider: TranslationProviderName) {
       return "Ollama";
     case "openai-compatible":
       return "OpenAI-compatible provider";
+    case "gemini":
+      return "Gemini";
     case "deepl":
       return "DeepL";
     case "mock":
@@ -173,6 +182,7 @@ export async function translateWithOpenAICompatible(
 
   const body = {
     model,
+    ...((model === "gpt-6-luna" || model === "openai/gpt-6-luna") && { reasoning_effort: "none" }),
     response_format: { type: "json_object" },
     messages: [
       {
@@ -207,10 +217,11 @@ export async function translateWithOpenAICompatible(
   });
 
   if (!response.ok) {
-    const error = await response.text();
-    throw new Error(
-      `${getProviderErrorLabel(config.provider)} API error ${response.status}: ${error}`
-    );
+    const body = await response.json().catch(() => null);
+    const missingModel = response.status === 404 && body?.error?.code === "model_not_found";
+    const code = missingModel ? "model_not_found" :
+      response.status === 429 && body?.error?.type === "insufficient_quota" ? "insufficient_quota" : "provider_error";
+    throw new OpenAIHttpError(response.status, missingModel, getProviderErrorLabel(config.provider), code);
   }
 
   let rawData: unknown;
@@ -241,10 +252,7 @@ export function translateWithOpenAI(
   input: TranslateTextsInput,
   env: Record<string, string | undefined> = process.env
 ) {
-  return translateWithOpenAICompatible(input, {
-    provider: "openai",
-    model: env.OPENAI_TRANSLATION_MODEL || DEFAULT_OPENAI_TRANSLATION_MODEL,
-    baseUrl: env.OPENAI_BASE_URL || DEFAULT_OPENAI_BASE_URL,
-    apiKey: env.OPENAI_API_KEY,
-  });
+  return translateWithOpenAICompatible(input, resolveTranslationProviderConfig({
+    env: { ...env, TRANSLATION_PROVIDER: "openai" },
+  }));
 }

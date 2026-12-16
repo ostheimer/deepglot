@@ -1,3 +1,4 @@
+import { reserveRecovery } from "./translation-recovery";
 import { createHash } from "node:crypto";
 import { Prisma } from "@prisma/client";
 import { AiBudgetError } from "./ai-budget-math";
@@ -9,7 +10,7 @@ import { getEffectiveWordsLimit } from "./billing-plans";
 import { canAccessProject, canManageProject } from "./project-access-policy";
 import { lockAndValidateProjectLanguageWrite } from "./project-runtime-configuration-lock";
 import { buildTranslationContext } from "./translation-context-settings";
-import { resolveTranslationProviderConfig, validateTranslationProviderConfig } from "./translation-config";
+import { needsRecovery, resolveTranslationProviderConfig, validateTranslationProviderConfig } from "./translation-config";
 import { countWords } from "./translation-types";
 import type { TranslateTextsInput } from "./translation-types";
 import { getUsageMonthKey, incrementUsageRecord } from "./translation-batches";
@@ -209,10 +210,14 @@ export async function runWorkspaceAi(input: { projectId: string; userId: string;
 
   let velocityReservation: { organizationId: string; words: number; reservationResetAt: Date } | null = null;
   let state: Awaited<ReturnType<typeof readAiScope>>;
+  let restartLimit: number | undefined;
   try {
     if (Date.now() > input.previewExpiresAt.getTime())
       throw new TranslationWorkflowError("STALE_UPDATE", "The AI preview expired. Preview again.");
     const first = await readAiScope(input, true, false, input.fingerprint);
+    if (needsRecovery(first.config, process.env)) {
+      restartLimit = await reserveRecovery([first.config], [first.dispatchInput], process.env);
+    }
     const velocity = await consumeTranslateWordVelocity({ organizationId: first.project.organizationId,
       words: first.words, limit: getTranslateWordVelocityPolicy(first.limit).limit });
     if (!velocity.allowed)
@@ -234,7 +239,7 @@ export async function runWorkspaceAi(input: { projectId: string; userId: string;
     let result: Awaited<ReturnType<typeof translateWorkspaceSuggestionOnce>>;
     try {
       result = await translateWorkspaceSuggestionOnce(state.dispatchInput, {
-        ...state.config, maxOutputUnits: state.approval.maxOutputUnits,
+        ...state.config, maxOutputUnits: Math.min(state.approval.maxOutputUnits, restartLimit ?? Infinity),
         onUsage: (reported) => { usage = reported; },
       });
     } finally {

@@ -419,3 +419,75 @@ UPDATE "Subscription" SET "wordsLimit" = <new_limit> WHERE "organizationId" = '<
 > **Note:** `Subscription.wordsLimit` is only fully honoured when the subscription status is `ACTIVE` or `TRIALING`. For other statuses, `getEffectiveWordsLimit()` caps the effective limit regardless of the stored value — verify the subscription status before raising the limit.
 
 After the update, clear the plugin transient so the status endpoint reflects the live ping instead of the stale 402-set value (`wp transient delete deepglot_quota_exhausted`), then re-run the plugin test-connection — the `quota_probe` ping verifies the quota gate is genuinely open even on cache hits.
+
+## Translation recovery
+
+This is a time-limited incident restart, not a standing spend authorization.
+The [OpenAI retirement schedule](https://developers.openai.com/api/docs/deprecations)
+lists December 11, 2026 for GPT-5 mini. On the official OpenAI and OpenRouter endpoints,
+a retired environment alias (including the dated snapshot) resolves to
+`gpt-6-luna` and `openai/gpt-6-luna`, respectively. Explicit project choices and
+custom gateway aliases are preserved. Never change a project key or approval to
+make the fallback work.
+
+### Before deployment
+
+1. Check the production deployment, provider, base URL, provider-specific model,
+   generic model, fallback order, project overrides and AI budget policies without
+   exposing secrets. Confirm the effective model using the existing account's
+   read-only model listing. Update stale environment settings on the authorized
+   deployment too. Check the model supports Chat Completions, JSON output,
+   reasoning effort `none` and the output cap. Never test with customer data.
+2. Recheck [OpenAI pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
+   and [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing). Reviewed
+   standard text input/output prices in USD per million tokens are 0.10/0.50
+   for Luna (cache writes 0.125) and 0.25/1.50 for Gemini 3.1 Flash-Lite.
+   Do not activate if rates, routing, region or processing tiers could exceed
+   the reservation. A lower unit price does not bound backlog cost.
+3. Confirm an authorized operations mailbox via `DEEPGLOT_TRANSLATION_ALERT_EMAIL`
+   and the existing Cloudflare email setup. Do not infer the destination from a
+   customer, sender or billing address. Verify acceptance and delivery with
+   operations before relying on mail. Five failed requests or requests with a
+   missing model in a fixed five-minute window trigger one content-free incident
+   message per hour across instances, even when fallback succeeded. A missing
+   recipient, provider error or absent delivery/queue receipt logs
+   `incident notification unavailable`. Do not send test messages without approval.
+4. Keep Preview on mock or isolated synthetic responses. Verify a fresh result,
+   cache hit, disabled grant, missing-model fallback, a full 50-string batch,
+   rejected retries and alert deduplication. Coordinate any extra quality retries
+   with the same admission path. Never process a backlog as a test.
+
+### Controlled restart
+
+- Without a grant, hosted Luna, retired pins and new missing-model failovers
+  cannot incur provider spend. Unrelated existing model configurations retain
+  their prior behavior throughout and after the trial. Only the affected
+  hosted path is restricted to official OpenAI Luna and, with separate
+  approval, official Gemini 3.1 Flash-Lite as fallback. OpenRouter Luna is
+  a self-hosted alternative only during recovery. Do not change tenant budgets.
+- Only after approval, set `TRANSLATION_RECOVERY_CENTS` to the authorized whole
+  USD cents (1–100) and `TRANSLATION_RECOVERY_UNTIL` to a fixed UTC ISO timestamp
+  within 24 hours. An expired or invalid grant blocks dispatch. Never extend or
+  increase it automatically. Leave `TRANSLATION_RECOVERY_GEMINI` empty unless
+  the higher price and routing were explicitly approved, then use `approved`.
+  Only configured, eligible fallbacks are considered.
+- Set `TRANSLATION_RECOVERY_PER_MINUTE` to 1–5 (default 5). The database
+  reserves at most that many trial attempts per fixed minute across instances,
+  including all eligible root fallback calls up front.
+  Both the grant (keyed by its fixed expiry) and the shared 24-hour
+  cost bucket reserve at 0.25/1.50 for up to 32,000
+  conservative input units and 4,096 output tokens per attempt. No refunds
+  for unused fallback slots or uncertain outcomes. During the trial there are
+  no singleton repair waves. Every new request or retry must reserve again.
+  No scheduled catch-up, queue reset or replay. A normal 50-string batch needs
+  seven chunks at the default size, fourteen slots with one approved fallback.
+  It gets 422 for splitting before any provider dispatch. Other oversized
+  requests also get 422,
+  temporary limits get 429 with Retry-After. Cache hits remain available.
+- Observe organic traffic only. Correlate a new HTTP 200 with fresh work
+  (positive translated words and a new persistence receipt) and check a
+  subsequent production window for missing-model errors and abnormal spend.
+  A cache hit or HTTP status alone is insufficient. Report only anonymous
+  aggregates. On regression pause dispatch by expiring the grant and redeploy
+  or roll back to the prior verified deployment. Never lift limits to drain
+  accumulated work. Reassess before the grant expires.

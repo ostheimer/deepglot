@@ -11,7 +11,7 @@ const originalFetch = globalThis.fetch;
 
 const config = {
   provider: "openai" as const,
-  model: "gpt-5-mini",
+  model: "gpt-6-luna",
   baseUrl: "https://api.openai.com/v1",
   apiKey: "test-key",
 };

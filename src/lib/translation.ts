@@ -1,8 +1,10 @@
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
-import { translateWithOpenAICompatible } from "@/lib/openai";
+import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
+import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
 import {
   buildFallbackProviderChain,
+  needsRecovery,
   resolveTranslationProviderConfig,
   validateTranslationProviderConfig,
   type TranslationProviderConfig,
@@ -119,6 +121,9 @@ const RETRYABLE_TRANSPORT_ERROR_CODES = new Set([
 ]);
 
 function isProviderFailoverError(error: unknown): boolean {
+  if (error instanceof OpenAIHttpError) {
+    return error.missingModel || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
   if (error instanceof TranslationProviderResponseError) return true;
   if (!(error instanceof Error)) return false;
 
@@ -263,6 +268,8 @@ function countMismatchIsolationLimits(
 export const DEFAULT_TRANSLATION_REQUEST_TIMEOUT_MS = 100_000;
 
 export type TranslationExecutionOptions = {
+  onProviderDispatch?: () => void;
+  onMissingModel?: () => void;
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -492,6 +499,18 @@ export async function translateTexts(
   const chain = buildFallbackProviderChain(primary, env);
   const { size, concurrency } = resolveTranslationChunking(env);
   const chunks = chunk(input.texts, size);
+  // A working unrelated primary must never need a recovery grant. At the
+  // first affected hop, parallel chunks share one admission (even on refusal)
+  // for the entire remaining chain across all original chunks.
+  const reservations = new Map<number, Promise<number>>();
+  function reserveRootChain(index: number) {
+    let reservation = reservations.get(index);
+    if (!reservation) {
+      reservation = reserveRecovery(chain.slice(index), chunks.map(texts => ({ ...input, texts })), env);
+      reservations.set(index, reservation);
+    }
+    return reservation;
+  }
   const providerCallSlots = createProviderCallSlots(concurrency);
   const failedChunkController = new AbortController();
   // The request deadline is an owned timer rather than AbortSignal.timeout():
@@ -536,7 +555,8 @@ export async function translateTexts(
             providerCallSlots,
             0,
             true,
-            executionOptions?.spendControl,
+            executionOptions,
+            reserveRootChain,
           );
           return { kind: "translated", translations };
         } catch (error) {
@@ -640,7 +660,7 @@ export async function translateTexts(
             providerCallSlots,
             1,
             false,
-            executionOptions?.spendControl,
+            executionOptions,
           ),
         })
       );
@@ -750,10 +770,13 @@ async function translateChunk(
   providerCallSlots: ProviderCallSlots,
   isolationDepth = 0,
   deferRootCountMismatch = false,
-  spendControl?: TranslationExecutionOptions["spendControl"],
+  options?: TranslationExecutionOptions,
+  reserveRootChain?: (index: number) => Promise<number>,
 ): Promise<TranslationResult[]> {
   const providerChain = chain.map((entry) => entry.provider).join(" -> ");
 
+  let recovery = false;
+  let restartLimit: number | undefined;
   let lastError: unknown = null;
   let everyAttemptWasCountMismatch = true;
   for (let index = 0; index < chain.length; index += 1) {
@@ -776,15 +799,26 @@ async function translateChunk(
       try {
         // The request may have been aborted while this call waited for a slot.
         requestSignal.throwIfAborted();
-        const approval = await spendControl?.beforeAttempt(candidate, input);
+        recovery ||= needsRecovery(candidate, env);
+        if (recovery && !restartLimit) {
+          // A trial cannot start unbooked singleton repair waves.
+          if (!reserveRootChain) throw new TranslationRecoveryLimit();
+          restartLimit = await reserveRootChain(index);
+        }
+        requestSignal.throwIfAborted();
+        const approval = await options?.spendControl?.beforeAttempt(candidate, input);
+        options?.onProviderDispatch?.();
         let usage: { inputUnits: number; outputUnits: number } | undefined;
         try {
-          results = await translateWithProvider(
-            input, env,
-            approval ? { ...candidate, maxOutputUnits: approval.maxOutputUnits,
-              onUsage: (reported) => { usage = reported; } } : candidate,
-            requestSignal
-          );
+          const dispatchConfig = { ...candidate };
+          if (approval) {
+            dispatchConfig.maxOutputUnits = approval.maxOutputUnits;
+            dispatchConfig.onUsage = reported => { usage = reported; };
+          }
+          if (restartLimit) {
+            dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? restartLimit, restartLimit);
+          }
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal);
         } finally {
           // Unknown or failed provider receipts retain the conservative hold.
           await approval?.settle(usage);
@@ -809,12 +843,18 @@ async function translateChunk(
       }
       return results;
     } catch (error) {
+      if (error instanceof TranslationRecoveryLimit) throw error;
+      if (error instanceof OpenAIHttpError && error.missingModel) {
+        options?.onMissingModel?.();
+        recovery ||= Boolean(env.VERCEL_ENV || env.VERCEL === "1");
+      }
       lastError = error;
       const isCountMismatch =
         error instanceof TranslationProviderCountMismatchError;
       everyAttemptWasCountMismatch &&= isCountMismatch;
       const hasNext = index < chain.length - 1;
       const isCompleteDeferredRootMismatch =
+        !recovery &&
         !hasNext &&
         everyAttemptWasCountMismatch &&
         input.texts.length > 1 &&
@@ -834,8 +874,8 @@ async function translateChunk(
 
       // Recoverable provider response / quota / rate-limit / 5xx / network
       // error with another provider still to try: warn rather than error — the
-      // request can still succeed via the fallback — but log the full upstream
-      // detail and the chain so a recurring failover is visible.
+      // request can still succeed via the fallback — but log the classified error
+      // and the chain so a recurring failover is visible.
       if (hasNext && isProviderFailoverError(error)) {
         // Count mismatches are expected while an already-isolated child is
         // narrowed further. Logging every internal node would amplify a
