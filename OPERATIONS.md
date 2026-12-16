@@ -464,10 +464,12 @@ make the fallback work.
   their prior behavior throughout and after the trial. Only the affected
   hosted path is restricted to official OpenAI Luna and, with separate
   approval, official Gemini 3.1 Flash-Lite as fallback. OpenRouter Luna is
-  a self-hosted alternative only during recovery. Do not change tenant budgets.
+  a self-hosted alternative only during recovery. Dated Luna pins on official
+  hosts are blocked before dispatch. Custom gateway aliases retain their
+  existing routing. Do not change tenant budgets.
 - Only after approval, set `TRANSLATION_RECOVERY_CENTS` to the authorized whole
   USD cents (1–100) and `TRANSLATION_RECOVERY_UNTIL` to a fixed UTC ISO timestamp
-  within 24 hours. An expired or invalid grant blocks dispatch. Never extend or
+  within one hour. An expired or invalid grant blocks dispatch. Never extend or
   increase it automatically. Leave `TRANSLATION_RECOVERY_GEMINI` empty unless
   the higher price and routing were explicitly approved, then use `approved`.
   Only configured, eligible fallbacks are considered.

@@ -3,6 +3,7 @@ import { translateWithGemini } from "@/lib/gemini";
 import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
 import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
 import {
+  approvedRecoveryProvider,
   buildFallbackProviderChain,
   needsRecovery,
   resolveTranslationProviderConfig,
@@ -507,7 +508,10 @@ export async function translateTexts(
   function reserveRootChain(index: number) {
     let reservation = reservations.get(index);
     if (!reservation) {
-      reservation = reserveRecovery(chain.slice(index), chunks.map(texts => ({ ...input, texts })), env);
+      // Always validate the current selection. Only eligible later hops
+      // can run once this chunk has entered recovery.
+      const tail = chain.slice(index + 1).filter(config => approvedRecoveryProvider(config, env));
+      reservation = reserveRecovery([chain[index], ...tail], chunks.map(texts => ({ ...input, texts })), env);
       reservations.set(index, reservation);
     }
     return reservation;
@@ -780,7 +784,8 @@ async function translateChunk(
   let restartLimit: number | undefined;
   let lastError: unknown = null;
   let everyAttemptWasCountMismatch = true;
-  for (let index = 0; index < chain.length; index += 1) {
+  let index = 0;
+  while (index < chain.length) {
     const candidate = chain[index];
     requestSignal.throwIfAborted();
     // Structurally unreachable while the limits match the direct-isolation
@@ -856,7 +861,13 @@ async function translateChunk(
       const isCountMismatch =
         error instanceof TranslationProviderCountMismatchError;
       everyAttemptWasCountMismatch &&= isCountMismatch;
-      const hasNext = index < chain.length - 1;
+      // A missing model can activate recovery after the chain was built.
+      // Keep other parallel chunks on their own original routing policy.
+      let nextIndex = index + 1;
+      while (recovery && nextIndex < chain.length && !approvedRecoveryProvider(chain[nextIndex], env)) {
+        nextIndex++;
+      }
+      const hasNext = nextIndex < chain.length;
       const isCompleteDeferredRootMismatch =
         !recovery &&
         !hasNext &&
@@ -887,9 +898,10 @@ async function translateChunk(
         // the provider failover and a privacy-safe isolation summary.
         if (!isCountMismatch || isolationDepth === 0) {
           console.warn(
-            `[translation] provider ${candidate.provider} failed; falling back to ${chain[index + 1].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
+            `[translation] provider ${candidate.provider} failed; falling back to ${chain[nextIndex].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
           );
         }
+        index = nextIndex;
         continue;
       }
 

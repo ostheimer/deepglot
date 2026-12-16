@@ -391,3 +391,105 @@ test("seven Luna chunks plus seven authorized fallback slots require the whole 1
   await assert.rejects(reserveRecovery([luna], [input], full, store, now),
     error => error instanceof TranslationRecoveryLimit && error.retryAfter === 60);
 });
+
+test("4944293906: hosted custom gateways keep their aliases and dispatch exactly once", async t => {
+  const calls: Array<[string, string]> = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    calls.push([url, body.model]);
+    const content = JSON.stringify({ translations: [{ text: "Hello" }] });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const baseUrl = "https://gateway.invalid/v1";
+  for (const [provider, prefix, model] of [
+    ["openai", "OPENAI", "gpt-5-mini"],
+    ["openrouter", "OPENROUTER", "openai/gpt-5-mini"],
+    ["openai", "OPENAI", "gpt-6-luna-2026-12-01"],
+  ]) {
+    const settings = { ...regular, TRANSLATION_RECOVERY_MODE: "off", TRANSLATION_PROVIDER: provider,
+      [prefix + "_BASE_URL"]: baseUrl, [prefix + "_TRANSLATION_MODEL"]: model, OPENROUTER_API_KEY: "fixture" };
+    await translateTexts(input, settings);
+    assert.deepEqual(calls.splice(0), [[baseUrl + "/chat/completions", model]]);
+  }
+});
+
+test("4944293918: a missing model books and runs only eligible hops in the configured order", async t => {
+  const store = new MemoryRateLimitStore();
+  t.mock.method(PrismaRateLimitStore.prototype, "reserveBucket", store.reserveBucket.bind(store));
+  t.mock.method(console, "warn", () => {});
+  t.mock.method(console, "error", () => {});
+  const calls: string[] = [];
+  let failedFallback = false;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    if (url.includes("api.openai.com")) {
+      calls.push(body.model);
+      return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
+    }
+    assert.ok(url.includes("generativelanguage.googleapis.com"));
+    assert.equal(body.generationConfig.maxOutputTokens, 4096);
+    calls.push("gemini");
+    if (failedFallback) return new Response("", { status: 503 });
+    const text = JSON.stringify({ translations: [{ text: "Hello" }] });
+    return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+  });
+  const active = { ...grant, OPENAI_TRANSLATION_MODEL: "other", DEEPL_API_KEY: "fixture",
+    TRANSLATION_RECOVERY_GEMINI: "approved", TRANSLATION_RECOVERY_PER_MINUTE: "3",
+    TRANSLATION_RECOVERY_UNTIL: new Date(Date.now() + 300_000).toISOString() };
+  for (const providers of ["gemini,deepl", "deepl,gemini"]) {
+    const result = await translateTexts(input, { ...active, TRANSLATION_FALLBACK_PROVIDERS: providers });
+    assert.equal(result[0].text, "Hello");
+    assert.deepEqual(calls.splice(0), ["other", "gemini"]);
+  }
+  failedFallback = true;
+  await assert.rejects(translateTexts(input, { ...active, TRANSLATION_FALLBACK_PROVIDERS: "gemini,deepl" }), /503/);
+  assert.deepEqual(calls, ["other", "gemini"]);
+});
+
+test("4944293928: official dated Luna cannot bypass pause or dispatch as an unapproved snapshot", async t => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    const content = JSON.stringify({ translations: [{ text: "Hello" }] });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const model = "gpt-6-luna-2026-12-01";
+  for (const mode of ["off", "regular"]) {
+    const settings = { ...regular, TRANSLATION_RECOVERY_MODE: mode, OPENAI_TRANSLATION_MODEL: model };
+    await assert.rejects(translateTexts(input, settings), TranslationRecoveryLimit);
+    await assert.rejects(translateTexts(input, settings, {
+      translationProvider: "openai", translationBaseUrl: "https://API.OPENAI.COM:443/v1/chat/completions/",
+      translationModel: model,
+    }), TranslationRecoveryLimit);
+    await assert.rejects(translateTexts(input, { ...settings, TRANSLATION_PROVIDER: "openrouter",
+      OPENROUTER_API_KEY: "fixture", OPENROUTER_TRANSLATION_MODEL: "openai/" + model }), TranslationRecoveryLimit);
+  }
+  assert.equal(calls, 0);
+});
+
+test("hosted trial cannot start with more than one hour remaining", async () => {
+  const store = new MemoryRateLimitStore();
+  await assert.rejects(reserveRecovery([luna], [input],
+    { ...grant, TRANSLATION_RECOVERY_UNTIL: new Date(+now + 3_600_001).toISOString() }, store, now),
+    TranslationRecoveryLimit);
+  await reserveRecovery([luna], [input],
+    { ...grant, TRANSLATION_RECOVERY_UNTIL: new Date(+now + 3_600_000).toISOString() }, store, now);
+});
+
+for (const provider of ["openai-compatible", "ollama"] as const) {
+  test(`4944293928: ${provider} respects the official Luna pause and keeps custom routing`, async t => {
+    const calls: string[] = [];
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+      calls.push(url);
+      const content = JSON.stringify({ translations: [{ text: "Hello" }] });
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+    const settings = { ...regular, TRANSLATION_RECOVERY_MODE: "off", TRANSLATION_API_KEY: "fixture" };
+    const project = { translationProvider: provider, translationModel: "gpt-6-luna-2026-12-01" };
+    await assert.rejects(translateTexts(input, settings, {
+      ...project, translationBaseUrl: "https://api.openai.com/v1",
+    }), TranslationRecoveryLimit);
+    await translateTexts(input, settings, { ...project, translationBaseUrl: "https://gateway.invalid/v1" });
+    assert.deepEqual(calls, ["https://gateway.invalid/v1/chat/completions"]);
+  });
+}

@@ -221,9 +221,20 @@ export function serializeLanguageModelApiResponse({
 export function needsRecovery(config: TranslationProviderConfig, env: Record<string, string | undefined>) {
   // Scope the incident grant to the affected path. Other project models
   // retain their existing admission policy even after the trial expires.
-  return Boolean(env.VERCEL_ENV || env.VERCEL === "1") &&
-    (config.provider === "openai" || config.provider === "openrouter") &&
-    /^(openai\/)?(gpt-6-luna|gpt-5-mini(-2025-08-07)?)$/i.test(config.model ?? "");
+  if (!(env.VERCEL_ENV || env.VERCEL === "1") ||
+      !["openai", "openrouter", "openai-compatible", "ollama"].includes(config.provider) ||
+      !/^(openai\/)?(gpt-6-luna(-\d{4}-\d{2}-\d{2})?|gpt-5-mini(-2025-08-07)?)$/i.test(config.model ?? "")) {
+    return false;
+  }
+  // Gateway aliases belong to the gateway. Match official hosts even when
+  // a project supplies a full chat URL, a default port or a dated pin.
+  try {
+    const host = new URL(config.baseUrl ?? "").hostname.replace(/\.$/, "");
+    return host === new URL(DEFAULT_OPENAI_BASE_URL).hostname ||
+      host === new URL(DEFAULT_OPENROUTER_BASE_URL).hostname;
+  } catch {
+    return true;
+  }
 }
 
 export function approvedRecoveryProvider(config: TranslationProviderConfig, env: Record<string, string | undefined>) {

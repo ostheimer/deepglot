@@ -45,7 +45,7 @@ export async function reserveRecovery(
   const remaining = until - now.getTime();
   const validMode = regular
     ? env.VERCEL_ENV === "production" && !env.TRANSLATION_RECOVERY_CENTS && !env.TRANSLATION_RECOVERY_UNTIL
-    : mode === "trial" && Number.isFinite(remaining) && remaining > 0 && remaining <= day;
+    : mode === "trial" && Number.isFinite(remaining) && remaining > 0 && remaining <= 60 * minute;
   if (!validMode || !chain.length || !inputs.length ||
       !chain.every(config => approvedRecoveryProvider(config, env)) ||
       !Number.isInteger(perMinute) || perMinute < 1 || perMinute > (regular ? 14 : 5) ||
