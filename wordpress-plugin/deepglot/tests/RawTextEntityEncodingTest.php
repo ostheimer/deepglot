@@ -249,7 +249,8 @@ $buffer = new OutputBuffer(
 // itself move paragraphs out of headings and invalidate the assertion.
 $heading = '<h1 class="title"><p>First line<br>Second line</p></h1>';
 $literal = '<h2><p>Literal</p></h2>';
-$fixture = '<html><head><script>const sample = "' . $literal . '";</script></head><body>'
+$script = '<script>const sample = ' . json_encode($literal) . ';</script>';
+$fixture = '<html><head>' . $script . '</head><body>'
     . $heading . '<p>Outside</p><H6 data-test="a > b"> <P class="inner">Another</P><p>Last</p></H6>'
     . '<h3></h3><p>Sibling</p><!--' . $literal . '--></body></html>';
 $source = $buffer->processSource($fixture);
@@ -260,7 +261,7 @@ rawAssert(str_contains($target, '<h1 class="title"><p>[en] First line<br>[en] Se
 foreach ([$source, $target] as $page) {
     rawAssert(preg_match('~<h6 data-test="a (?:>|&gt;) b"> <p class="inner">[^<]+</p><p>[^<]+</p></h6><h3></h3><p>~', $page) === 1,
         'Preserve multiple paragraphs, quoted attributes and unrelated siblings');
-    rawAssert(substr_count($page, $literal) === 2, 'Leave script and comment literals alone');
+    rawAssert(str_contains($page, $script) && str_contains($page, '<!--' . $literal . '-->'), 'Leave script and comment literals alone');
 }
 
 $edgeClient = new class extends RawTextFakeClient {

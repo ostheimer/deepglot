@@ -50,17 +50,74 @@ class HtmlDocument
 
         libxml_use_internal_errors(true);
 
+        $wrapper = 'dg-heading-' . bin2hex(random_bytes(8));
+        $html = self::groupHeadingParagraphs($html, $wrapper);
+
         // The xml prefix steers INPUT parsing (kept for the fragment case,
         // which carries no meta of its own).
         $doc->loadHTML('<?xml encoding="UTF-8">' . $html, self::LIBXML_FLAGS);
 
         libxml_clear_errors();
 
+        foreach (iterator_to_array($doc->getElementsByTagName($wrapper)) as $group) {
+            $parent = $group->parentNode;
+            while ($group->firstChild !== null) {
+                $parent->insertBefore($group->firstChild, $group);
+            }
+            $parent->removeChild($group);
+        }
+
         if (!self::declaresConflictingCharset($doc)) {
             self::injectEncodingMeta($doc);
         }
 
         return $doc;
+    }
+
+    /**
+     * libxml's HTML4 parser implicitly closes h1–h6 before a paragraph.
+     * Temporarily group the contents of affected headings, then unwrap them
+     * before XPath, exclusions or serialization see the document. An empty
+     * heading followed by a real sibling must never be "repaired".
+     */
+    private static function groupHeadingParagraphs(string $html, string $wrapper): string
+    {
+        if (!preg_match('~<h[1-6](?=[\s>])~i', $html) || stripos($html, '<p') === false) {
+            return $html;
+        }
+
+        // Consume whole tags (including quoted '>' characters), comments
+        // and raw text so markup examples inside them are not rewritten.
+        $attributes = '(?:[^"\'<>]++|"[^"]*"|\'[^\']*\')*+';
+        $token = '~<!--.*?-->|<(script|style|textarea|title|iframe|xmp)(?=[\s/>])' . $attributes
+            . '>.*?</\1\s*>|<(/?)([a-z][a-z0-9:-]*)(?=[\s/>])' . $attributes . '>~is';
+        $offset = $copied = 0;
+        $output = '';
+        $heading = null;
+        $paragraph = false;
+        while (preg_match($token, $html, $match, PREG_OFFSET_CAPTURE, $offset)) {
+            [$tag, $position] = $match[0];
+            $offset = $position + strlen($tag);
+            $name = strtolower($match[3][0] ?? '');
+            $closing = ($match[2][0] ?? '') === '/';
+            if ($name === 'p' && !$closing && $heading !== null) {
+                $paragraph = true;
+            }
+            if (!preg_match('/^h[1-6]$/', $name)) {
+                continue;
+            }
+
+            if ($closing && $heading === $name && $paragraph) {
+                $output .= substr($html, $copied, $start - $copied) . "<$wrapper>"
+                    . substr($html, $start, $position - $start) . "</$wrapper>";
+                $copied = $position;
+            }
+            $heading = $closing ? null : $name;
+            $start = $offset;
+            $paragraph = false;
+        }
+
+        return $copied === 0 ? $html : $output . substr($html, $copied);
     }
 
     /**
