@@ -205,8 +205,10 @@ test("velocity refunds stop at the final pre-provider dispatch boundary", () => 
   assert.ok(pdfAttempt >= 0 && pdfCatch > pdfAttempt && pdfCompleted > pdfCatch);
   assert.match(pdf.slice(pdfAttempt, pdfCatch), /spendStarted = true;/,
     "a committed PDF reservation must mark provider spend before HTTP");
+  assert.match(pdf.slice(pdfAttempt, pdfCatch), /onProviderDispatch: .*spendStarted = true;/,
+    "even without tenant budget enforcement the first PDF dispatch must prevent refunds");
   assert.match(pdf.slice(pdfCatch, pdfCompleted),
-    /if \(!spendStarted && enforcement === "active"\)\s*await releaseTranslateWordVelocity/,
+    /if \(!spendStarted && \(enforcement === "active" \|\| error instanceof TranslationRecoveryLimit\)\)\s*await releaseTranslateWordVelocity/,
     "PDF may refund only a proven pre-dispatch rejection");
   assert.doesNotMatch(pdf.slice(pdfCompleted), /releaseTranslateWordVelocity/,
     "PDF output or persistence failures after provider work retain velocity");

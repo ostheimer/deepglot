@@ -184,3 +184,13 @@ test("machine writes recheck late manual edits under the project lock before any
   assert.match(protectedSection, /isManual: true/);
   assert.match(protectedSection, /translatedTexts\[item.index\] = manualText;\s+continue;/);
 });
+
+test("fresh Luna evidence excludes rejected scripts and late manual replacements", () => {
+  const route = source("src/app/api/translate/route.ts");
+  const marker = route.indexOf('console.info("[translation] luna_fresh_committed")');
+  const guard = route.slice(route.lastIndexOf('if (process.env.VERCEL_ENV', marker), marker);
+  assert.match(guard, /lunaResults > 0 && lunaResults === dispatches/);
+  assert.match(guard, /pendingTranslations\.every\(/);
+  assert.match(guard, /hashesWrittenInTransaction\.has\(item\.hash\)/);
+  assert.match(guard, /!results\[index\]\.originalFallback/);
+});

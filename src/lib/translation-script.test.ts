@@ -6,7 +6,7 @@ import { AiBudgetError } from "./ai-budget-math";
 const source = ["Read the guide", "Choose a colour"];
 const bad = "Kılavuzu порталдан okuyun";
 const good = "Kılavuzu portaldan okuyun";
-const env = { TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "offline" };
+const env = { TRANSLATION_PROVIDER: "ollama" };
 
 function fixture(t: TestContext, answers: (string[] | number)[]) {
   const calls: string[][] = [];
@@ -23,7 +23,7 @@ function fixture(t: TestContext, answers: (string[] | number)[]) {
   const control: NonNullable<TranslationExecutionOptions["spendControl"]> = {
     async beforeAttempt(_, input) {
       reserved.push(input.texts);
-      return { maxOutputUnits: 500, settle: async () => { settled++; } };
+      return { zeroCost: true, maxOutputUnits: 500, settle: async () => { settled++; } };
     },
   };
   return {
@@ -94,8 +94,33 @@ test("do not swallow revoked access or settlement failures during repair", async
     return f.control.beforeAttempt(...args);
   }};
   await assert.rejects(f.run(source, { spendControl }), /revoked/);
-  const accounting = { beforeAttempt: async () => ({ maxOutputUnits: 500, settle: async () => {
+  const accounting = { beforeAttempt: async () => ({ zeroCost: true, maxOutputUnits: 500, settle: async () => {
     if (f.calls.length === 3) throw new Error("accounting 503");
   }}) };
   await assert.rejects(f.run(source, { spendControl: accounting }), /accounting 503/);
+});
+
+test("a price change before repair releases the unused approval without a dispatch", async t => {
+  const f = fixture(t, [[bad, good]]);
+  const receipts: unknown[] = [];
+  let dispatches = 0;
+  const spendControl = { beforeAttempt: async () => ({
+    zeroCost: f.calls.length === 0, maxOutputUnits: 500,
+    settle: async (usage?: unknown) => { receipts.push(usage); },
+  }) };
+  assert.deepEqual(await f.run(source, { spendControl, onProviderDispatch: () => { dispatches++; } }),
+    [source[0], good]);
+  assert.equal(dispatches, 1);
+  assert.equal(f.calls.length, 1);
+  assert.deepEqual(receipts[1], { inputUnits: 0, outputUnits: 0 });
+});
+
+test("a tighter per-call cap during repair keeps the original and good siblings", async t => {
+  const f = fixture(t, [[bad, good]]);
+  const spendControl = { beforeAttempt: async (...args: Parameters<typeof f.control.beforeAttempt>) => {
+    if (f.calls.length) throw new AiBudgetError("per_call_cap_exceeded", "test");
+    return f.control.beforeAttempt(...args);
+  }};
+  assert.deepEqual(await f.run(source, { spendControl }), [source[0], good]);
+  assert.equal(f.calls.length, 1);
 });

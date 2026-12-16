@@ -1,20 +1,11 @@
 import { decryptSecret } from "@/lib/secret-encryption";
 import type { TranslationProviderName } from "@/lib/translation-types";
 
-/**
- * Default OpenAI model used for website translation.
- *
- * Translation is a low-complexity task where Frontier models are wasted
- * budget. gpt-5-mini delivers production-quality DE↔EN at ~1/15 the cost
- * of gpt-5.5 ($0.25 / $2 per 1M tokens vs $5 / $30) with no measurable
- * quality drop on web copy. Operators that need higher quality can
- * override via `OPENAI_TRANSLATION_MODEL` or switch to a different
- * provider in the project settings.
- */
-export const DEFAULT_OPENAI_TRANSLATION_MODEL = "gpt-5-mini";
+/** Standard text translation model. Operator and project overrides take precedence. */
+export const DEFAULT_OPENAI_TRANSLATION_MODEL = "gpt-6-luna";
 export const DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1";
 export const DEFAULT_OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1";
-export const DEFAULT_OPENROUTER_TRANSLATION_MODEL = "openai/gpt-5-mini";
+export const DEFAULT_OPENROUTER_TRANSLATION_MODEL = "openai/gpt-6-luna";
 export const DEFAULT_OLLAMA_BASE_URL = "http://localhost:11434/v1";
 export const DEFAULT_OLLAMA_TRANSLATION_MODEL = "llama3.3";
 /**
@@ -62,6 +53,7 @@ export type TranslationProviderConfig = {
   baseUrl?: string;
   apiKey?: string;
   maxOutputUnits?: number;
+  onConfirmedLuna?: () => void;
   onUsage?: (usage: { inputUnits: number; outputUnits: number }) => void;
 };
 
@@ -149,9 +141,7 @@ export function getRecommendedModels(provider: TranslationProviderName) {
   switch (provider) {
     case "openai":
       return [
-        // Default for translation — best $/quality ratio.
-        "gpt-5-mini",
-        "gpt-4.1-nano",
+        DEFAULT_OPENAI_TRANSLATION_MODEL,
         "gpt-5.4-mini",
         "gpt-5.4",
         "gpt-5.5",
@@ -169,7 +159,7 @@ export function getRecommendedModels(provider: TranslationProviderName) {
       ];
     case "openrouter":
       return [
-        "openai/gpt-5-mini",
+        DEFAULT_OPENROUTER_TRANSLATION_MODEL,
         "openai/gpt-5.4-mini",
         "anthropic/claude-sonnet-4.6",
         "google/gemini-3-pro",
@@ -228,6 +218,41 @@ export function serializeLanguageModelApiResponse({
   return payload;
 }
 
+export function needsRecovery(config: TranslationProviderConfig, env: Record<string, string | undefined>) {
+  // Scope the incident grant to the affected path. Other project models
+  // retain their existing admission policy even after the trial expires.
+  if (!(env.VERCEL_ENV || env.VERCEL === "1") ||
+      !["openai", "openrouter", "openai-compatible", "ollama"].includes(config.provider) ||
+      !/^(openai\/)?(gpt-6-luna(-\d{4}-\d{2}-\d{2})?|gpt-5-mini(-2025-08-07)?)$/i.test(config.model ?? "")) {
+    return false;
+  }
+  // Gateway aliases belong to the gateway. Match official hosts even when
+  // a project supplies a full chat URL, a default port or a dated pin.
+  try {
+    const host = new URL(config.baseUrl ?? "").hostname.replace(/\.$/, "");
+    return host === new URL(DEFAULT_OPENAI_BASE_URL).hostname ||
+      host === new URL(DEFAULT_OPENROUTER_BASE_URL).hostname;
+  } catch {
+    return true;
+  }
+}
+
+export function approvedRecoveryProvider(config: TranslationProviderConfig, env: Record<string, string | undefined>) {
+  return (config.provider === "openai" && config.model === "gpt-6-luna" &&
+    config.baseUrl?.replace(/\/+$/, "") === DEFAULT_OPENAI_BASE_URL) ||
+    (config.provider === "gemini" && config.model === "gemini-3.1-flash-lite" &&
+    config.baseUrl?.replace(/\/+$/, "") === DEFAULT_GEMINI_BASE_URL &&
+    (env.TRANSLATION_RECOVERY_MODE === "regular"
+      ? env.TRANSLATION_REGULAR_GEMINI : env.TRANSLATION_RECOVERY_GEMINI) === "approved");
+}
+
+/** Preserve deliberate project selections and gateway aliases. */
+function environmentModel(model: string | undefined, baseUrl: string, official: string, fallback: string) {
+  if (baseUrl.replace(/\/+$/, "") === official &&
+      /^(openai\/)?gpt-5-mini(-2025-08-07)?$/.test(model ?? "")) return fallback;
+  return model || fallback;
+}
+
 export function resolveTranslationProviderConfig({
   settings,
   env = process.env,
@@ -281,17 +306,18 @@ export function resolveTranslationProviderConfig({
   const projectApiKey = getProjectApiKey(settings, env);
 
   switch (provider) {
-    case "openai":
+    case "openai": {
+      const baseUrl = projectBaseUrl || clean(env.OPENAI_BASE_URL) || DEFAULT_OPENAI_BASE_URL;
       return {
         provider,
-        model:
-          projectModel ||
-          clean(env.OPENAI_TRANSLATION_MODEL) ||
-          clean(env.TRANSLATION_MODEL) ||
-          DEFAULT_OPENAI_TRANSLATION_MODEL,
-        baseUrl: projectBaseUrl || clean(env.OPENAI_BASE_URL) || DEFAULT_OPENAI_BASE_URL,
+        model: projectModel || environmentModel(
+          clean(env.OPENAI_TRANSLATION_MODEL) || clean(env.TRANSLATION_MODEL),
+          baseUrl, DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_TRANSLATION_MODEL,
+        ),
+        baseUrl,
         apiKey: projectApiKey || clean(env.OPENAI_API_KEY) || clean(env.TRANSLATION_API_KEY),
       };
+    }
     case "gemini":
       return {
         provider,
@@ -305,21 +331,19 @@ export function resolveTranslationProviderConfig({
         apiKey:
           projectApiKey || clean(env.GEMINI_API_KEY) || clean(env.TRANSLATION_API_KEY),
       };
-    case "openrouter":
+    case "openrouter": {
+      const baseUrl = projectBaseUrl || clean(env.OPENROUTER_BASE_URL) || DEFAULT_OPENROUTER_BASE_URL;
       return {
         provider,
-        model:
-          projectModel ||
-          clean(env.OPENROUTER_TRANSLATION_MODEL) ||
-          clean(env.TRANSLATION_MODEL) ||
-          DEFAULT_OPENROUTER_TRANSLATION_MODEL,
-        baseUrl:
-          projectBaseUrl ||
-          clean(env.OPENROUTER_BASE_URL) ||
-          DEFAULT_OPENROUTER_BASE_URL,
+        model: projectModel || environmentModel(
+          clean(env.OPENROUTER_TRANSLATION_MODEL) || clean(env.TRANSLATION_MODEL),
+          baseUrl, DEFAULT_OPENROUTER_BASE_URL, DEFAULT_OPENROUTER_TRANSLATION_MODEL,
+        ),
+        baseUrl,
         apiKey:
           projectApiKey || clean(env.OPENROUTER_API_KEY) || clean(env.TRANSLATION_API_KEY),
       };
+    }
     case "ollama":
       return {
         provider,
@@ -407,7 +431,7 @@ export function buildFallbackProviderChain(
     if (chain.some((entry) => entry.provider === candidateName)) continue;
 
     const candidate = tryResolveFallbackProvider(candidateName, env);
-    if (candidate) {
+    if (candidate && (!needsRecovery(primary, env) || approvedRecoveryProvider(candidate, env))) {
       chain.push(candidate);
     }
   }

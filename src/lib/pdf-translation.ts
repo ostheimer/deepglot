@@ -1,3 +1,4 @@
+import { TranslationRecoveryLimit } from "./translation-recovery";
 import { PDFDocument, StandardFonts, type PDFFont } from "pdf-lib";
 import crypto from "node:crypto";
 import type { Prisma } from "@prisma/client";
@@ -582,6 +583,7 @@ export async function translateProjectPdf(
       project.settings,
       {
         maxRequestTimeoutMs: PDF_TRANSLATION_REQUEST_TIMEOUT_MS,
+        onProviderDispatch: () => { spendStarted = true; },
         signal: providerBudgetSignal,
         deadlineAt: providerBudgetDeadlineAt,
         spendControl: selectAiBudgetSpendControl(enforcement, {
@@ -626,7 +628,7 @@ export async function translateProjectPdf(
     }
     translatedPages = results.map((result) => result.text.trim());
   } catch (error) {
-    if (!spendStarted && enforcement === "active")
+    if (!spendStarted && (enforcement === "active" || error instanceof TranslationRecoveryLimit))
       await releaseTranslateWordVelocity({ organizationId: project.organizationId,
         words: parsed.wordCount, reservationResetAt: velocity.resetAt }).catch(() => {});
     if (error instanceof AiBudgetError)

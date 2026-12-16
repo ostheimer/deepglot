@@ -19,7 +19,7 @@ test("OpenAI-compatible adapter limits output and reports provider token receipt
   };
   let receipt: unknown;
   const result = await translateWithOpenAICompatible(input,
-    { provider: "openai", model: "gpt-5-mini", baseUrl: "https://api.openai.com/v1", apiKey: "fixture", maxOutputUnits: 64,
+    { provider: "openai", model: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", apiKey: "fixture", maxOutputUnits: 64,
       onUsage: (usage) => { receipt = usage; } });
   assert.equal(body?.max_completion_tokens, 64);
   assert.deepEqual(receipt, { inputUnits: 40, outputUnits: 8 });

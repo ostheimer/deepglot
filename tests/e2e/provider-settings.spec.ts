@@ -150,11 +150,11 @@ test.describe("provider settings", () => {
 
     try {
       const seeded = await page.request.patch(settingsUrl, {
-        data: { provider: "openai", model: "gpt-5-mini", apiKeyAction: "keep" },
+        data: { provider: "openai", model: "gpt-6-luna", apiKeyAction: "keep" },
       });
       expect(seeded.ok()).toBeTruthy();
       await page.goto(`/projects/${projectId}/settings/language-model`);
-      await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gpt-5-mini");
+      await expect(page.getByLabel("Model", { exact: true })).toHaveValue("gpt-6-luna");
 
       await page.getByTestId("translation-provider-select").selectOption("gemini");
       await expect(page.getByLabel("Model", { exact: true })).toHaveValue("");

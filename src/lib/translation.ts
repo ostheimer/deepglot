@@ -2,9 +2,12 @@ import { AiBudgetError } from "@/lib/ai-budget-math";
 import { unexpectedTranslationScript } from "@/lib/translation-script";
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
-import { translateWithOpenAICompatible } from "@/lib/openai";
+import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
+import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
 import {
+  approvedRecoveryProvider,
   buildFallbackProviderChain,
+  needsRecovery,
   resolveTranslationProviderConfig,
   validateTranslationProviderConfig,
   type TranslationProviderConfig,
@@ -122,6 +125,9 @@ const RETRYABLE_TRANSPORT_ERROR_CODES = new Set([
 ]);
 
 function isProviderFailoverError(error: unknown): boolean {
+  if (error instanceof OpenAIHttpError) {
+    return error.missingModel || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
   if (error instanceof TranslationProviderResponseError) return true;
   if (!(error instanceof Error)) return false;
 
@@ -266,6 +272,9 @@ function countMismatchIsolationLimits(
 export const DEFAULT_TRANSLATION_REQUEST_TIMEOUT_MS = 100_000;
 
 export type TranslationExecutionOptions = {
+  onProviderDispatch?: () => void;
+  onMissingModel?: () => void;
+  onLunaResult?: () => void;
   /** Fresh machine work only, in input order, before glossary masking. */
   scriptCheckOriginals?: readonly string[];
   /** Caller-owned ceiling for all provider work in this translation. */
@@ -277,6 +286,8 @@ export type TranslationExecutionOptions = {
   /** Called immediately before each provider HTTP attempt, including fallback. */
   spendControl?: {
     beforeAttempt: (config: TranslationProviderConfig, input: TranslateTextsInput) => Promise<{
+      /** Explicit, verified zero-price approval. Absence never permits a repair. */
+      zeroCost?: boolean;
       maxOutputUnits: number;
       settle: (usage?: { inputUnits: number; outputUnits: number }) => Promise<void>;
     }>;
@@ -337,7 +348,7 @@ export class TranslationCountMismatchDeadlineError extends Error {
 }
 
 type TranslationChunkBudget = {
-  successfulProvider?: TranslationProviderConfig;
+  freeRepairProvider?: TranslationProviderConfig;
   providerCalls: number;
   maxProviderCalls: number;
   /**
@@ -499,6 +510,21 @@ export async function translateTexts(
   const chain = buildFallbackProviderChain(primary, env);
   const { size, concurrency } = resolveTranslationChunking(env);
   const chunks = chunk(input.texts, size);
+  // A working unrelated primary must never need a recovery grant. At the
+  // first affected hop, parallel chunks share one admission (even on refusal)
+  // for the entire remaining chain across all original chunks.
+  const reservations = new Map<number, Promise<number>>();
+  function reserveRootChain(index: number) {
+    let reservation = reservations.get(index);
+    if (!reservation) {
+      // Always validate the current selection. Only eligible later hops
+      // can run once this chunk has entered recovery.
+      const tail = chain.slice(index + 1).filter(config => approvedRecoveryProvider(config, env));
+      reservation = reserveRecovery([chain[index], ...tail], chunks.map(texts => ({ ...input, texts })), env);
+      reservations.set(index, reservation);
+    }
+    return reservation;
+  }
   const providerCallSlots = createProviderCallSlots(concurrency);
   const failedChunkController = new AbortController();
   // The request deadline is an owned timer rather than AbortSignal.timeout():
@@ -543,7 +569,8 @@ export async function translateTexts(
             providerCallSlots,
             0,
             true,
-            executionOptions?.spendControl,
+            executionOptions,
+            reserveRootChain,
           );
           return { kind: "translated", translations, budget };
         } catch (error) {
@@ -566,9 +593,9 @@ export async function translateTexts(
       }
     );
 
-    // Run after all normal work. A successful multi-text root has unused
-    // singleton slots in its existing preflight quote. Reuse at most ONE of
-    // those slots for the same provider, never another chain or a new timer.
+    // Recovery books only roots and fallback hops. Neither a spare minute
+    // slot nor a preflight ceiling is approval to pay for a quality retry.
+    // Outside recovery allow one free singleton in the existing deadline.
     const finish = async (results: TranslationResult[]) => {
       const originals = executionOptions?.scriptCheckOriginals;
       if (!originals) return results;
@@ -580,29 +607,27 @@ export async function translateTexts(
         const rootIndex = Math.floor(index / size);
         const root = rootChunks[rootIndex];
         const spendControl = executionOptions.spendControl;
-        if (attempted || !spendControl || root.kind !== "translated" ||
+        if (attempted || reservations.size > 0 || !spendControl || root.kind !== "translated" ||
             chunks[rootIndex].length < 2 ||
-            !root.budget.successfulProvider ||
+            !root.budget.freeRepairProvider ||
             root.budget.providerCalls >= root.budget.maxProviderCalls ||
             requestDeadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) continue;
 
         attempted = true;
         try {
           root.budget.providerCalls++;
-          const [replacement] = await providerAttempt(
+          const replacement = await repairScriptOnce(
             { ...input, texts: [input.texts[index]] }, env,
-            root.budget.successfulProvider, requestSignal, providerCallSlots,
-            spendControl, true,
+            root.budget.freeRepairProvider, requestSignal, requestDeadlineAt,
+            spendControl, executionOptions,
           );
           if (replacement?.text.trim() &&
               !unexpectedTranslationScript(original, replacement.text, input.targetLang)) {
             results[index] = replacement;
           }
         } catch (error) {
-          // A denied spend or a failed optional repair leaves the original.
-          // Never mask revocation, stale configuration or caller cancellation.
           executionOptions.signal?.throwIfAborted();
-          if (!(error instanceof AiBudgetError && error.code === "budget_exhausted") &&
+          if (!requestTimeoutController.signal.aborted ||
               error !== requestTimeoutController.signal.reason) throw error;
         }
       }
@@ -691,7 +716,7 @@ export async function translateTexts(
             providerCallSlots,
             1,
             false,
-            executionOptions?.spendControl,
+            executionOptions,
           ),
         })
       );
@@ -792,59 +817,48 @@ export async function translateTexts(
   }
 }
 
-async function providerAttempt(
+// Called serially after all chunks have drained. No fallback or recursive
+// recovery. Recheck the price and the deadline after the asynchronous gate.
+async function repairScriptOnce(
   input: TranslateTextsInput,
   env: TranslationEnv,
   candidate: TranslationProviderConfig,
-  requestSignal: AbortSignal,
-  providerCallSlots: ProviderCallSlots,
-  spendControl?: TranslationExecutionOptions["spendControl"],
-  optionalRepair = false,
-): Promise<TranslationResult[]> {
-  const releaseSlot = await providerCallSlots.acquire();
-  let results: TranslationResult[];
+  signal: AbortSignal,
+  deadlineAt: number,
+  control: NonNullable<TranslationExecutionOptions["spendControl"]>,
+  options: TranslationExecutionOptions,
+): Promise<TranslationResult | undefined> {
+  signal.throwIfAborted();
+  let approval;
   try {
-    // The request may have been aborted while this call waited for a slot.
-    requestSignal.throwIfAborted();
-    const approval = await spendControl?.beforeAttempt(candidate, input);
-    let usage: { inputUnits: number; outputUnits: number } | undefined;
+    approval = await control.beforeAttempt(candidate, input);
+  } catch (error) {
+    // Declining optional spend keeps the original. Never suppress errors
+    // from settlement, access checks or a changed project configuration.
+    if (error instanceof AiBudgetError &&
+        (error.code === "budget_exhausted" || error.code === "per_call_cap_exceeded")) return;
+    throw error;
+  }
+  let usage: { inputUnits: number; outputUnits: number } | undefined = { inputUnits: 0, outputUnits: 0 };
+  try {
+    signal.throwIfAborted();
+    if (!approval.zeroCost || deadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) return;
+    options.onProviderDispatch?.();
+    usage = undefined;
     try {
-      requestSignal.throwIfAborted();
-      results = await translateWithProvider(
-        input, env,
-        approval ? { ...candidate, maxOutputUnits: approval.maxOutputUnits,
-          onUsage: (reported) => { usage = reported; } } : candidate,
-        requestSignal
-      );
+      const [result] = await translateWithProvider(input, env, {
+        ...candidate, maxOutputUnits: approval.maxOutputUnits,
+        onUsage: reported => { usage = reported; },
+      }, signal);
+      if (!signal.aborted && !result?.text.includes("\0")) return result;
     } catch (error) {
-      // Only a failed provider call is optional. Access checks and settlement
-      // errors must still reach the caller, even during script recovery.
-      if (optionalRepair) return [];
-      throw error;
-    } finally {
-      // Unknown or failed provider receipts retain the conservative hold.
-      await approval?.settle(usage);
+      // Only the optional provider response may fail silently. Never mask
+      // revocation, caller cancellation or failed accounting.
+      if (error instanceof OpenAIHttpError && error.missingModel) options.onMissingModel?.();
     }
   } finally {
-    releaseSlot();
+    await approval.settle(usage);
   }
-  requestSignal.throwIfAborted();
-  for (const [resultIndex, result] of results.entries()) {
-    const nulError = inspectPostgresText(result.text, {
-      boundary: "translation_provider_output",
-      field: "text",
-      index: resultIndex,
-      provider: candidate.provider,
-    });
-    if (nulError) {
-      if (optionalRepair) return [];
-      reportPostgresTextRejection(nulError);
-      throw new TranslationProviderResponseError(
-        `${candidate.provider} returned U+0000 in translation ${resultIndex + 1}.`,
-      );
-    }
-  }
-  return results;
 }
 
 async function translateChunk(
@@ -856,13 +870,17 @@ async function translateChunk(
   providerCallSlots: ProviderCallSlots,
   isolationDepth = 0,
   deferRootCountMismatch = false,
-  spendControl?: TranslationExecutionOptions["spendControl"],
+  options?: TranslationExecutionOptions,
+  reserveRootChain?: (index: number) => Promise<number>,
 ): Promise<TranslationResult[]> {
   const providerChain = chain.map((entry) => entry.provider).join(" -> ");
 
+  let recovery = false;
+  let restartLimit: number | undefined;
   let lastError: unknown = null;
   let everyAttemptWasCountMismatch = true;
-  for (let index = 0; index < chain.length; index += 1) {
+  let index = 0;
+  while (index < chain.length) {
     const candidate = chain[index];
     requestSignal.throwIfAborted();
     // Structurally unreachable while the limits match the direct-isolation
@@ -877,16 +895,79 @@ async function translateChunk(
     budget.providerCalls += 1;
 
     try {
-      const results = await providerAttempt(input, env, candidate, requestSignal, providerCallSlots, spendControl);
-      if (isolationDepth === 0) budget.successfulProvider = candidate;
+      const releaseSlot = await providerCallSlots.acquire();
+      let results: TranslationResult[];
+      try {
+        // The request may have been aborted while this call waited for a slot.
+        requestSignal.throwIfAborted();
+        recovery ||= needsRecovery(candidate, env);
+        if (recovery && !restartLimit) {
+          // A trial cannot start unbooked singleton repair waves.
+          if (!reserveRootChain) throw new TranslationRecoveryLimit();
+          restartLimit = await reserveRootChain(index);
+        }
+        requestSignal.throwIfAborted();
+        const approval = await options?.spendControl?.beforeAttempt(candidate, input);
+        options?.onProviderDispatch?.();
+        if (isolationDepth === 0) {
+          budget.freeRepairProvider = !recovery && approval?.zeroCost ? candidate : undefined;
+        }
+        let usage: { inputUnits: number; outputUnits: number } | undefined;
+        try {
+          const dispatchConfig = { ...candidate };
+          if (approval) {
+            dispatchConfig.maxOutputUnits = approval.maxOutputUnits;
+            dispatchConfig.onUsage = reported => { usage = reported; };
+          }
+          if (restartLimit) {
+            if (index === 0 && candidate.provider === "openai") {
+              dispatchConfig.onConfirmedLuna = options?.onLunaResult;
+            }
+            dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? restartLimit, restartLimit);
+          }
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal);
+        } finally {
+          // Unknown or failed provider receipts retain the conservative hold.
+          await approval?.settle(usage);
+        }
+      } finally {
+        releaseSlot();
+      }
+      requestSignal.throwIfAborted();
+      for (const [resultIndex, result] of results.entries()) {
+        const nulError = inspectPostgresText(result.text, {
+          boundary: "translation_provider_output",
+          field: "text",
+          index: resultIndex,
+          provider: candidate.provider,
+        });
+        if (nulError) {
+          reportPostgresTextRejection(nulError);
+          throw new TranslationProviderResponseError(
+            `${candidate.provider} returned U+0000 in translation ${resultIndex + 1}.`,
+          );
+        }
+      }
       return results;
     } catch (error) {
+      if (error instanceof TranslationRecoveryLimit) throw error;
+      if (error instanceof OpenAIHttpError && error.missingModel) {
+        options?.onMissingModel?.();
+        recovery ||= Boolean(env.VERCEL_ENV || env.VERCEL === "1");
+      }
       lastError = error;
       const isCountMismatch =
         error instanceof TranslationProviderCountMismatchError;
       everyAttemptWasCountMismatch &&= isCountMismatch;
-      const hasNext = index < chain.length - 1;
+      // A missing model can activate recovery after the chain was built.
+      // Keep other parallel chunks on their own original routing policy.
+      let nextIndex = index + 1;
+      while (recovery && nextIndex < chain.length && !approvedRecoveryProvider(chain[nextIndex], env)) {
+        nextIndex++;
+      }
+      const hasNext = nextIndex < chain.length;
       const isCompleteDeferredRootMismatch =
+        !recovery &&
         !hasNext &&
         everyAttemptWasCountMismatch &&
         input.texts.length > 1 &&
@@ -906,8 +987,8 @@ async function translateChunk(
 
       // Recoverable provider response / quota / rate-limit / 5xx / network
       // error with another provider still to try: warn rather than error — the
-      // request can still succeed via the fallback — but log the full upstream
-      // detail and the chain so a recurring failover is visible.
+      // request can still succeed via the fallback — but log the classified error
+      // and the chain so a recurring failover is visible.
       if (hasNext && isProviderFailoverError(error)) {
         // Count mismatches are expected while an already-isolated child is
         // narrowed further. Logging every internal node would amplify a
@@ -915,9 +996,10 @@ async function translateChunk(
         // the provider failover and a privacy-safe isolation summary.
         if (!isCountMismatch || isolationDepth === 0) {
           console.warn(
-            `[translation] provider ${candidate.provider} failed; falling back to ${chain[index + 1].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
+            `[translation] provider ${candidate.provider} failed; falling back to ${chain[nextIndex].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
           );
         }
+        index = nextIndex;
         continue;
       }
 
