@@ -4,7 +4,7 @@ Tags: translation, multilingual, language switcher, localization, machine transl
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 0.12.18
+Stable tag: 0.12.19
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -100,6 +100,12 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Privacy policy: https://deepglot.ai/privacy
 
 == Changelog ==
+
+= 0.12.19 =
+* Defers early WP Rocket cache purges until WordPress initialization so translation updates can finish without a server error.
+* Keeps paragraphs and line breaks inside headings on original and translated pages.
+* Preserves leading and trailing spaces around translated text, including cached and dynamically loaded text.
+* The hosted service checks new machine translations for unexpected scripts. It can retry one affected segment once within existing limits. If the check still fails, the service keeps existing translations and does not charge for retained text.
 
 = 0.12.18 =
 * Prevents compatible page caches from storing incomplete translations while background work is pending.
@@ -245,6 +251,9 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Added independent switcher instances, templates, visual placement, AMP handling, and a multilingual sitemap.
 
 == Upgrade Notice ==
+
+= 0.12.19 =
+Fixes an HTTP 500 error with WP Rocket and preserves headings and text spacing. Clear cached pages to see the corrected layout.
 
 = 0.12.18 =
 Keep WP-Cron running. Clear affected pages separately if a page cache already holds mixed content.
