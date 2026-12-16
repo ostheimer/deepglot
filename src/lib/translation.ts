@@ -2,6 +2,7 @@ import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
 import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
 import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
+import { readAllocation } from "./translation-allocation";
 import {
   approvedRecoveryProvider,
   buildFallbackProviderChain,
@@ -61,8 +62,11 @@ async function translateWithProvider(
   input: TranslateTextsInput,
   env: TranslationEnv,
   config: TranslationProviderConfig,
-  requestSignal: AbortSignal
+  requestSignal: AbortSignal,
+  guarded = needsRecovery(config, env),
 ): Promise<TranslationResult[]> {
+  // Queued chunks, workspace calls and repairs can outlive their admission.
+  if (guarded) readAllocation(env, new Date());
   // Per attempt, not per chain: a slow primary must not eat the fallback's
   // budget before it has even been tried.
   const signal = AbortSignal.any([providerAbortSignal(env), requestSignal]);
@@ -811,6 +815,7 @@ async function translateChunk(
           if (!reserveRootChain) throw new TranslationRecoveryLimit();
           restartLimit = await reserveRootChain(index);
         }
+        if (recovery) readAllocation(env, new Date());
         requestSignal.throwIfAborted();
         const approval = await options?.spendControl?.beforeAttempt(candidate, input);
         options?.onProviderDispatch?.();
@@ -827,7 +832,7 @@ async function translateChunk(
             }
             dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? restartLimit, restartLimit);
           }
-          results = await translateWithProvider(input, env, dispatchConfig, requestSignal);
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, recovery);
         } finally {
           // Unknown or failed provider receipts retain the conservative hold.
           await approval?.settle(usage);
