@@ -582,7 +582,7 @@ async function testStaleNonceRetriesWithoutNonce() {
 
 async function testRawWhitespaceKeyIsSent() {
   const harness = createHarness(async (texts) => translationResponse(texts, {
-    '  Hello  ': '  Hallo  ',
+    '  Hello  ': 'Hallo',
   }));
 
   const text = harness.document.createTextNode('  Hello  ');

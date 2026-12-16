@@ -1,3 +1,5 @@
+import { recordTranslationFailure, TranslationRecoveryLimit, TranslationRecoveryOversize } from "@/lib/translation-recovery";
+import { sendTranslationFailureAlert } from "@/lib/email";
 import { NextRequest, NextResponse } from "next/server";
 import crypto from "node:crypto";
 import { AiBudgetError } from "@/lib/ai-budget-math";
@@ -147,6 +149,7 @@ export async function executeAuthenticatedTranslateRequest(
     receipt?: { id: string; projectId: string; urlId: string; actorId: string; urlPath: string; langTo: string; totalEligibleSegments: number; remainingSegments: number; nextAfterId: string | null };
   },
 ) {
+  let reportFailure = false;
   try {
     // 2. Persistent rate limiting per API key
     const rateLimit = await consumeRateLimit({
@@ -625,7 +628,7 @@ export async function executeAuthenticatedTranslateRequest(
     // Establish the final dispatch boundary after quota/velocity work and
     // immediately before the provider starts. A configuration change before
     // this lock is still pre-spend and can safely refund the exact reservation;
-    // once translateTexts starts, the reservation is never refunded.
+    // after the first provider dispatch, the reservation is never refunded.
     let approvedExamples: Array<{ originalText: string; translatedText: string }> = [];
     const refundBeforeProvider = async () => {
         if (!velocityReservation) return;
@@ -765,11 +768,15 @@ export async function executeAuthenticatedTranslateRequest(
       // Under active enforcement, a rejected reservation is still pre-provider
       // and refunds velocity. Once one reservation commits, keep the charge
       // even if later attempts fail or the provider outcome is unknown.
-      let providerStarted = aiBudgetEnforcement === "inactive";
-      if (providerStarted) {
+      let providerStarted = false;
+      let dispatches = 0;
+      let lunaResults = 0;
+      const markProviderStarted = () => {
+        dispatches++;
+        providerStarted = true;
         velocityReservation = null;
         forceRetranslate?.onProviderDispatch?.();
-      }
+      };
       const requestGroupKey = `${apiKeyRecord.id}:${req.headers.get("Idempotency-Key")?.trim() || crypto.randomUUID()}`;
       const dispatchId = crypto.randomUUID();
       let attemptNumber = 0;
@@ -779,6 +786,10 @@ export async function executeAuthenticatedTranslateRequest(
           undefined,
           providerSettings,
           {
+            onProviderDispatch: markProviderStarted,
+            onLunaResult: () => { lunaResults++; },
+            onMissingModel: () => { reportFailure = true; },
+            scriptCheckOriginals: pendingTranslations.map((item) => texts[item.index]),
             spendControl: selectAiBudgetSpendControl(aiBudgetEnforcement, {
               beforeAttempt: async (candidate, input) => {
                 validateTranslationProviderConfig(candidate);
@@ -802,12 +813,8 @@ export async function executeAuthenticatedTranslateRequest(
                   model: candidate.model || candidate.provider,
                   input,
                 });
-                providerStarted = true;
-                velocityReservation = null;
-                // The URL receipt must not claim provider dispatch when the
-                // budget rejected this attempt before the HTTP boundary.
-                forceRetranslate?.onProviderDispatch?.();
                 return {
+                  zeroCost: approval.unit === "ZERO_COST" && approval.reservedMicros === "0",
                   maxOutputUnits: approval.maxOutputUnits,
                   settle: async (usage?: { inputUnits: number; outputUnits: number }) => {
                     await settleAiSpend(approval.reservationId, usage);
@@ -910,13 +917,34 @@ export async function executeAuthenticatedTranslateRequest(
               )) {
                 return { kind: "stale_url_preview" } as const;
               }
+              // One confirmation covers the entire step. A source fallback
+              // is safe for new text, but cannot replace an existing translation
+              // or justify a success receipt, usage or cache invalidations.
+              if (results.some(result => result.originalFallback)) {
+                return { kind: "unusable_retranslation" } as const;
+              }
             }
 
+            // The provider ran outside the project lock. An editor may have
+            // supplied a translation since the initial cache lookup.
+            const manualEdits = await tx.translation.findMany({
+              where: {
+                projectId: project.id,
+                originalHash: { in: pendingTranslations.map((item) => item.hash) },
+                isManual: true,
+              },
+              select: { originalHash: true, translatedText: true },
+            });
+            const manualByHash = new Map(manualEdits.map((row) => [row.originalHash, row.translatedText]));
             for (const [resultIndex, item] of pendingTranslations.entries()) {
-              const translated = restoreGlossaryTerms(
-                results[resultIndex].text,
-                item.protection,
-              );
+              const manualText = manualByHash.get(item.hash);
+              if (manualText !== undefined) {
+                translatedTexts[item.index] = manualText;
+                continue;
+              }
+              const translated = results[resultIndex].originalFallback
+                ? texts[item.index]
+                : restoreGlossaryTerms(results[resultIndex].text, item.protection);
 
               assertPostgresTextFields(
                 {
@@ -1038,13 +1066,13 @@ export async function executeAuthenticatedTranslateRequest(
               tx,
             );
 
-            if (pendingTranslations.length > 0) {
+            if (hashesWrittenInTransaction.size > 0) {
               await appendProjectAuditEvent(tx, {
                 projectId: project.id,
                 actorUserId: forceRetranslate?.actorId ?? null,
                 action: forceRetranslate ? "translation.url_retranslated" : "translation.machine_saved",
                 category: "translation",
-                metadata: { count: pendingTranslations.length, source: forceRetranslate ? "manager" : "api_key" },
+                metadata: { count: hashesWrittenInTransaction.size, source: forceRetranslate ? "manager" : "api_key" },
               });
             }
 
@@ -1119,6 +1147,13 @@ export async function executeAuthenticatedTranslateRequest(
             instance: "/api/translate",
           });
         }
+        if (persistenceResult.kind === "unusable_retranslation") {
+          return apiProblem({
+            status: 422, title: "Retranslation rejected",
+            detail: "Existing translations were retained. No words were billed. Provider costs may apply.",
+            code: "unusable_retranslation", instance: "/api/translate",
+          });
+        }
         if (persistenceResult.kind === "stale_url_preview") {
           return apiProblem({ status: 409, title: "URL preview expired", detail: "Translation or URL context changed during provider work. No result was stored; provider cost may have occurred.", code: "stale_url_preview", instance: "/api/translate" });
         }
@@ -1128,6 +1163,17 @@ export async function executeAuthenticatedTranslateRequest(
         // work is real, and refunding it would make retry loops bypass the
         // spend guard.
         throw error;
+      }
+
+      // Keep trial evidence separate from cache hits, mixed chains and
+      // unsuccessful transactions. A rejected script or intervening manual
+      // edit also means we did not commit the full set of model results.
+      if (process.env.VERCEL_ENV === "production" && !forceRetranslate &&
+          translatedWords > 0 && hashesWrittenInTransaction.size > 0 &&
+          lunaResults > 0 && lunaResults === dispatches &&
+          pendingTranslations.every((item, index) =>
+            hashesWrittenInTransaction.has(item.hash) && !results[index].originalFallback)) {
+        console.info("[translation] luna_fresh_committed");
       }
 
       // The increment just applied may have crossed the 90% warning line —
@@ -1252,7 +1298,23 @@ export async function executeAuthenticatedTranslateRequest(
         instance: "/api/translate",
       });
     }
+    if (error instanceof TranslationRecoveryOversize) {
+      return apiProblem({
+        status: 422, title: "Translation request too large",
+        detail: "Split this request into smaller batches.", code: "velocity_request_too_large",
+        instance: "/api/translate",
+      });
+    }
+    if (error instanceof TranslationRecoveryLimit) {
+      return apiProblem({
+        status: 429, title: "Translation temporarily paused",
+        detail: "Please retry later.", code: "translation_recovery_limit",
+        instance: "/api/translate", extensions: { retry_after: error.retryAfter },
+        headers: { "Retry-After": String(error.retryAfter) },
+      });
+    }
     if (error instanceof TranslationCountMismatchDeadlineError) {
+      reportFailure = true;
       return apiProblem({
         status: 503,
         title: "Translation temporarily unavailable",
@@ -1261,6 +1323,7 @@ export async function executeAuthenticatedTranslateRequest(
         instance: "/api/translate",
       });
     }
+    reportFailure = true;
     console.error("[/api/translate] Fehler:", error);
     return apiProblem({
       status: 500,
@@ -1269,6 +1332,10 @@ export async function executeAuthenticatedTranslateRequest(
       code: "internal_error",
       instance: "/api/translate",
     });
+  } finally {
+    if (reportFailure && process.env.VERCEL_ENV === "production") {
+      await recordTranslationFailure(sendTranslationFailureAlert);
+    }
   }
 }
 

@@ -1,8 +1,14 @@
+import { AiBudgetError } from "@/lib/ai-budget-math";
+import { unexpectedTranslationScript } from "@/lib/translation-script";
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
-import { translateWithOpenAICompatible } from "@/lib/openai";
+import { reserveDispatch, TranslationRecoveryLimit, type DispatchReservation } from "./translation-recovery";
+import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
+import { readAllocation } from "./translation-allocation";
 import {
+  approvedRecoveryProvider,
   buildFallbackProviderChain,
+  needsRecovery,
   resolveTranslationProviderConfig,
   validateTranslationProviderConfig,
   type TranslationProviderConfig,
@@ -12,6 +18,7 @@ import {
   TranslationProviderCountMismatchError,
   TranslationProviderResponseError,
   providerAbortSignal,
+  resolveProviderTimeoutMs,
   type TranslateTextsInput,
   type TranslationEnv,
   type TranslationProviderName,
@@ -58,12 +65,20 @@ async function translateWithProvider(
   input: TranslateTextsInput,
   env: TranslationEnv,
   config: TranslationProviderConfig,
-  requestSignal: AbortSignal
+  requestSignal: AbortSignal,
+  reservation?: DispatchReservation,
+  onDispatch?: () => void,
 ): Promise<TranslationResult[]> {
+  // Queued chunks, workspace calls and repairs can outlive their admission.
+  if (reservation) reservation.assertCurrent();
+  else if (needsRecovery(config, env) && readAllocation(env, new Date())) throw new TranslationRecoveryLimit();
   // Per attempt, not per chain: a slow primary must not eat the fallback's
   // budget before it has even been tried.
   const signal = AbortSignal.any([providerAbortSignal(env), requestSignal]);
 
+  // Only a call admitted by the last period check can consume a tenant
+  // hold or count toward the evidence for freshly translated results.
+  onDispatch?.();
   switch (config.provider) {
     case "openai":
     case "openrouter":
@@ -88,11 +103,12 @@ export async function translateWorkspaceSuggestionOnce(
   input: TranslateTextsInput,
   config: TranslationProviderConfig,
   env: TranslationEnv = process.env,
+  reservation?: DispatchReservation,
 ) {
   if (!input.workspaceRewrite || input.texts.length !== 1 || config.provider === "deepl")
     throw new Error("Unsupported workspace rewrite request.");
   validateTranslationProviderConfig(config);
-  const results = await translateWithProvider(input, env, config, providerAbortSignal(env));
+  const results = await translateWithProvider(input, env, config, providerAbortSignal(env), reservation);
   if (results.length !== 1 || !results[0]?.text)
     throw new TranslationProviderResponseError("Workspace provider returned no single suggestion.");
   return results[0];
@@ -119,6 +135,9 @@ const RETRYABLE_TRANSPORT_ERROR_CODES = new Set([
 ]);
 
 function isProviderFailoverError(error: unknown): boolean {
+  if (error instanceof OpenAIHttpError) {
+    return error.missingModel || error.status === 408 || error.status === 429 || error.status >= 500;
+  }
   if (error instanceof TranslationProviderResponseError) return true;
   if (!(error instanceof Error)) return false;
 
@@ -263,6 +282,11 @@ function countMismatchIsolationLimits(
 export const DEFAULT_TRANSLATION_REQUEST_TIMEOUT_MS = 100_000;
 
 export type TranslationExecutionOptions = {
+  onProviderDispatch?: () => void;
+  onMissingModel?: () => void;
+  onLunaResult?: () => void;
+  /** Fresh machine work only, in input order, before glossary masking. */
+  scriptCheckOriginals?: readonly string[];
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -272,6 +296,8 @@ export type TranslationExecutionOptions = {
   /** Called immediately before each provider HTTP attempt, including fallback. */
   spendControl?: {
     beforeAttempt: (config: TranslationProviderConfig, input: TranslateTextsInput) => Promise<{
+      /** Required for repairs outside separately reserved hosted Luna calls. */
+      zeroCost?: boolean;
       maxOutputUnits: number;
       settle: (usage?: { inputUnits: number; outputUnits: number }) => Promise<void>;
     }>;
@@ -332,6 +358,8 @@ export class TranslationCountMismatchDeadlineError extends Error {
 }
 
 type TranslationChunkBudget = {
+  confirmedLuna?: boolean;
+  freeRepairProvider?: TranslationProviderConfig;
   providerCalls: number;
   maxProviderCalls: number;
   /**
@@ -403,6 +431,7 @@ type ProviderCallSlots = ReturnType<typeof createProviderCallSlots>;
 type TranslationRootChunkResult =
   | {
       kind: "translated";
+      budget: TranslationChunkBudget;
       translations: TranslationResult[];
     }
   | {
@@ -492,6 +521,21 @@ export async function translateTexts(
   const chain = buildFallbackProviderChain(primary, env);
   const { size, concurrency } = resolveTranslationChunking(env);
   const chunks = chunk(input.texts, size);
+  // A working unrelated primary must never need a recovery grant. At the
+  // first affected hop, parallel chunks share one admission (even on refusal)
+  // for the entire remaining chain across all original chunks.
+  const reservations = new Map<number, Promise<DispatchReservation>>();
+  function reserveRootChain(index: number) {
+    let reservation = reservations.get(index);
+    if (!reservation) {
+      // Always validate the current selection. Only eligible later hops
+      // can run once this chunk has entered recovery.
+      const tail = chain.slice(index + 1).filter(config => approvedRecoveryProvider(config, env));
+      reservation = reserveDispatch([chain[index], ...tail], chunks.map(texts => ({ ...input, texts })), env);
+      reservations.set(index, reservation);
+    }
+    return reservation;
+  }
   const providerCallSlots = createProviderCallSlots(concurrency);
   const failedChunkController = new AbortController();
   // The request deadline is an owned timer rather than AbortSignal.timeout():
@@ -536,9 +580,10 @@ export async function translateTexts(
             providerCallSlots,
             0,
             true,
-            executionOptions?.spendControl,
+            executionOptions,
+            reserveRootChain,
           );
-          return { kind: "translated", translations };
+          return { kind: "translated", translations, budget };
         } catch (error) {
           if (error instanceof TranslationRootCountMismatchError) {
             return {
@@ -559,15 +604,70 @@ export async function translateTexts(
       }
     );
 
+    // Recovery admission only covers the original shapes and fallback hops.
+    // A regular hosted Luna repair must book a separate, single-provider call.
+    const finish = async (results: TranslationResult[]) => {
+      const originals = executionOptions?.scriptCheckOriginals;
+      if (!originals) return results;
+      const daily = env.TRANSLATION_REGULAR_DAILY_CENTS;
+      const pace = env.TRANSLATION_REGULAR_PER_MINUTE;
+      const managedLuna = () => env.VERCEL_ENV === "production" &&
+        env.TRANSLATION_REGULAR_DAILY_CENTS === daily && env.TRANSLATION_REGULAR_PER_MINUTE === pace &&
+        !env.TRANSLATION_RECOVERY_CENTS && !env.TRANSLATION_RECOVERY_UNTIL &&
+        env.TRANSLATION_RECOVERY_MODE === "regular" &&
+        primary.provider === "openai" && approvedRecoveryProvider(primary, env) &&
+        !settings?.translationApiKeyEncrypted && !settings?.translationBaseUrl &&
+        (env.AI_BUDGET_ENFORCEMENT === undefined || env.AI_BUDGET_ENFORCEMENT === "off" ||
+          (env.AI_BUDGET_ENFORCEMENT === "on" && !!executionOptions.spendControl));
+      let attempted = false;
+      for (const [index, result] of results.entries()) {
+        const original = originals[index];
+        if (!unexpectedTranslationScript(original, result.text, input.targetLang)) continue;
+        results[index] = { text: original, originalFallback: true };
+        const rootIndex = Math.floor(index / size);
+        const root = rootChunks[rootIndex];
+        if (attempted || root.kind !== "translated" || chunks[rootIndex].length < 2 ||
+            root.budget.providerCalls >= root.budget.maxProviderCalls ||
+            requestDeadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) continue;
+
+        // A successful root with one dispatch came from the primary. Never
+        // change providers or reuse a recovery reservation for a free retry.
+        const luna = managedLuna() && root.budget.confirmedLuna === true && root.budget.providerCalls === 1;
+        const candidate = luna ? primary : reservations.size === 0 ? root.budget.freeRepairProvider : undefined;
+        if (!candidate) continue;
+
+        attempted = true;
+        try {
+          root.budget.providerCalls++;
+          const replacement = await repairScriptOnce(
+            { ...input, texts: [input.texts[index]] }, env,
+            candidate, requestSignal, requestDeadlineAt, luna ? managedLuna : undefined, executionOptions,
+          );
+          if (replacement?.text.trim() &&
+              replacement.text.trim() !== original.trim() &&
+              replacement.text.trim() !== input.texts[index].trim() &&
+              !unexpectedTranslationScript(original, replacement.text, input.targetLang)) {
+            results[index] = replacement;
+          }
+        } catch (error) {
+          executionOptions.signal?.throwIfAborted();
+          if (!requestTimeoutController.signal.aborted ||
+              error !== requestTimeoutController.signal.reason) throw error;
+        }
+      }
+      executionOptions.signal?.throwIfAborted();
+      return results;
+    };
+
     const mismatchTextCount = rootChunks.reduce(
       (total, root) =>
         total + (root.kind === "count_mismatch" ? root.texts.length : 0),
       0
     );
     if (mismatchTextCount === 0) {
-      return rootChunks.flatMap((root) =>
+      return await finish(rootChunks.flatMap((root) =>
         root.kind === "translated" ? root.translations : []
-      );
+      ));
     }
 
     // A real calibration wave must not start when the completed root phase has
@@ -640,7 +740,7 @@ export async function translateTexts(
             providerCallSlots,
             1,
             false,
-            executionOptions?.spendControl,
+            executionOptions,
           ),
         })
       );
@@ -731,13 +831,81 @@ export async function translateTexts(
       recoveredByRoot.set(rootIndex, recovered);
     }
 
-    return rootChunks.flatMap((root, rootIndex) =>
+    return await finish(rootChunks.flatMap((root, rootIndex) =>
       root.kind === "translated"
         ? root.translations
         : (recoveredByRoot.get(rootIndex) ?? [])
-    );
+    ));
   } finally {
     clearTimeout(requestTimeoutTimer);
+  }
+}
+
+// Called serially after all chunks have drained. No fallback or recursive
+// recovery. Recheck the price and the deadline after the asynchronous gate.
+async function repairScriptOnce(
+  input: TranslateTextsInput,
+  env: TranslationEnv,
+  candidate: TranslationProviderConfig,
+  signal: AbortSignal,
+  deadlineAt: number,
+  hostedLuna: (() => boolean) | undefined,
+  options: TranslationExecutionOptions,
+): Promise<TranslationResult | undefined> {
+  signal.throwIfAborted();
+  const hasTime = () => deadlineAt - performance.now() > resolveProviderTimeoutMs(env);
+  let reservation: DispatchReservation | undefined;
+  let approval;
+  try {
+    if (hostedLuna) {
+      reservation = await reserveDispatch([candidate], [input], env);
+      reservation.assertCurrent();
+      signal.throwIfAborted();
+      if (!hasTime() || !hostedLuna()) return;
+    }
+    approval = await options.spendControl?.beforeAttempt(candidate, input);
+  } catch (error) {
+    // Refused optional spend leaves the original. Access revocation, project
+    // changes and settlement failures must still reach the API.
+    if (error instanceof TranslationRecoveryLimit) return;
+    if (error instanceof AiBudgetError && [
+      "budget_exhausted", "per_call_cap_exceeded", "budget_unapproved", "budget_ambiguous",
+      "budget_unavailable", "budget_currency_conflict", "model_not_approved", "capability_unverified",
+      "price_unavailable", "price_ambiguous", "price_stale", "estimate_unbounded",
+    ].includes(error.code)) return;
+    throw error;
+  }
+  let dispatched = false;
+  let usage: { inputUnits: number; outputUnits: number } | undefined;
+  try {
+    signal.throwIfAborted();
+    if ((options.spendControl && !approval) || (!hostedLuna && !approval?.zeroCost)) return;
+    const maxOutputUnits = Math.min(reservation?.limit ?? Infinity, approval ? approval.maxOutputUnits : Infinity);
+    if (!Number.isFinite(maxOutputUnits) || maxOutputUnits <= 0) return;
+    if (!hasTime() || (hostedLuna && (!reservation || !hostedLuna()))) return;
+    try {
+      let confirmedLuna = false;
+      const [result] = await translateWithProvider(input, env, {
+        ...candidate, maxOutputUnits,
+        onConfirmedLuna: hostedLuna ? () => {
+          confirmedLuna = true;
+          options.onLunaResult?.();
+        } : undefined,
+        onUsage: reported => { usage = reported; },
+      }, signal, reservation, () => {
+        options.onProviderDispatch?.();
+        dispatched = true;
+      });
+      if (hostedLuna && !confirmedLuna) return;
+      if (!signal.aborted && !result?.text.includes("\0")) return result;
+    } catch (error) {
+      // Only the optional provider response may fail silently. Never mask
+      // revocation, caller cancellation or failed accounting.
+      if (!dispatched && !(error instanceof TranslationRecoveryLimit)) throw error;
+      if (error instanceof OpenAIHttpError && error.missingModel) options.onMissingModel?.();
+    }
+  } finally {
+    await approval?.settle(dispatched ? usage : { inputUnits: 0, outputUnits: 0 });
   }
 }
 
@@ -750,13 +918,17 @@ async function translateChunk(
   providerCallSlots: ProviderCallSlots,
   isolationDepth = 0,
   deferRootCountMismatch = false,
-  spendControl?: TranslationExecutionOptions["spendControl"],
+  options?: TranslationExecutionOptions,
+  reserveRootChain?: (index: number) => Promise<DispatchReservation>,
 ): Promise<TranslationResult[]> {
   const providerChain = chain.map((entry) => entry.provider).join(" -> ");
 
+  let recovery = false;
+  let reservation: DispatchReservation | undefined;
   let lastError: unknown = null;
   let everyAttemptWasCountMismatch = true;
-  for (let index = 0; index < chain.length; index += 1) {
+  let index = 0;
+  while (index < chain.length) {
     const candidate = chain[index];
     requestSignal.throwIfAborted();
     // Structurally unreachable while the limits match the direct-isolation
@@ -776,18 +948,43 @@ async function translateChunk(
       try {
         // The request may have been aborted while this call waited for a slot.
         requestSignal.throwIfAborted();
-        const approval = await spendControl?.beforeAttempt(candidate, input);
+        recovery ||= needsRecovery(candidate, env);
+        if (recovery && !reservation) {
+          // A trial cannot start unbooked singleton repair waves.
+          if (!reserveRootChain) throw new TranslationRecoveryLimit();
+          reservation = await reserveRootChain(index);
+        }
+        reservation?.assertCurrent();
+        requestSignal.throwIfAborted();
+        const approval = await options?.spendControl?.beforeAttempt(candidate, input);
+        let dispatched = false;
         let usage: { inputUnits: number; outputUnits: number } | undefined;
         try {
-          results = await translateWithProvider(
-            input, env,
-            approval ? { ...candidate, maxOutputUnits: approval.maxOutputUnits,
-              onUsage: (reported) => { usage = reported; } } : candidate,
-            requestSignal
-          );
+          reservation?.assertCurrent();
+          if (isolationDepth === 0) {
+            budget.freeRepairProvider = !recovery && approval?.zeroCost ? candidate : undefined;
+          }
+          const dispatchConfig = { ...candidate };
+          if (approval) {
+            dispatchConfig.maxOutputUnits = approval.maxOutputUnits;
+            dispatchConfig.onUsage = reported => { usage = reported; };
+          }
+          if (reservation) {
+            if (index === 0 && candidate.provider === "openai") {
+              dispatchConfig.onConfirmedLuna = () => {
+                budget.confirmedLuna = true;
+                options?.onLunaResult?.();
+              };
+            }
+            dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? reservation.limit, reservation.limit);
+          }
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, reservation, () => {
+            options?.onProviderDispatch?.();
+            dispatched = true;
+          });
         } finally {
           // Unknown or failed provider receipts retain the conservative hold.
-          await approval?.settle(usage);
+          await approval?.settle(dispatched ? usage : { inputUnits: 0, outputUnits: 0 });
         }
       } finally {
         releaseSlot();
@@ -809,12 +1006,24 @@ async function translateChunk(
       }
       return results;
     } catch (error) {
+      if (error instanceof TranslationRecoveryLimit) throw error;
+      if (error instanceof OpenAIHttpError && error.missingModel) {
+        options?.onMissingModel?.();
+        recovery ||= Boolean(env.VERCEL_ENV || env.VERCEL === "1");
+      }
       lastError = error;
       const isCountMismatch =
         error instanceof TranslationProviderCountMismatchError;
       everyAttemptWasCountMismatch &&= isCountMismatch;
-      const hasNext = index < chain.length - 1;
+      // A missing model can activate recovery after the chain was built.
+      // Keep other parallel chunks on their own original routing policy.
+      let nextIndex = index + 1;
+      while (recovery && nextIndex < chain.length && !approvedRecoveryProvider(chain[nextIndex], env)) {
+        nextIndex++;
+      }
+      const hasNext = nextIndex < chain.length;
       const isCompleteDeferredRootMismatch =
+        !recovery &&
         !hasNext &&
         everyAttemptWasCountMismatch &&
         input.texts.length > 1 &&
@@ -834,8 +1043,8 @@ async function translateChunk(
 
       // Recoverable provider response / quota / rate-limit / 5xx / network
       // error with another provider still to try: warn rather than error — the
-      // request can still succeed via the fallback — but log the full upstream
-      // detail and the chain so a recurring failover is visible.
+      // request can still succeed via the fallback — but log the classified error
+      // and the chain so a recurring failover is visible.
       if (hasNext && isProviderFailoverError(error)) {
         // Count mismatches are expected while an already-isolated child is
         // narrowed further. Logging every internal node would amplify a
@@ -843,9 +1052,10 @@ async function translateChunk(
         // the provider failover and a privacy-safe isolation summary.
         if (!isCountMismatch || isolationDepth === 0) {
           console.warn(
-            `[translation] provider ${candidate.provider} failed; falling back to ${chain[index + 1].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
+            `[translation] provider ${candidate.provider} failed; falling back to ${chain[nextIndex].provider} (chain: ${providerChain}). ${describeProviderError(error)}`
           );
         }
+        index = nextIndex;
         continue;
       }
 

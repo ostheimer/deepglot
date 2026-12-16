@@ -103,6 +103,9 @@ Deepglot returns translated text, language and quota status, and the synchronize
 
 = 0.12.19 =
 * Defers early WP Rocket cache purges until WordPress initialization so translation updates can finish without a server error.
+* Keeps paragraphs and line breaks inside headings on original and translated pages.
+* Preserves leading and trailing spaces around translated text, including cached and dynamically loaded text.
+* The hosted service checks new machine translations for unexpected scripts. It can retry one affected segment once within existing limits. If the check still fails during a dashboard URL retranslation, existing translations stay intact.
 
 = 0.12.18 =
 * Prevents compatible page caches from storing incomplete translations while background work is pending.
@@ -250,7 +253,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 == Upgrade Notice ==
 
 = 0.12.19 =
-Fixes an HTTP 500 error during settings refresh on sites using WP Rocket.
+Fixes an HTTP 500 error with WP Rocket and preserves headings and text spacing. Clear cached pages to see the corrected layout.
 
 = 0.12.18 =
 Keep WP-Cron running. Clear affected pages separately if a page cache already holds mixed content.

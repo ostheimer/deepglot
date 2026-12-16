@@ -419,3 +419,201 @@ UPDATE "Subscription" SET "wordsLimit" = <new_limit> WHERE "organizationId" = '<
 > **Note:** `Subscription.wordsLimit` is only fully honoured when the subscription status is `ACTIVE` or `TRIALING`. For other statuses, `getEffectiveWordsLimit()` caps the effective limit regardless of the stored value — verify the subscription status before raising the limit.
 
 After the update, clear the plugin transient so the status endpoint reflects the live ping instead of the stale 402-set value (`wp transient delete deepglot_quota_exhausted`), then re-run the plugin test-connection — the `quota_probe` ping verifies the quota gate is genuinely open even on cache hits.
+
+## Translation recovery
+
+The incident trial is time-limited. Regular operation requires a separate approved spending ceiling.
+The [OpenAI retirement schedule](https://developers.openai.com/api/docs/deprecations)
+lists December 11, 2026 for GPT-5 mini. On the official OpenAI and OpenRouter endpoints,
+a retired environment alias (including the dated snapshot) resolves to
+`gpt-6-luna` and `openai/gpt-6-luna`, respectively. Explicit project choices and
+custom gateway aliases are preserved. Never change a project key or approval to
+make the fallback work.
+
+### Before deployment
+
+1. Check the production deployment, provider, base URL, provider-specific model,
+   generic model, fallback order, project overrides and AI budget policies without
+   exposing secrets. Confirm the effective model using the existing account's
+   read-only model listing. Update stale environment settings on the authorized
+   deployment too. Check the model supports Chat Completions, JSON output,
+   reasoning effort `none` and the output cap. Never test with customer data.
+2. Recheck [OpenAI pricing](https://developers.openai.com/api/docs/models/gpt-6-luna)
+   and [Gemini pricing](https://ai.google.dev/gemini-api/docs/pricing). Reviewed
+   standard text input/output prices in USD per million tokens are 0.10/0.50
+   for Luna (cache writes 0.125) and 0.25/1.50 for Gemini 3.1 Flash-Lite.
+   Do not activate if rates, routing, region or processing tiers could exceed
+   the reservation. A lower unit price does not bound backlog cost.
+3. Confirm an authorized operations mailbox via `DEEPGLOT_TRANSLATION_ALERT_EMAIL`
+   and the existing Cloudflare email setup. Do not infer the destination from a
+   customer, sender or billing address. Verify acceptance and delivery with
+   operations before relying on mail. Five failed requests or requests with a
+   missing model in a fixed five-minute window trigger one content-free incident
+   message per hour across instances, even when fallback succeeded. A missing
+   recipient, provider error or absent delivery/queue receipt logs
+   `incident notification unavailable`. Do not send test messages without approval.
+4. Keep Preview on mock or isolated synthetic responses. Verify a fresh result,
+   cache hit, disabled grant, missing-model fallback, a full 50-string batch,
+   rejected retries and alert deduplication. Coordinate any extra quality retries
+   with the same admission path. Never process a backlog as a test.
+
+### Controlled restart
+
+- Without a grant, hosted Luna, retired pins and new missing-model failovers
+  cannot incur provider spend. Unrelated existing model configurations retain
+  their prior behavior throughout and after the trial. Only the affected
+  hosted path is restricted to official OpenAI Luna and, with separate
+  approval, official Gemini 3.1 Flash-Lite as fallback. OpenRouter Luna is
+  a self-hosted alternative only during recovery. Dated Luna pins on official
+  hosts are blocked before dispatch. Custom gateway aliases retain their
+  existing routing. Do not change tenant budgets.
+- Only after approval, set `TRANSLATION_RECOVERY_CENTS` to the authorized whole
+  USD cents (1–100) and `TRANSLATION_RECOVERY_UNTIL` to a fixed UTC ISO timestamp
+  within one hour. An expired or invalid grant blocks dispatch. Never extend or
+  increase it automatically. Leave `TRANSLATION_RECOVERY_GEMINI` empty unless
+  the higher price and routing were explicitly approved, then use `approved`.
+  Only configured, eligible fallbacks are considered.
+- Set `TRANSLATION_RECOVERY_PER_MINUTE` to 1–5 (default 5). The database
+  reserves at most that many trial attempts per fixed minute across instances,
+  including all eligible root fallback calls up front.
+  Both the grant (keyed by its fixed expiry) and the shared 24-hour
+  cost bucket reserve at 0.25/1.50 for up to 32,000
+  conservative input units and 4,096 output tokens per attempt. No refunds
+  for unused fallback slots or uncertain outcomes. During the trial there are
+  no singleton repair waves. Every new request or retry must reserve again.
+  No scheduled catch-up, queue reset or replay. A normal 50-string batch needs
+  seven chunks at the default size, fourteen slots with one approved fallback.
+  It gets 422 for splitting before any provider dispatch. Other oversized
+  requests also get 422. Temporary limits get 429 with Retry-After. Cache hits remain available.
+- Observe organic traffic only. Correlate a new HTTP 200 with fresh work
+  (positive translated words and a new persistence receipt) and check a
+  subsequent production window for missing-model errors and abnormal spend.
+  A cache hit or HTTP status alone is insufficient. Report only anonymous
+  aggregates. On regression pause dispatch by expiring the grant and redeploy
+  or roll back to the prior verified deployment. Never lift limits to drain
+  accumulated work. Reassess before the grant expires.
+
+### Moving from trial to regular operation
+
+1. Verify model access with a read-only model lookup in the existing production
+   project. Do not copy credentials or rely on the public catalog alone.
+   Match an organic HTTP 200 on the same invocation to
+   `[translation] luna_fresh_committed`. This fixed message requires a fresh
+   database write and a Luna model identifier in every successful primary
+   response. Cached, replayed, fallback and mixed results cannot produce it.
+   No text, project identifier or URL is included. Check missing-model errors
+   and actual provider spend separately. If the time window yielded no fresh
+   request, there is no acceptance evidence.
+2. Confirm the operations address and Cloudflare sender authorization. Check
+   the actual inbox after an authorized notification. A queued response alone
+   cannot prove receipt. Do not force provider failures on live traffic.
+   Watch HTTP 429 and 422 separately. Throttling and a paused trial are not
+   counted as provider failures.
+3. After successful acceptance, use one Production deployment to remove
+   `TRANSLATION_RECOVERY_CENTS` and `TRANSLATION_RECOVERY_UNTIL`, set
+   `TRANSLATION_RECOVERY_MODE=regular` and supply the **already approved**
+   `TRANSLATION_REGULAR_DAILY_CENTS` in whole USD cents. There is no default.
+   The technical range is 1–2000. A one-time trial allowance is not recurring
+   authorization. The trial never promotes itself. Mixed settings block
+   dispatch. Use `TRANSLATION_RECOVERY_MODE=off` to pause the affected path.
+4. Keep `TRANSLATION_REGULAR_PER_MINUTE=7` initially (range 1–14).
+   With eight inputs per chunk, 50 fresh strings require seven attempts.
+   A competing full batch receives 429 before any affected call. A 50-string
+   trial batch exceeds the five-attempt ceiling and receives 422 for splitting.
+   Keep `TRANSLATION_REGULAR_GEMINI` empty unless separately approved. Setting
+   it to `approved` with that fallback configured requires fourteen slots for
+   the same batch. The trial approval does not carry over.
+5. The same fixed minute and 24-hour database counters survive promotion.
+   The daily allowance renews only at the end of its fixed window. The
+   regular rate reservation uses USD 0.125 per million input tokens for Luna
+   (including cache writes) and 0.50 for output. Full output and all eligible
+   attempts are reserved even when unused. This can stop dispatch well before
+   the invoiced amount reaches the cap. Check aggregate throughput, 429/422,
+   persistence and actual spend again after promotion and at the first reset.
+   Existing API, velocity, monthly and any enabled tenant limits still apply.
+   Never enable tenant enforcement as a substitute for this shared limit.
+
+### Non-renewing translation allowance
+
+Keep the existing regular daily and minute settings. For a one-time bridge or
+one billing period, set **all four** values together on Production. Use only a
+verified, already available share. Exclude pending credits, other workloads,
+prior consumption and unresolved charges before assigning the share.
+
+| Variable | Required value |
+| --- | --- |
+| `TRANSLATION_ALLOCATION_START` | Inclusive UTC instant, ISO 8601 with seconds and Z |
+| `TRANSLATION_ALLOCATION_END` | Exclusive UTC instant in the same format, optional three-digit milliseconds |
+| `TRANSLATION_ALLOCATION_CENTS` | Available local share in positive whole USD cents |
+| `TRANSLATION_ALLOCATION_RESERVE_CENTS` | Positive safety margin in cents, strictly smaller than the share |
+
+The technical integer limit for each amount is 214748 cents. The usable limit
+is the share minus the margin. Keep headroom for unreported and in-flight usage
+at cutover. This covers the guarded translation path only. Other project models,
+external applications and organization-wide usage require separate accounting.
+Do not allocate the same funds twice.
+
+1. Before first activation, verify the existing operations recipient and sender.
+   Deploy the guard everywhere first. Retire deployments without this guard and
+   allow in-flight work to finish before fixing the available balance. With no
+   allocation ever booked and all allocation settings absent the daily policy continues.
+   Partial, malformed, future or expired settings block new guarded work.
+2. Use a fixed end for the bridge even if the credit date is unknown. A period
+   may span calendar boundaries. The first valid admission attempt pins
+   the initial window even when it cannot afford that request. Removing
+   settings, changing amounts or overlapping this window cannot refill it.
+   Preserve the persistent allocation row even after expiry.
+   Only a newly approved, explicitly configured window starting at or after the
+   previous end can open a fresh allowance. Use a fresh balance assessment.
+   Never roll back to an older build without the guard. Pause with
+   `TRANSLATION_RECOVERY_MODE=off` if needed.
+3. With the allowance active, each admission locks the same minute and daily counters and reserves the
+   period cost in one transaction. Retry requests and separately approved repair
+   calls need fresh capacity. A rejected admission rolls back all three counters.
+   The same cost is checked against both money limits, never added twice to the
+   period. Cache hits need no new allocation. Seven slots admit one full 50-item
+   batch or seven single calls per fixed window. A full batch leaves no slot for
+   repairs. Respect 429 and Retry-After. Do not drain a backlog or raise limits.
+4. At 75% of usable reservations or the first attempted overrun, one warning per
+   allocation uses the existing operations email path. Verify receipt separately.
+   A missing or unconfirmed receipt logs `allocation notification unavailable`.
+   Inspect remaining funds and the end date before any change. Warnings require
+   traffic and do not renew or raise the limit.
+5. Keep conservative reservations, including timeouts and unknown outcomes.
+   Token receipts alone cannot safely release funds. Any future settlement must
+   match a unique attempt, confirmed model, complete billable usage and tariff,
+   then atomically replace that attempt's hold once in its original windows.
+   Never subtract aggregate provider totals or release against a later window.
+
+#### Schedule one adjacent allowance
+
+Keep the four current values unchanged. To authorize exactly one additional
+window, deploy these three optional settings together **before** the current
+end. The next start is always the current exclusive end. The same formats
+and safety margin rules apply to both windows.
+
+| Variable | Required value for the successor |
+| --- | --- |
+| `TRANSLATION_ALLOCATION_NEXT_END` | Exclusive UTC instant strictly later than the current end |
+| `TRANSLATION_ALLOCATION_NEXT_CENTS` | Separately approved share in whole USD cents |
+| `TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS` | Positive reserve below that share |
+
+The first valid schedule seen during a current guarded admission is pinned
+even if the minute limit rejects the request. Before cutover, verify on
+organic traffic that a `translation:allocation:next` row exists for this
+schedule with the expected end. Cache hits do not arm it. A deployment alone
+does not prove activation. Do not edit the pinned schedule or delete its row.
+Missing or invalid successor settings leave the current allowance unchanged.
+
+At cutover, only a matching pre-recorded schedule can open the successor.
+Missing, late or conflicting settings keep new guarded work paused.
+Unused funds expire. Minute and daily limits continue independently.
+A queued call or fallback reserved under the old allowance cannot use that
+reservation after cutover. Each allowance has its own warning. The second
+end stops admission without a third window or automatic renewal.
+
+Run the shared-counter integration test only against a fresh, disposable local
+PostgreSQL database with the project schema. Set
+`DEEPGLOT_ALLOCATION_TEST_DATABASE_URL` to that same test database URL.
+The test refuses existing translation counters and leaves its test rows in place.
+It uses simulated provider and notification responses.

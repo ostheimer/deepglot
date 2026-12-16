@@ -446,7 +446,7 @@ class HtmlTranslator
                     continue;
                 }
 
-                $node->data = $all[$original];
+                $node->data = self::withSourceSpacing($original, $all[$original]);
             }
         }
 
@@ -458,7 +458,7 @@ class HtmlTranslator
                 // DOMAttr::value parses entity references, which can erase a
                 // raw ampersand or decode literal entity text a second time.
                 // setAttribute() stores plain text and escapes it on output.
-                $attr->ownerElement->setAttribute($attr->name, $all[$original]);
+                $attr->ownerElement->setAttribute($attr->name, self::withSourceSpacing($original, $all[$original]));
             }
         }
 
@@ -979,6 +979,19 @@ class HtmlTranslator
     private function saveHtml(\DOMDocument $doc): string
     {
         return HtmlDocument::save($doc);
+    }
+
+    /** Keep raw lookup keys and cached values intact. Apply spacing only on output. */
+    private static function withSourceSpacing(string $original, string $translated): string
+    {
+        if ($original === $translated) {
+            return $original;
+        }
+
+        preg_match('/^\s*/u', $original, $leading);
+        preg_match('/\s*+\z/u', $original, $trailing);
+        $core = preg_replace('/^\s++|\s++\z/u', '', $translated);
+        return $core === null || $core === '' ? $original : $leading[0] . $core . $trailing[0];
     }
 
     /**
