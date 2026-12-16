@@ -1,6 +1,6 @@
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
-import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
+import { reserveDispatch, TranslationRecoveryLimit, type DispatchReservation } from "./translation-recovery";
 import { OpenAIHttpError, translateWithOpenAICompatible } from "@/lib/openai";
 import { readAllocation } from "./translation-allocation";
 import {
@@ -63,10 +63,11 @@ async function translateWithProvider(
   env: TranslationEnv,
   config: TranslationProviderConfig,
   requestSignal: AbortSignal,
-  guarded = needsRecovery(config, env),
+  reservation?: DispatchReservation,
 ): Promise<TranslationResult[]> {
   // Queued chunks, workspace calls and repairs can outlive their admission.
-  if (guarded) readAllocation(env, new Date());
+  if (reservation) reservation.assertCurrent();
+  else if (needsRecovery(config, env) && readAllocation(env, new Date())) throw new TranslationRecoveryLimit();
   // Per attempt, not per chain: a slow primary must not eat the fallback's
   // budget before it has even been tried.
   const signal = AbortSignal.any([providerAbortSignal(env), requestSignal]);
@@ -95,11 +96,12 @@ export async function translateWorkspaceSuggestionOnce(
   input: TranslateTextsInput,
   config: TranslationProviderConfig,
   env: TranslationEnv = process.env,
+  reservation?: DispatchReservation,
 ) {
   if (!input.workspaceRewrite || input.texts.length !== 1 || config.provider === "deepl")
     throw new Error("Unsupported workspace rewrite request.");
   validateTranslationProviderConfig(config);
-  const results = await translateWithProvider(input, env, config, providerAbortSignal(env));
+  const results = await translateWithProvider(input, env, config, providerAbortSignal(env), reservation);
   if (results.length !== 1 || !results[0]?.text)
     throw new TranslationProviderResponseError("Workspace provider returned no single suggestion.");
   return results[0];
@@ -508,14 +510,14 @@ export async function translateTexts(
   // A working unrelated primary must never need a recovery grant. At the
   // first affected hop, parallel chunks share one admission (even on refusal)
   // for the entire remaining chain across all original chunks.
-  const reservations = new Map<number, Promise<number>>();
+  const reservations = new Map<number, Promise<DispatchReservation>>();
   function reserveRootChain(index: number) {
     let reservation = reservations.get(index);
     if (!reservation) {
       // Always validate the current selection. Only eligible later hops
       // can run once this chunk has entered recovery.
       const tail = chain.slice(index + 1).filter(config => approvedRecoveryProvider(config, env));
-      reservation = reserveRecovery([chain[index], ...tail], chunks.map(texts => ({ ...input, texts })), env);
+      reservation = reserveDispatch([chain[index], ...tail], chunks.map(texts => ({ ...input, texts })), env);
       reservations.set(index, reservation);
     }
     return reservation;
@@ -780,12 +782,12 @@ async function translateChunk(
   isolationDepth = 0,
   deferRootCountMismatch = false,
   options?: TranslationExecutionOptions,
-  reserveRootChain?: (index: number) => Promise<number>,
+  reserveRootChain?: (index: number) => Promise<DispatchReservation>,
 ): Promise<TranslationResult[]> {
   const providerChain = chain.map((entry) => entry.provider).join(" -> ");
 
   let recovery = false;
-  let restartLimit: number | undefined;
+  let reservation: DispatchReservation | undefined;
   let lastError: unknown = null;
   let everyAttemptWasCountMismatch = true;
   let index = 0;
@@ -810,29 +812,30 @@ async function translateChunk(
         // The request may have been aborted while this call waited for a slot.
         requestSignal.throwIfAborted();
         recovery ||= needsRecovery(candidate, env);
-        if (recovery && !restartLimit) {
+        if (recovery && !reservation) {
           // A trial cannot start unbooked singleton repair waves.
           if (!reserveRootChain) throw new TranslationRecoveryLimit();
-          restartLimit = await reserveRootChain(index);
+          reservation = await reserveRootChain(index);
         }
-        if (recovery) readAllocation(env, new Date());
+        reservation?.assertCurrent();
         requestSignal.throwIfAborted();
         const approval = await options?.spendControl?.beforeAttempt(candidate, input);
-        options?.onProviderDispatch?.();
         let usage: { inputUnits: number; outputUnits: number } | undefined;
         try {
+          reservation?.assertCurrent();
+          options?.onProviderDispatch?.();
           const dispatchConfig = { ...candidate };
           if (approval) {
             dispatchConfig.maxOutputUnits = approval.maxOutputUnits;
             dispatchConfig.onUsage = reported => { usage = reported; };
           }
-          if (restartLimit) {
+          if (reservation) {
             if (index === 0 && candidate.provider === "openai") {
               dispatchConfig.onConfirmedLuna = options?.onLunaResult;
             }
-            dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? restartLimit, restartLimit);
+            dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? reservation.limit, reservation.limit);
           }
-          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, recovery);
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, reservation);
         } finally {
           // Unknown or failed provider receipts retain the conservative hold.
           await approval?.settle(usage);

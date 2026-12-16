@@ -23,6 +23,25 @@ function bucket(scope: string, now: Date, duration: number, subject = "global") 
 
 export class TranslationRecoveryOversize extends TranslationRecoveryLimit {}
 
+/** Bind every queued dispatch to the allowance that actually paid for it. */
+export async function reserveDispatch(
+  chain: TranslationProviderConfig[], inputs: TranslateTextsInput[], env: TranslationEnv,
+) {
+  const now = new Date();
+  const fingerprint = readAllocation(env, now)?.fingerprint;
+  const limit = await reserveRecovery(chain, inputs, env, store, now);
+  return {
+    limit,
+    assertCurrent() {
+      if (readAllocation(env, new Date())?.fingerprint !== fingerprint) {
+        throw new TranslationRecoveryLimit();
+      }
+    },
+  };
+}
+
+export type DispatchReservation = Awaited<ReturnType<typeof reserveDispatch>>;
+
 /**
  * Book all initial chunks and eligible fallback hops before dispatch.
  * The trial never starts extra isolation waves. Never refund uncertain calls.
@@ -54,7 +73,7 @@ export async function reserveRecovery(
   const allocation = readAllocation(env, now);
   if (allocation) {
     try {
-      await armAllocation(allocation);
+      await armAllocation(allocation, env);
     } catch {
       throw new TranslationRecoveryLimit();
     }

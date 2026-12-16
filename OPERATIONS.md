@@ -556,7 +556,7 @@ Do not allocate the same funds twice.
 1. Before first activation, verify the existing operations recipient and sender.
    Deploy the guard everywhere first. Retire deployments without this guard and
    allow in-flight work to finish before fixing the available balance. With no
-   allocation ever booked and all four settings absent the daily policy continues.
+   allocation ever booked and all allocation settings absent the daily policy continues.
    Partial, malformed, future or expired settings block new guarded work.
 2. Use a fixed end for the bridge even if the credit date is unknown. A period
    may span calendar boundaries. The first valid admission attempt pins
@@ -584,6 +584,33 @@ Do not allocate the same funds twice.
    match a unique attempt, confirmed model, complete billable usage and tariff,
    then atomically replace that attempt's hold once in its original windows.
    Never subtract aggregate provider totals or release against a later window.
+
+#### Schedule one adjacent allowance
+
+Keep the four current values unchanged. To authorize exactly one additional
+window, deploy these three optional settings together **before** the current
+end. The next start is always the current exclusive end. The same formats
+and safety margin rules apply to both windows.
+
+| Variable | Required value for the successor |
+| --- | --- |
+| `TRANSLATION_ALLOCATION_NEXT_END` | Exclusive UTC instant strictly later than the current end |
+| `TRANSLATION_ALLOCATION_NEXT_CENTS` | Separately approved share in whole USD cents |
+| `TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS` | Positive reserve below that share |
+
+The first valid schedule seen during a current guarded admission is pinned
+even if the minute limit rejects the request. Before cutover, verify on
+organic traffic that a `translation:allocation:next` row exists for this
+schedule with the expected end. Cache hits do not arm it. A deployment alone
+does not prove activation. Do not edit the pinned schedule or delete its row.
+Missing or invalid successor settings leave the current allowance unchanged.
+
+At cutover, only a matching pre-recorded schedule can open the successor.
+Missing, late or conflicting settings keep new guarded work paused.
+Unused funds expire. Minute and daily limits continue independently.
+A queued call or fallback reserved under the old allowance cannot use that
+reservation after cutover. Each allowance has its own warning. The second
+end stops admission without a third window or automatic renewal.
 
 Run the shared-counter integration test only against a fresh, disposable local
 PostgreSQL database with the project schema. Set

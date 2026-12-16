@@ -64,22 +64,60 @@ test("shared allocation survives refusals, simultaneous attempts and stale deplo
     assert.deepEqual(await stats(), booked);
     assert.equal(notices, 1);
     const next = { ...env, TRANSLATION_ALLOCATION_START: env.TRANSLATION_ALLOCATION_END,
-      TRANSLATION_ALLOCATION_END: iso(3 * 86_400_000), TRANSLATION_ALLOCATION_CENTS: "5" };
+      TRANSLATION_ALLOCATION_END: iso(3 * 86_400_000), TRANSLATION_ALLOCATION_CENTS: "4" };
     const clock = t.mock.timers;
     clock.enable({ apis: ["Date"], now: start + 2 * 86_400_000 });
     await assert.rejects(reserveRecovery(chain, batch, previous), TranslationRecoveryLimit);
+    // Values supplied only after the cutover cannot arm a successor.
+    await assert.rejects(reserveRecovery(chain, [input], { ...env,
+      TRANSLATION_ALLOCATION_NEXT_END: next.TRANSLATION_ALLOCATION_END,
+      TRANSLATION_ALLOCATION_NEXT_CENTS: next.TRANSLATION_ALLOCATION_CENTS,
+      TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "1",
+    }), TranslationRecoveryLimit);
     await reserveRecovery(chain, batch, next);
     assert.equal((await stats())["translation:restart:minute"], 7);
-    clock.tick(61_000);
-    const fallback = { ...next, TRANSLATION_REGULAR_GEMINI: "approved",
+    const scheduled = { ...next, TRANSLATION_ALLOCATION_NEXT_END: iso(4 * 86_400_000),
+      TRANSLATION_ALLOCATION_NEXT_CENTS: "2", TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "1" };
+    const windowRow = () => db.rateLimitBucket.findUniqueOrThrow({ where: { id: "translation:allocation" } });
+    const first = await windowRow();
+    // Even a paced-out request may record the schedule. It cannot reset spend.
+    await assert.rejects(reserveRecovery(chain, [input], scheduled), TranslationRecoveryLimit);
+    assert.deepEqual(await windowRow(), first);
+    clock.tick(86_400_000 - 1);
+    const fallback = { ...scheduled, TRANSLATION_REGULAR_GEMINI: "approved",
       TRANSLATION_FALLBACK_PROVIDERS: "gemini", GEMINI_API_KEY: "fixture" };
     t.mock.method(console, "warn", () => {});
     t.mock.method(globalThis, "fetch", async (url: string) => {
-      if (url.includes("api.cloudflare.com")) return Response.json({ success: false });
+      if (url.includes("api.cloudflare.com")) {
+        notices++;
+        return Response.json({ success: true, result: { queued: ["ops@example.invalid"] } });
+      }
       attempts++;
-      clock.tick(86_400_000);
+      clock.tick(1);
       return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
     });
     await assert.rejects(translateTexts(input, fallback), TranslationRecoveryLimit);
     assert.equal(attempts, 1);
+    assert.equal(notices, 2);
+    assert.equal((await windowRow()).subjectHash, first.subjectHash);
+    const oldTime = new Date(start + 3 * 86_400_000 - 1);
+    await assert.rejects(reserveRecovery(chain, [input], next), TranslationRecoveryLimit);
+    await assert.rejects(reserveRecovery(chain, [input], {
+      ...scheduled, TRANSLATION_ALLOCATION_NEXT_CENTS: "8",
+    }), TranslationRecoveryLimit);
+    const crossing = await Promise.allSettled(Array.from({ length: 10 },
+      () => reserveRecovery(chain, [input], scheduled)));
+    assert.equal(crossing.filter(result => result.status === "fulfilled").length, 3);
+    const second = await windowRow();
+    assert.notEqual(second.subjectHash, first.subjectHash);
+    assert.equal(second.count, booked["translation:allocation"]);
+    assert.equal(+second.createdAt, +first.resetAt);
+    assert.equal((await stats())["translation:restart:minute"], 5);
+    assert.equal(notices, 3);
+    await assert.rejects(reserveRecovery(chain, [input], next, undefined, oldTime), TranslationRecoveryLimit);
+    assert.deepEqual(await windowRow(), second);
+    clock.tick(86_400_000);
+    await assert.rejects(reserveRecovery(chain, [input], scheduled), TranslationRecoveryLimit);
+    assert.deepEqual(await windowRow(), second);
+    assert.equal(notices, 3);
   });
