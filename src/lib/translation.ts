@@ -577,20 +577,22 @@ export async function translateTexts(
         const original = originals[index];
         if (!unexpectedTranslationScript(original, result.text, input.targetLang)) continue;
         results[index] = { text: original, originalFallback: true };
-        const root = rootChunks[Math.floor(index / size)];
+        const rootIndex = Math.floor(index / size);
+        const root = rootChunks[rootIndex];
         const spendControl = executionOptions.spendControl;
         if (attempted || !spendControl || root.kind !== "translated" ||
-            chunks[Math.floor(index / size)].length < 2 ||
+            chunks[rootIndex].length < 2 ||
             !root.budget.successfulProvider ||
             root.budget.providerCalls >= root.budget.maxProviderCalls ||
             requestDeadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) continue;
 
         attempted = true;
         try {
-          const [replacement] = await translateChunk(
+          root.budget.providerCalls++;
+          const [replacement] = await providerAttempt(
             { ...input, texts: [input.texts[index]] }, env,
-            [root.budget.successfulProvider], requestSignal, root.budget,
-            providerCallSlots, 1, false, spendControl,
+            root.budget.successfulProvider, requestSignal, providerCallSlots,
+            spendControl, true,
           );
           if (replacement?.text.trim() &&
               !unexpectedTranslationScript(original, replacement.text, input.targetLang)) {
@@ -601,9 +603,10 @@ export async function translateTexts(
           // Never mask revocation, stale configuration or caller cancellation.
           executionOptions.signal?.throwIfAborted();
           if (!(error instanceof AiBudgetError && error.code === "budget_exhausted") &&
-              !isProviderFailoverError(error)) throw error;
+              error !== requestTimeoutController.signal.reason) throw error;
         }
       }
+      executionOptions.signal?.throwIfAborted();
       return results;
     };
 
@@ -789,6 +792,61 @@ export async function translateTexts(
   }
 }
 
+async function providerAttempt(
+  input: TranslateTextsInput,
+  env: TranslationEnv,
+  candidate: TranslationProviderConfig,
+  requestSignal: AbortSignal,
+  providerCallSlots: ProviderCallSlots,
+  spendControl?: TranslationExecutionOptions["spendControl"],
+  optionalRepair = false,
+): Promise<TranslationResult[]> {
+  const releaseSlot = await providerCallSlots.acquire();
+  let results: TranslationResult[];
+  try {
+    // The request may have been aborted while this call waited for a slot.
+    requestSignal.throwIfAborted();
+    const approval = await spendControl?.beforeAttempt(candidate, input);
+    let usage: { inputUnits: number; outputUnits: number } | undefined;
+    try {
+      requestSignal.throwIfAborted();
+      results = await translateWithProvider(
+        input, env,
+        approval ? { ...candidate, maxOutputUnits: approval.maxOutputUnits,
+          onUsage: (reported) => { usage = reported; } } : candidate,
+        requestSignal
+      );
+    } catch (error) {
+      // Only a failed provider call is optional. Access checks and settlement
+      // errors must still reach the caller, even during script recovery.
+      if (optionalRepair) return [];
+      throw error;
+    } finally {
+      // Unknown or failed provider receipts retain the conservative hold.
+      await approval?.settle(usage);
+    }
+  } finally {
+    releaseSlot();
+  }
+  requestSignal.throwIfAborted();
+  for (const [resultIndex, result] of results.entries()) {
+    const nulError = inspectPostgresText(result.text, {
+      boundary: "translation_provider_output",
+      field: "text",
+      index: resultIndex,
+      provider: candidate.provider,
+    });
+    if (nulError) {
+      if (optionalRepair) return [];
+      reportPostgresTextRejection(nulError);
+      throw new TranslationProviderResponseError(
+        `${candidate.provider} returned U+0000 in translation ${resultIndex + 1}.`,
+      );
+    }
+  }
+  return results;
+}
+
 async function translateChunk(
   input: TranslateTextsInput,
   env: TranslationEnv,
@@ -819,42 +877,7 @@ async function translateChunk(
     budget.providerCalls += 1;
 
     try {
-      const releaseSlot = await providerCallSlots.acquire();
-      let results: TranslationResult[];
-      try {
-        // The request may have been aborted while this call waited for a slot.
-        requestSignal.throwIfAborted();
-        const approval = await spendControl?.beforeAttempt(candidate, input);
-        let usage: { inputUnits: number; outputUnits: number } | undefined;
-        try {
-          results = await translateWithProvider(
-            input, env,
-            approval ? { ...candidate, maxOutputUnits: approval.maxOutputUnits,
-              onUsage: (reported) => { usage = reported; } } : candidate,
-            requestSignal
-          );
-        } finally {
-          // Unknown or failed provider receipts retain the conservative hold.
-          await approval?.settle(usage);
-        }
-      } finally {
-        releaseSlot();
-      }
-      requestSignal.throwIfAborted();
-      for (const [resultIndex, result] of results.entries()) {
-        const nulError = inspectPostgresText(result.text, {
-          boundary: "translation_provider_output",
-          field: "text",
-          index: resultIndex,
-          provider: candidate.provider,
-        });
-        if (nulError) {
-          reportPostgresTextRejection(nulError);
-          throw new TranslationProviderResponseError(
-            `${candidate.provider} returned U+0000 in translation ${resultIndex + 1}.`,
-          );
-        }
-      }
+      const results = await providerAttempt(input, env, candidate, requestSignal, providerCallSlots, spendControl);
       if (isolationDepth === 0) budget.successfulProvider = candidate;
       return results;
     } catch (error) {

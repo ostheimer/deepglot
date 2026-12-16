@@ -913,7 +913,23 @@ export async function executeAuthenticatedTranslateRequest(
               }
             }
 
+            // The provider ran outside the project lock. An editor may have
+            // supplied a translation since the initial cache lookup.
+            const manualEdits = await tx.translation.findMany({
+              where: {
+                projectId: project.id,
+                originalHash: { in: pendingTranslations.map((item) => item.hash) },
+                isManual: true,
+              },
+              select: { originalHash: true, translatedText: true },
+            });
+            const manualByHash = new Map(manualEdits.map((row) => [row.originalHash, row.translatedText]));
             for (const [resultIndex, item] of pendingTranslations.entries()) {
+              const manualText = manualByHash.get(item.hash);
+              if (manualText !== undefined) {
+                translatedTexts[item.index] = manualText;
+                continue;
+              }
               const translated = results[resultIndex].originalFallback
                 ? texts[item.index]
                 : restoreGlossaryTerms(results[resultIndex].text, item.protection);
@@ -1038,13 +1054,13 @@ export async function executeAuthenticatedTranslateRequest(
               tx,
             );
 
-            if (pendingTranslations.length > 0) {
+            if (hashesWrittenInTransaction.size > 0) {
               await appendProjectAuditEvent(tx, {
                 projectId: project.id,
                 actorUserId: forceRetranslate?.actorId ?? null,
                 action: forceRetranslate ? "translation.url_retranslated" : "translation.machine_saved",
                 category: "translation",
-                metadata: { count: pendingTranslations.length, source: forceRetranslate ? "manager" : "api_key" },
+                metadata: { count: hashesWrittenInTransaction.size, source: forceRetranslate ? "manager" : "api_key" },
               });
             }
 

@@ -89,8 +89,8 @@ class HtmlDocument
         // Consume whole tags (including quoted '>' characters), comments
         // and raw text so markup examples inside them are not rewritten.
         $attributes = '(?:[^"\'<>]++|"[^"]*"|\'[^\']*\')*+';
-        $token = '~<!--.*?-->|<(script|style|textarea|title|iframe|xmp)(?=[\s/>])' . $attributes
-            . '>.*?</\1\s*>|<(/?)([a-z][a-z0-9:-]*)(?=[\s/>])' . $attributes . '>~is';
+        $token = '~<!--|<(/?)([a-z][a-z0-9:-]*)(?=[\s/>])' . $attributes . '>~i';
+        $rawText = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp'];
         $offset = $copied = 0;
         $output = '';
         $heading = null;
@@ -98,8 +98,20 @@ class HtmlDocument
         while (preg_match($token, $html, $match, PREG_OFFSET_CAPTURE, $offset)) {
             [$tag, $position] = $match[0];
             $offset = $position + strlen($tag);
-            $name = strtolower($match[3][0] ?? '');
-            $closing = ($match[2][0] ?? '') === '/';
+            if ($tag === '<!--') {
+                $end = strpos($html, '-->', $offset);
+                if ($end === false) break;
+                $offset = $end + 3;
+                continue;
+            }
+
+            $name = strtolower($match[2][0]);
+            $closing = $match[1][0] === '/';
+            if (!$closing && in_array($name, $rawText, true)) {
+                if (!preg_match("~</$name\\s*>~i", $html, $end, PREG_OFFSET_CAPTURE, $offset)) break;
+                $offset = $end[0][1] + strlen($end[0][0]);
+                continue;
+            }
             if ($name === 'p' && !$closing && $heading !== null) {
                 $paragraph = true;
             }
