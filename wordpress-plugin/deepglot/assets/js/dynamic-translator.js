@@ -381,7 +381,10 @@
         var from = data.from_words[i];
         var to = data.to_words[i];
         if (typeof from === 'string' && typeof to === 'string') {
-          translated[from] = to;
+          // Match the server pass while retaining the raw lookup key.
+          translated[from] = to.trim()
+            ? from.match(/^\s*/)[0] + to.trim() + from.match(/\s*$/)[0]
+            : from;
           handled[from] = true;
         }
       }

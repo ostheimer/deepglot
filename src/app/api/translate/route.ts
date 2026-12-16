@@ -789,6 +789,7 @@ export async function executeAuthenticatedTranslateRequest(
             onProviderDispatch: markProviderStarted,
             onLunaResult: () => { lunaResults++; },
             onMissingModel: () => { reportFailure = true; },
+            scriptCheckOriginals: pendingTranslations.map((item) => texts[item.index]),
             spendControl: selectAiBudgetSpendControl(aiBudgetEnforcement, {
               beforeAttempt: async (candidate, input) => {
                 validateTranslationProviderConfig(candidate);
@@ -813,6 +814,7 @@ export async function executeAuthenticatedTranslateRequest(
                   input,
                 });
                 return {
+                  zeroCost: approval.unit === "ZERO_COST" && approval.reservedMicros === "0",
                   maxOutputUnits: approval.maxOutputUnits,
                   settle: async (usage?: { inputUnits: number; outputUnits: number }) => {
                     await settleAiSpend(approval.reservationId, usage);
@@ -915,13 +917,37 @@ export async function executeAuthenticatedTranslateRequest(
               )) {
                 return { kind: "stale_url_preview" } as const;
               }
+              // One confirmation covers the entire step. A source fallback
+              // is safe for new text, but cannot replace an existing translation
+              // or justify a success receipt, usage or cache invalidations.
+              if (results.some(result => result.originalFallback)) {
+                return { kind: "unusable_retranslation" } as const;
+              }
             }
 
+            // The provider ran outside the project lock. Keep intervening
+            // edits, and never replace a saved translation with the source
+            // fallback, even after a glossary change or a concurrent write.
+            const currentTranslations = await tx.translation.findMany({
+              where: {
+                projectId: project.id,
+                originalHash: { in: pendingTranslations.map((item) => item.hash) },
+              },
+              select: { originalHash: true, translatedText: true, isManual: true },
+            });
+            const currentByHash = new Map(currentTranslations.map(row => [row.originalHash, row]));
             for (const [resultIndex, item] of pendingTranslations.entries()) {
-              const translated = restoreGlossaryTerms(
-                results[resultIndex].text,
-                item.protection,
-              );
+              const current = currentByHash.get(item.hash);
+              if (current && (current.isManual || results[resultIndex].originalFallback)) {
+                translatedWords -= item.wordCount;
+                if (current.isManual) manualWords += item.wordCount;
+                else cachedWords += item.wordCount;
+                translatedTexts[item.index] = current.translatedText;
+                continue;
+              }
+              const translated = results[resultIndex].originalFallback
+                ? texts[item.index]
+                : restoreGlossaryTerms(results[resultIndex].text, item.protection);
 
               assertPostgresTextFields(
                 {
@@ -983,6 +1009,7 @@ export async function executeAuthenticatedTranslateRequest(
                     : {}),
                 },
               });
+              currentByHash.set(item.hash, saved);
               hashesWrittenInTransaction.add(item.hash);
 
               const eventType = existedBefore
@@ -1018,7 +1045,7 @@ export async function executeAuthenticatedTranslateRequest(
             }
 
 
-            await incrementUsageRecord({
+            if (translatedWords > 0) await incrementUsageRecord({
               organizationId: project.organizationId,
               projectId: project.id,
               words: translatedWords,
@@ -1043,13 +1070,13 @@ export async function executeAuthenticatedTranslateRequest(
               tx,
             );
 
-            if (pendingTranslations.length > 0) {
+            if (hashesWrittenInTransaction.size > 0) {
               await appendProjectAuditEvent(tx, {
                 projectId: project.id,
                 actorUserId: forceRetranslate?.actorId ?? null,
                 action: forceRetranslate ? "translation.url_retranslated" : "translation.machine_saved",
                 category: "translation",
-                metadata: { count: pendingTranslations.length, source: forceRetranslate ? "manager" : "api_key" },
+                metadata: { count: hashesWrittenInTransaction.size, source: forceRetranslate ? "manager" : "api_key" },
               });
             }
 
@@ -1124,6 +1151,13 @@ export async function executeAuthenticatedTranslateRequest(
             instance: "/api/translate",
           });
         }
+        if (persistenceResult.kind === "unusable_retranslation") {
+          return apiProblem({
+            status: 422, title: "Retranslation rejected",
+            detail: "Existing translations were retained. No words were billed. Provider costs may apply.",
+            code: "unusable_retranslation", instance: "/api/translate",
+          });
+        }
         if (persistenceResult.kind === "stale_url_preview") {
           return apiProblem({ status: 409, title: "URL preview expired", detail: "Translation or URL context changed during provider work. No result was stored; provider cost may have occurred.", code: "stale_url_preview", instance: "/api/translate" });
         }
@@ -1136,10 +1170,13 @@ export async function executeAuthenticatedTranslateRequest(
       }
 
       // Keep trial evidence separate from cache hits, mixed chains and
-      // unsuccessful transactions. Correlate with the final HTTP status.
+      // unsuccessful transactions. A rejected script or intervening manual
+      // edit also means we did not commit the full set of model results.
       if (process.env.VERCEL_ENV === "production" && !forceRetranslate &&
           translatedWords > 0 && hashesWrittenInTransaction.size > 0 &&
-          lunaResults > 0 && lunaResults === dispatches) {
+          lunaResults > 0 && lunaResults === dispatches &&
+          pendingTranslations.every((item, index) =>
+            hashesWrittenInTransaction.has(item.hash) && !results[index].originalFallback)) {
         console.info("[translation] luna_fresh_committed");
       }
 
@@ -1162,7 +1199,7 @@ export async function executeAuthenticatedTranslateRequest(
       // Only accepted, persisted fresh usage can trigger a paid change. Billing
       // reconciliation has its own durable claim and must not fail translation.
       try {
-        await maybeAutoUpgradeAfterUsage(project.organizationId, currentMonth);
+        if (translatedWords > 0) await maybeAutoUpgradeAfterUsage(project.organizationId, currentMonth);
       } catch (error) {
         console.error("[auto-upgrade] usage producer failed", error);
       }

@@ -173,3 +173,25 @@ test("preview test-login seed locks and validates its fixed de target-language w
   assert.match(testLogin.slice(guard, firstSeedWrite), /sourceLanguages:\s*\["de"\]/);
   assert.match(testLogin.slice(guard, firstSeedWrite), /targetLanguages:\s*\["en", "fr"\]/);
 });
+
+test("machine writes recheck late manual edits under the project lock before any upsert", () => {
+  const route = source("src/app/api/translate/route.ts");
+  const lock = route.indexOf("lockProjectRuntimeConfiguration(tx, project.id)");
+  const read = route.indexOf("const currentTranslations = await tx.translation.findMany", lock);
+  const write = route.indexOf("tx.translation.upsert(", lock);
+  assert.ok(lock >= 0 && read > lock && write > read);
+  const protectedSection = route.slice(read, write);
+  assert.match(protectedSection, /isManual: true/);
+  assert.match(protectedSection, /current\.isManual \|\| results\[resultIndex\]\.originalFallback/);
+  assert.match(protectedSection, /translatedTexts\[item.index\] = current\.translatedText;\s+continue;/);
+});
+
+test("fresh Luna evidence excludes rejected scripts and late manual replacements", () => {
+  const route = source("src/app/api/translate/route.ts");
+  const marker = route.indexOf('console.info("[translation] luna_fresh_committed")');
+  const guard = route.slice(route.lastIndexOf('if (process.env.VERCEL_ENV', marker), marker);
+  assert.match(guard, /lunaResults > 0 && lunaResults === dispatches/);
+  assert.match(guard, /pendingTranslations\.every\(/);
+  assert.match(guard, /hashesWrittenInTransaction\.has\(item\.hash\)/);
+  assert.match(guard, /!results\[index\]\.originalFallback/);
+});

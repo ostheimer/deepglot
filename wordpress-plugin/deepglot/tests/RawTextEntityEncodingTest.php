@@ -245,6 +245,53 @@ $buffer = new OutputBuffer(
     $routing
 );
 
+// #437: check serialized output directly. Reparsing it with libxml would
+// itself move paragraphs out of headings and invalidate the assertion.
+$heading = '<h1 class="title"><p>First line<br>Second line</p></h1>';
+$literal = '<h2><p>Literal</p></h2>';
+$script = '<script>const sample = ' . json_encode($literal) . ';</script>';
+$fixture = '<html><head>' . $script . '</head><body>'
+    . $heading . '<p>Outside</p><H6 data-test="a > b"> <P class="inner">Another</P><p>Last</p></H6>'
+    . '<h3></h3><p>Sibling</p><!--' . $literal . '--></body></html>';
+$large = '<html><head><script>' . str_repeat('x', 1200000) . '</script></head><body>' . $heading . '</body></html>';
+rawAssert(str_contains($buffer->processSource($large), $heading), 'Large inline scripts must not disable heading protection');
+$source = $buffer->processSource($fixture);
+$target = $buffer->process($fixture, 'en');
+rawAssert(str_contains($source, $heading . '<p>Outside</p>'), 'Source heading must contain its paragraph only');
+rawAssert(str_contains($target, '<h1 class="title"><p>[en] First line<br>[en] Second line</p></h1>'),
+    'Translated heading must keep both lines inside the paragraph');
+foreach ([$source, $target] as $page) {
+    rawAssert(preg_match('~<h6 data-test="a (?:>|&gt;) b"> <p class="inner">[^<]+</p><p>[^<]+</p></h6><h3></h3><p>~', $page) === 1,
+        'Preserve multiple paragraphs, quoted attributes and unrelated siblings');
+    rawAssert(str_contains($page, $script) && str_contains($page, '<!--' . $literal . '-->'), 'Leave script and comment literals alone');
+}
+
+$edgeClient = new class extends RawTextFakeClient {
+    public function translate(array $texts, string $langFrom, string $langTo, string $requestUrl = '', int $bot = 0, ?int $timeout = null)
+    {
+        $this->sentTexts = $texts;
+        return ['from_words' => $texts, 'to_words' => ['Choose', 'a colour', 'today', '  Details  ']];
+    }
+};
+$edgeCache = new class extends RawTextNullCache {
+    public array $values = [];
+    public function getMany(array $texts, string $from, string $to): array { return $this->values; }
+    public function setMany(array $translations, string $from, string $to): array {
+        $this->values = $translations;
+        return parent::setMany($translations, $from, $to);
+    }
+};
+$edgeTranslator = new HtmlTranslator($edgeClient, $options, $edgeCache);
+$edgeHtml = "<div><strong>Wähle</strong> eine Farbe <em>heute</em>\t\u{00a0}Infos \n</div>";
+foreach (['fresh', 'cached'] as $pass) {
+    $edgeClient->sentTexts = [];
+    $result = $edgeTranslator->translate($edgeHtml, 'en');
+    rawAssert(str_contains($result, "<strong>Choose</strong> a colour <em>today</em>\t\u{00a0}Details \n"),
+        "Restore exact original whitespace on $pass output");
+    rawAssert($pass === 'fresh' ? in_array(' eine Farbe ', $edgeClient->sentTexts, true) : !$edgeClient->sentTexts,
+        'Preserve cache keys and reuse cached translations');
+}
+
 $piped = $buffer->process($html, 'en');
 
 rawAssert(

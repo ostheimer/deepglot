@@ -120,4 +120,76 @@ test("shared allocation survives refusals, simultaneous attempts and stale deplo
     await assert.rejects(reserveRecovery(chain, [input], scheduled), TranslationRecoveryLimit);
     assert.deepEqual(await windowRow(), second);
     assert.equal(notices, 3);
+
+    // Continue on the same isolated ledger, after both earlier windows ended.
+    const repairEnv = { ...previous, TRANSLATION_ALLOCATION_START: iso(4 * 86_400_000),
+      TRANSLATION_ALLOCATION_END: iso(5 * 86_400_000),
+      TRANSLATION_ALLOCATION_CENTS: "10", TRANSLATION_ALLOCATION_RESERVE_CENTS: "1",
+      TRANSLATION_ALLOCATION_NEXT_END: iso(6 * 86_400_000),
+      TRANSLATION_ALLOCATION_NEXT_CENTS: "10", TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "1" };
+    const texts = ["Read the guide", "Open the window"];
+    const request = { texts, sourceLang: "en", targetLang: "tr" };
+    const batches: string[][] = [];
+    let dispatches = 0;
+    const options = { scriptCheckOriginals: texts, onProviderDispatch: () => { dispatches++; } };
+    t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+      const batch = JSON.parse(JSON.parse(String(init.body)).messages[1].content).texts;
+      batches.push(batch);
+      const translations = batch.length === 1 ? [{ text: "Kılavuzu okuyun" }]
+        : [{ text: "Kılavuzu порталдан okuyun" }, { text: "Pencereyi açın" }];
+      return Response.json({ model: "gpt-6-luna", choices: [{ message: {
+        content: JSON.stringify({ translations }),
+      } }] });
+    });
+
+    await t.test("a repair waiting for tenant approval cannot spend across the cutover", async () => {
+      clock.tick(86_400_000 - 1);
+      const receipts: unknown[] = [];
+      const result = await translateTexts(request, repairEnv, null, { ...options, spendControl: {
+        beforeAttempt: async (_candidate, batch) => {
+          if (batch.texts.length === 1) clock.tick(1);
+          return { maxOutputUnits: 2000, settle: async usage => { receipts.push(usage); } };
+        },
+      } });
+      assert.deepEqual(result.map(r => r.text), [texts[0], "Pencereyi açın"]);
+      assert.equal(result[0].originalFallback, true);
+      assert.deepEqual(batches, [texts]);
+      assert.equal(dispatches, 1);
+      assert.deepEqual(receipts, [undefined, { inputUnits: 0, outputUnits: 0 }]);
+      assert.equal(+(await windowRow()).resetAt, Date.now());
+      assert.equal((await stats())["translation:restart:minute"], 2);
+    });
+
+    await t.test("a fresh repair in the scheduled successor books only the affected text", async () => {
+      const before = await stats();
+      const result = await translateTexts(request, repairEnv, null, options);
+      assert.deepEqual(result.map(r => r.text), ["Kılavuzu okuyun", "Pencereyi açın"]);
+      assert.deepEqual(batches.slice(1), [texts, [texts[0]]]);
+      assert.equal(dispatches, 3);
+      const after = await stats();
+      assert.equal(after["translation:restart:minute"], 4);
+      assert.equal(after["translation:allocation"],
+        after["translation:restart:micros"] - before["translation:restart:micros"]);
+      assert.equal(+(await windowRow()).createdAt, Date.now());
+    });
+
+    await t.test("expiry at the last provider check cannot leave a phantom dispatch or hold", async () => {
+      clock.tick(86_400_000 - 1);
+      const receipts: unknown[] = [];
+      const result = await translateTexts(request, repairEnv, null, { ...options, spendControl: {
+        beforeAttempt: async (_candidate, batch) => ({
+          get maxOutputUnits() {
+            // Simulate the last millisecond passing as the dispatch is prepared.
+            if (batch.texts.length === 1) clock.tick(1);
+            return 2000;
+          },
+          settle: async usage => { receipts.push(usage); },
+        }),
+      } });
+      assert.equal(result[0].originalFallback, true);
+      assert.equal(result[1].text, "Pencereyi açın");
+      assert.deepEqual(batches.slice(3), [texts]);
+      assert.equal(dispatches, batches.length);
+      assert.deepEqual(receipts, [undefined, { inputUnits: 0, outputUnits: 0 }]);
+    });
   });

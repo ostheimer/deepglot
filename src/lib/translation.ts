@@ -1,3 +1,5 @@
+import { AiBudgetError } from "@/lib/ai-budget-math";
+import { unexpectedTranslationScript } from "@/lib/translation-script";
 import { translateWithDeepL } from "@/lib/deepl";
 import { translateWithGemini } from "@/lib/gemini";
 import { reserveDispatch, TranslationRecoveryLimit, type DispatchReservation } from "./translation-recovery";
@@ -16,6 +18,7 @@ import {
   TranslationProviderCountMismatchError,
   TranslationProviderResponseError,
   providerAbortSignal,
+  resolveProviderTimeoutMs,
   type TranslateTextsInput,
   type TranslationEnv,
   type TranslationProviderName,
@@ -64,6 +67,7 @@ async function translateWithProvider(
   config: TranslationProviderConfig,
   requestSignal: AbortSignal,
   reservation?: DispatchReservation,
+  onDispatch?: () => void,
 ): Promise<TranslationResult[]> {
   // Queued chunks, workspace calls and repairs can outlive their admission.
   if (reservation) reservation.assertCurrent();
@@ -72,6 +76,9 @@ async function translateWithProvider(
   // budget before it has even been tried.
   const signal = AbortSignal.any([providerAbortSignal(env), requestSignal]);
 
+  // Only a call admitted by the last period check can consume a tenant
+  // hold or count toward the evidence for freshly translated results.
+  onDispatch?.();
   switch (config.provider) {
     case "openai":
     case "openrouter":
@@ -278,6 +285,8 @@ export type TranslationExecutionOptions = {
   onProviderDispatch?: () => void;
   onMissingModel?: () => void;
   onLunaResult?: () => void;
+  /** Fresh machine work only, in input order, before glossary masking. */
+  scriptCheckOriginals?: readonly string[];
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -287,6 +296,8 @@ export type TranslationExecutionOptions = {
   /** Called immediately before each provider HTTP attempt, including fallback. */
   spendControl?: {
     beforeAttempt: (config: TranslationProviderConfig, input: TranslateTextsInput) => Promise<{
+      /** Required for repairs outside separately reserved hosted Luna calls. */
+      zeroCost?: boolean;
       maxOutputUnits: number;
       settle: (usage?: { inputUnits: number; outputUnits: number }) => Promise<void>;
     }>;
@@ -347,6 +358,8 @@ export class TranslationCountMismatchDeadlineError extends Error {
 }
 
 type TranslationChunkBudget = {
+  confirmedLuna?: boolean;
+  freeRepairProvider?: TranslationProviderConfig;
   providerCalls: number;
   maxProviderCalls: number;
   /**
@@ -418,6 +431,7 @@ type ProviderCallSlots = ReturnType<typeof createProviderCallSlots>;
 type TranslationRootChunkResult =
   | {
       kind: "translated";
+      budget: TranslationChunkBudget;
       translations: TranslationResult[];
     }
   | {
@@ -569,7 +583,7 @@ export async function translateTexts(
             executionOptions,
             reserveRootChain,
           );
-          return { kind: "translated", translations };
+          return { kind: "translated", translations, budget };
         } catch (error) {
           if (error instanceof TranslationRootCountMismatchError) {
             return {
@@ -590,15 +604,70 @@ export async function translateTexts(
       }
     );
 
+    // Recovery admission only covers the original shapes and fallback hops.
+    // A regular hosted Luna repair must book a separate, single-provider call.
+    const finish = async (results: TranslationResult[]) => {
+      const originals = executionOptions?.scriptCheckOriginals;
+      if (!originals) return results;
+      const daily = env.TRANSLATION_REGULAR_DAILY_CENTS;
+      const pace = env.TRANSLATION_REGULAR_PER_MINUTE;
+      const managedLuna = () => env.VERCEL_ENV === "production" &&
+        env.TRANSLATION_REGULAR_DAILY_CENTS === daily && env.TRANSLATION_REGULAR_PER_MINUTE === pace &&
+        !env.TRANSLATION_RECOVERY_CENTS && !env.TRANSLATION_RECOVERY_UNTIL &&
+        env.TRANSLATION_RECOVERY_MODE === "regular" &&
+        primary.provider === "openai" && approvedRecoveryProvider(primary, env) &&
+        !settings?.translationApiKeyEncrypted && !settings?.translationBaseUrl &&
+        (env.AI_BUDGET_ENFORCEMENT === undefined || env.AI_BUDGET_ENFORCEMENT === "off" ||
+          (env.AI_BUDGET_ENFORCEMENT === "on" && !!executionOptions.spendControl));
+      let attempted = false;
+      for (const [index, result] of results.entries()) {
+        const original = originals[index];
+        if (!unexpectedTranslationScript(original, result.text, input.targetLang)) continue;
+        results[index] = { text: original, originalFallback: true };
+        const rootIndex = Math.floor(index / size);
+        const root = rootChunks[rootIndex];
+        if (attempted || root.kind !== "translated" || chunks[rootIndex].length < 2 ||
+            root.budget.providerCalls >= root.budget.maxProviderCalls ||
+            requestDeadlineAt - performance.now() <= resolveProviderTimeoutMs(env)) continue;
+
+        // A successful root with one dispatch came from the primary. Never
+        // change providers or reuse a recovery reservation for a free retry.
+        const luna = managedLuna() && root.budget.confirmedLuna === true && root.budget.providerCalls === 1;
+        const candidate = luna ? primary : reservations.size === 0 ? root.budget.freeRepairProvider : undefined;
+        if (!candidate) continue;
+
+        attempted = true;
+        try {
+          root.budget.providerCalls++;
+          const replacement = await repairScriptOnce(
+            { ...input, texts: [input.texts[index]] }, env,
+            candidate, requestSignal, requestDeadlineAt, luna ? managedLuna : undefined, executionOptions,
+          );
+          if (replacement?.text.trim() &&
+              replacement.text.trim() !== original.trim() &&
+              replacement.text.trim() !== input.texts[index].trim() &&
+              !unexpectedTranslationScript(original, replacement.text, input.targetLang)) {
+            results[index] = replacement;
+          }
+        } catch (error) {
+          executionOptions.signal?.throwIfAborted();
+          if (!requestTimeoutController.signal.aborted ||
+              error !== requestTimeoutController.signal.reason) throw error;
+        }
+      }
+      executionOptions.signal?.throwIfAborted();
+      return results;
+    };
+
     const mismatchTextCount = rootChunks.reduce(
       (total, root) =>
         total + (root.kind === "count_mismatch" ? root.texts.length : 0),
       0
     );
     if (mismatchTextCount === 0) {
-      return rootChunks.flatMap((root) =>
+      return await finish(rootChunks.flatMap((root) =>
         root.kind === "translated" ? root.translations : []
-      );
+      ));
     }
 
     // A real calibration wave must not start when the completed root phase has
@@ -762,13 +831,81 @@ export async function translateTexts(
       recoveredByRoot.set(rootIndex, recovered);
     }
 
-    return rootChunks.flatMap((root, rootIndex) =>
+    return await finish(rootChunks.flatMap((root, rootIndex) =>
       root.kind === "translated"
         ? root.translations
         : (recoveredByRoot.get(rootIndex) ?? [])
-    );
+    ));
   } finally {
     clearTimeout(requestTimeoutTimer);
+  }
+}
+
+// Called serially after all chunks have drained. No fallback or recursive
+// recovery. Recheck the price and the deadline after the asynchronous gate.
+async function repairScriptOnce(
+  input: TranslateTextsInput,
+  env: TranslationEnv,
+  candidate: TranslationProviderConfig,
+  signal: AbortSignal,
+  deadlineAt: number,
+  hostedLuna: (() => boolean) | undefined,
+  options: TranslationExecutionOptions,
+): Promise<TranslationResult | undefined> {
+  signal.throwIfAborted();
+  const hasTime = () => deadlineAt - performance.now() > resolveProviderTimeoutMs(env);
+  let reservation: DispatchReservation | undefined;
+  let approval;
+  try {
+    if (hostedLuna) {
+      reservation = await reserveDispatch([candidate], [input], env);
+      reservation.assertCurrent();
+      signal.throwIfAborted();
+      if (!hasTime() || !hostedLuna()) return;
+    }
+    approval = await options.spendControl?.beforeAttempt(candidate, input);
+  } catch (error) {
+    // Refused optional spend leaves the original. Access revocation, project
+    // changes and settlement failures must still reach the API.
+    if (error instanceof TranslationRecoveryLimit) return;
+    if (error instanceof AiBudgetError && [
+      "budget_exhausted", "per_call_cap_exceeded", "budget_unapproved", "budget_ambiguous",
+      "budget_unavailable", "budget_currency_conflict", "model_not_approved", "capability_unverified",
+      "price_unavailable", "price_ambiguous", "price_stale", "estimate_unbounded",
+    ].includes(error.code)) return;
+    throw error;
+  }
+  let dispatched = false;
+  let usage: { inputUnits: number; outputUnits: number } | undefined;
+  try {
+    signal.throwIfAborted();
+    if ((options.spendControl && !approval) || (!hostedLuna && !approval?.zeroCost)) return;
+    const maxOutputUnits = Math.min(reservation?.limit ?? Infinity, approval ? approval.maxOutputUnits : Infinity);
+    if (!Number.isFinite(maxOutputUnits) || maxOutputUnits <= 0) return;
+    if (!hasTime() || (hostedLuna && (!reservation || !hostedLuna()))) return;
+    try {
+      let confirmedLuna = false;
+      const [result] = await translateWithProvider(input, env, {
+        ...candidate, maxOutputUnits,
+        onConfirmedLuna: hostedLuna ? () => {
+          confirmedLuna = true;
+          options.onLunaResult?.();
+        } : undefined,
+        onUsage: reported => { usage = reported; },
+      }, signal, reservation, () => {
+        options.onProviderDispatch?.();
+        dispatched = true;
+      });
+      if (hostedLuna && !confirmedLuna) return;
+      if (!signal.aborted && !result?.text.includes("\0")) return result;
+    } catch (error) {
+      // Only the optional provider response may fail silently. Never mask
+      // revocation, caller cancellation or failed accounting.
+      if (!dispatched && !(error instanceof TranslationRecoveryLimit)) throw error;
+      if (error instanceof OpenAIHttpError && error.missingModel) options.onMissingModel?.();
+    }
+  } finally {
+    await approval?.settle(dispatched ? usage : { inputUnits: 0, outputUnits: 0 });
   }
 }
 
@@ -820,10 +957,13 @@ async function translateChunk(
         reservation?.assertCurrent();
         requestSignal.throwIfAborted();
         const approval = await options?.spendControl?.beforeAttempt(candidate, input);
+        let dispatched = false;
         let usage: { inputUnits: number; outputUnits: number } | undefined;
         try {
           reservation?.assertCurrent();
-          options?.onProviderDispatch?.();
+          if (isolationDepth === 0) {
+            budget.freeRepairProvider = !recovery && approval?.zeroCost ? candidate : undefined;
+          }
           const dispatchConfig = { ...candidate };
           if (approval) {
             dispatchConfig.maxOutputUnits = approval.maxOutputUnits;
@@ -831,14 +971,20 @@ async function translateChunk(
           }
           if (reservation) {
             if (index === 0 && candidate.provider === "openai") {
-              dispatchConfig.onConfirmedLuna = options?.onLunaResult;
+              dispatchConfig.onConfirmedLuna = () => {
+                budget.confirmedLuna = true;
+                options?.onLunaResult?.();
+              };
             }
             dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? reservation.limit, reservation.limit);
           }
-          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, reservation);
+          results = await translateWithProvider(input, env, dispatchConfig, requestSignal, reservation, () => {
+            options?.onProviderDispatch?.();
+            dispatched = true;
+          });
         } finally {
           // Unknown or failed provider receipts retain the conservative hold.
-          await approval?.settle(usage);
+          await approval?.settle(dispatched ? usage : { inputUnits: 0, outputUnits: 0 });
         }
       } finally {
         releaseSlot();
