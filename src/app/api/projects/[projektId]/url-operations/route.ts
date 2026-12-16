@@ -244,6 +244,19 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       }
       const responseBody = await response.json();
       const receipt = await db.urlOperationReceipt.findUnique({ where: { id: confirmation } });
+      // A known rejection before any writes is distinct from an unknown
+      // provider outcome. Keep actual dispatch costs and the idempotency key.
+      if (!receipt && providerDispatched && response.status === 422 && responseBody.code === "unusable_retranslation") {
+        await db.translatedUrl.updateMany({
+          where: { id, projectId: projektId, operationState: "provider_pending", operationToken: confirmation },
+          data: { operationState: "failed", lastResult: "retranslate_failed", lastError: responseBody.code, lastOperationAt: new Date() },
+        });
+        return { status: 422, headers: {}, body: {
+          id, action, result: "failed", error: responseBody.code, affectedSegments: 0, billedWords: 0,
+          totalEligibleSegments: fresh.preview.totalEligibleSegments, remainingSegments: null,
+          nextAfterId: null, providerCostUnknown: true,
+        } };
+      }
       const outcome = managerProviderOutcome({ providerDispatched, receiptPersisted: receipt?.projectId === projektId && receipt.originatingOrganizationId === originatingOrganizationId && receipt.urlId === id && receipt.actorId === actorId && receipt.urlPath === fresh.record.urlPath && receipt.langTo === fresh.record.langTo, responseStatus: response.status });
       if (outcome === "completed") {
         await db.translatedUrl.updateMany({ where: { id, projectId: projektId }, data: { operationState: "completed", lastResult: "retranslated", lastHttpStatus: null, origin: "dashboard", lastOperationAt: new Date(), lastError: null } });

@@ -917,6 +917,12 @@ export async function executeAuthenticatedTranslateRequest(
               )) {
                 return { kind: "stale_url_preview" } as const;
               }
+              // One confirmation covers the entire step. A source fallback
+              // is safe for new text, but cannot replace an existing translation
+              // or justify a success receipt, usage or cache invalidations.
+              if (results.some(result => result.originalFallback)) {
+                return { kind: "unusable_retranslation" } as const;
+              }
             }
 
             // The provider ran outside the project lock. An editor may have
@@ -1139,6 +1145,13 @@ export async function executeAuthenticatedTranslateRequest(
               "Automatic translation was disabled while provider work was in progress. No translation data was stored.",
             code: "automatic_translation_disabled_during_request",
             instance: "/api/translate",
+          });
+        }
+        if (persistenceResult.kind === "unusable_retranslation") {
+          return apiProblem({
+            status: 422, title: "Retranslation rejected",
+            detail: "Existing translations were retained. No words were billed. Provider costs may apply.",
+            code: "unusable_retranslation", instance: "/api/translate",
           });
         }
         if (persistenceResult.kind === "stale_url_preview") {
