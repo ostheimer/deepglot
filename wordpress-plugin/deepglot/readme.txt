@@ -105,7 +105,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Defers early WP Rocket cache purges until WordPress initialization so translation updates can finish without a server error.
 * Keeps paragraphs and line breaks inside headings on original and translated pages.
 * Preserves leading and trailing spaces around translated text, including cached and dynamically loaded text.
-* The hosted service checks new machine translations for unexpected scripts. It can retry one affected segment once within existing limits. If the check still fails during a dashboard URL retranslation, existing translations stay intact.
+* The hosted service checks new machine translations for unexpected scripts. It can retry one affected segment once within existing limits. If the check still fails, the service keeps existing translations and does not charge for retained text.
 
 = 0.12.18 =
 * Prevents compatible page caches from storing incomplete translations while background work is pending.

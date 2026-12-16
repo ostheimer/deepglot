@@ -177,12 +177,13 @@ test("preview test-login seed locks and validates its fixed de target-language w
 test("machine writes recheck late manual edits under the project lock before any upsert", () => {
   const route = source("src/app/api/translate/route.ts");
   const lock = route.indexOf("lockProjectRuntimeConfiguration(tx, project.id)");
-  const read = route.indexOf("const manualEdits = await tx.translation.findMany", lock);
+  const read = route.indexOf("const currentTranslations = await tx.translation.findMany", lock);
   const write = route.indexOf("tx.translation.upsert(", lock);
   assert.ok(lock >= 0 && read > lock && write > read);
   const protectedSection = route.slice(read, write);
   assert.match(protectedSection, /isManual: true/);
-  assert.match(protectedSection, /translatedTexts\[item.index\] = manualText;\s+continue;/);
+  assert.match(protectedSection, /current\.isManual \|\| results\[resultIndex\]\.originalFallback/);
+  assert.match(protectedSection, /translatedTexts\[item.index\] = current\.translatedText;\s+continue;/);
 });
 
 test("fresh Luna evidence excludes rejected scripts and late manual replacements", () => {

@@ -925,21 +925,24 @@ export async function executeAuthenticatedTranslateRequest(
               }
             }
 
-            // The provider ran outside the project lock. An editor may have
-            // supplied a translation since the initial cache lookup.
-            const manualEdits = await tx.translation.findMany({
+            // The provider ran outside the project lock. Keep intervening
+            // edits, and never replace a saved translation with the source
+            // fallback, even after a glossary change or a concurrent write.
+            const currentTranslations = await tx.translation.findMany({
               where: {
                 projectId: project.id,
                 originalHash: { in: pendingTranslations.map((item) => item.hash) },
-                isManual: true,
               },
-              select: { originalHash: true, translatedText: true },
+              select: { originalHash: true, translatedText: true, isManual: true },
             });
-            const manualByHash = new Map(manualEdits.map((row) => [row.originalHash, row.translatedText]));
+            const currentByHash = new Map(currentTranslations.map(row => [row.originalHash, row]));
             for (const [resultIndex, item] of pendingTranslations.entries()) {
-              const manualText = manualByHash.get(item.hash);
-              if (manualText !== undefined) {
-                translatedTexts[item.index] = manualText;
+              const current = currentByHash.get(item.hash);
+              if (current && (current.isManual || results[resultIndex].originalFallback)) {
+                translatedWords -= item.wordCount;
+                if (current.isManual) manualWords += item.wordCount;
+                else cachedWords += item.wordCount;
+                translatedTexts[item.index] = current.translatedText;
                 continue;
               }
               const translated = results[resultIndex].originalFallback
@@ -1006,6 +1009,7 @@ export async function executeAuthenticatedTranslateRequest(
                     : {}),
                 },
               });
+              currentByHash.set(item.hash, saved);
               hashesWrittenInTransaction.add(item.hash);
 
               const eventType = existedBefore
@@ -1041,7 +1045,7 @@ export async function executeAuthenticatedTranslateRequest(
             }
 
 
-            await incrementUsageRecord({
+            if (translatedWords > 0) await incrementUsageRecord({
               organizationId: project.organizationId,
               projectId: project.id,
               words: translatedWords,
@@ -1195,7 +1199,7 @@ export async function executeAuthenticatedTranslateRequest(
       // Only accepted, persisted fresh usage can trigger a paid change. Billing
       // reconciliation has its own durable claim and must not fail translation.
       try {
-        await maybeAutoUpgradeAfterUsage(project.organizationId, currentMonth);
+        if (translatedWords > 0) await maybeAutoUpgradeAfterUsage(project.organizationId, currentMonth);
       } catch (error) {
         console.error("[auto-upgrade] usage producer failed", error);
       }
