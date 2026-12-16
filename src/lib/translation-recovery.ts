@@ -5,12 +5,11 @@ import {
   type TranslationProviderConfig,
 } from "./translation-config";
 import type { TranslateTextsInput, TranslationEnv } from "./translation-types";
-
-export class TranslationRecoveryLimit extends Error {
-  constructor(readonly retryAfter = 300) {
-    super("Translation recovery paused.");
-  }
-}
+import {
+  AllocationExhausted, allocationId, armAllocation, chargeAllocation,
+  readAllocation, TranslationRecoveryLimit, warnAllocation,
+} from "./translation-allocation";
+export { TranslationRecoveryLimit };
 
 const store = new PrismaRateLimitStore();
 const minute = 60_000;
@@ -52,6 +51,14 @@ export async function reserveRecovery(
       !Number.isInteger(cents) || cents < 1 || cents > (regular ? 2000 : 100)) {
     throw new TranslationRecoveryLimit();
   }
+  const allocation = readAllocation(env, now);
+  if (allocation) {
+    try {
+      await armAllocation(allocation);
+    } catch {
+      throw new TranslationRecoveryLimit();
+    }
+  }
   const attempts = inputs.length * chain.length;
   // Retain the trial ceiling. Regular operation reserves each allowed
   // adapter at its reviewed maximum rate, including Luna cache writes,
@@ -65,15 +72,11 @@ export async function reserveRecovery(
         : Math.ceil(inputLimit * 0.25 + outputLimit * 1.5)), 0);
   }, 0);
   if (attempts > perMinute || micros > cents * 10_000) throw new TranslationRecoveryOversize();
-  try {
-    const pace = await counters.reserveBucket({
-      ...bucket("translation:restart:minute", now, minute), cost: attempts, limit: perMinute,
-    });
-    if (!pace.reserved) throw new TranslationRecoveryLimit(60);
+  async function bookFunds(ledger: RateLimitStore) {
     if (!regular) {
       // A grant can span a global bucket reset. Its independent counter
       // must not refill at that boundary, even during overlapping deployments.
-      const grant = await counters.reserveBucket({
+      const grant = await ledger.reserveBucket({
         ...bucket("translation:restart:grant", now, remaining, String(until)),
         cost: micros, limit: cents * 10_000,
       });
@@ -81,11 +84,33 @@ export async function reserveRecovery(
     }
     // Same database key in both modes. A redeploy or promotion cannot
     // erase reservations already made in this fixed 24-hour window.
-    const funds = await counters.reserveBucket({
+    const funds = await ledger.reserveBucket({
       ...bucket("translation:restart:micros", now, day), cost: micros, limit: cents * 10_000,
     });
     if (!funds.reserved) throw new TranslationRecoveryLimit(3600);
+  }
+  try {
+    let warning = false;
+    const pace = await counters.reserveBucket({
+      ...bucket("translation:restart:minute", now, minute), cost: attempts, limit: perMinute,
+    }, async tx => {
+      await bookFunds(new PrismaRateLimitStore(tx));
+      // Check under the same locks even on deployments without settings.
+      // Any denied companion rolls back the minute and all money counters.
+      if (allocation) warning = await chargeAllocation(tx, allocation, micros);
+      else if (await tx.rateLimitBucket.findUnique({ where: { id: allocationId }, select: { id: true } })) {
+        throw new TranslationRecoveryLimit(3600);
+      }
+    });
+    if (!pace.reserved) throw new TranslationRecoveryLimit(60);
+    if (!pace.grouped) {
+      // In-memory stores have no shared transaction or durable allocation.
+      if (allocation) throw new TranslationRecoveryLimit();
+      await bookFunds(counters);
+    }
+    if (allocation && warning) await warnAllocation(allocation, now);
   } catch (error) {
+    if (allocation && error instanceof AllocationExhausted) await warnAllocation(allocation, now);
     if (error instanceof TranslationRecoveryLimit) throw error;
     throw new TranslationRecoveryLimit();
   }

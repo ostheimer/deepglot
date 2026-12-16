@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import type { Prisma } from "@prisma/client";
 
 export const RATE_LIMIT_WINDOW_MS = 60_000;
 export const TRANSLATE_RATE_LIMIT_SCOPE = "translate";
@@ -65,12 +66,15 @@ type RateLimitBucketReleaseData = {
 type RateLimitBucketReservation = {
   bucket: RateLimitBucketRecord;
   reserved: boolean;
+  /** True when a companion reservation committed with the bucket. */
+  grouped?: boolean;
 };
 
 export type RateLimitStore = {
   consumeBucket(data: RateLimitBucketData): Promise<RateLimitBucketRecord>;
   reserveBucket(
-    data: RateLimitBucketReservationData
+    data: RateLimitBucketReservationData,
+    companion?: (tx: Prisma.TransactionClient) => Promise<void>
   ): Promise<RateLimitBucketReservation>;
   releaseBucket(
     data: RateLimitBucketReleaseData
@@ -165,6 +169,8 @@ export class MemoryRateLimitStore implements RateLimitStore {
 }
 
 export class PrismaRateLimitStore implements RateLimitStore {
+  constructor(private readonly reservationTx?: Prisma.TransactionClient) {}
+
   async consumeBucket(data: RateLimitBucketData) {
     const { db } = await import("@/lib/db");
 
@@ -201,9 +207,22 @@ export class PrismaRateLimitStore implements RateLimitStore {
     return rows[0];
   }
 
-  async reserveBucket(data: RateLimitBucketReservationData) {
-    const { db } = await import("@/lib/db");
+  async reserveBucket(
+    data: RateLimitBucketReservationData,
+    companion?: (tx: Prisma.TransactionClient) => Promise<void>,
+  ): Promise<RateLimitBucketReservation> {
+    if (companion) {
+      const reserve = async (tx: Prisma.TransactionClient) => {
+        const result = await new PrismaRateLimitStore(tx).reserveBucket(data);
+        if (result.reserved) await companion(tx);
+        return { ...result, grouped: true };
+      };
+      if (this.reservationTx) return reserve(this.reservationTx);
+      const { db } = await import("@/lib/db");
+      return db.$transaction(reserve);
+    }
 
+    const db = this.reservationTx ?? (await import("@/lib/db")).db;
     // A single request larger than the configured window can never be
     // reserved. Reject it before the upsert so neither a new nor an expired
     // bucket is mutated; ordinary reservations keep using the atomic upsert.
