@@ -422,7 +422,7 @@ After the update, clear the plugin transient so the status endpoint reflects the
 
 ## Translation recovery
 
-This is a time-limited incident restart, not a standing spend authorization.
+The incident trial is time-limited. Regular operation requires a separate approved spending ceiling.
 The [OpenAI retirement schedule](https://developers.openai.com/api/docs/deprecations)
 lists December 11, 2026 for GPT-5 mini. On the official OpenAI and OpenRouter endpoints,
 a retired environment alias (including the dated snapshot) resolves to
@@ -482,8 +482,7 @@ make the fallback work.
   No scheduled catch-up, queue reset or replay. A normal 50-string batch needs
   seven chunks at the default size, fourteen slots with one approved fallback.
   It gets 422 for splitting before any provider dispatch. Other oversized
-  requests also get 422,
-  temporary limits get 429 with Retry-After. Cache hits remain available.
+  requests also get 422. Temporary limits get 429 with Retry-After. Cache hits remain available.
 - Observe organic traffic only. Correlate a new HTTP 200 with fresh work
   (positive translated words and a new persistence receipt) and check a
   subsequent production window for missing-model errors and abnormal spend.
@@ -491,3 +490,43 @@ make the fallback work.
   aggregates. On regression pause dispatch by expiring the grant and redeploy
   or roll back to the prior verified deployment. Never lift limits to drain
   accumulated work. Reassess before the grant expires.
+
+### Moving from trial to regular operation
+
+1. Verify model access with a read-only model lookup in the existing production
+   project. Do not copy credentials or rely on the public catalog alone.
+   Match an organic HTTP 200 on the same invocation to
+   `[translation] luna_fresh_committed`. This fixed message requires a fresh
+   database write and a Luna model identifier in every successful primary
+   response. Cached, replayed, fallback and mixed results cannot produce it.
+   No text, project identifier or URL is included. Check missing-model errors
+   and actual provider spend separately. If the time window yielded no fresh
+   request, there is no acceptance evidence.
+2. Confirm the operations address and Cloudflare sender authorization. Check
+   the actual inbox after an authorized notification. A queued response alone
+   cannot prove receipt. Do not force provider failures on live traffic.
+   Watch HTTP 429 and 422 separately. Throttling and a paused trial are not
+   counted as provider failures.
+3. After successful acceptance, use one Production deployment to remove
+   `TRANSLATION_RECOVERY_CENTS` and `TRANSLATION_RECOVERY_UNTIL`, set
+   `TRANSLATION_RECOVERY_MODE=regular` and supply the **already approved**
+   `TRANSLATION_REGULAR_DAILY_CENTS` in whole USD cents. There is no default.
+   The technical range is 1–2000. A one-time trial allowance is not recurring
+   authorization. The trial never promotes itself. Mixed settings block
+   dispatch. Use `TRANSLATION_RECOVERY_MODE=off` to pause the affected path.
+4. Keep `TRANSLATION_REGULAR_PER_MINUTE=7` initially (range 1–14).
+   With eight inputs per chunk, 50 fresh strings require seven attempts.
+   A competing full batch receives 429 before any affected call. A 50-string
+   trial batch exceeds the five-attempt ceiling and receives 422 for splitting.
+   Keep `TRANSLATION_REGULAR_GEMINI` empty unless separately approved. Setting
+   it to `approved` with that fallback configured requires fourteen slots for
+   the same batch. The trial approval does not carry over.
+5. The same fixed minute and 24-hour database counters survive promotion.
+   The daily allowance renews only at the end of its fixed window. The
+   regular rate reservation uses USD 0.125 per million input tokens for Luna
+   (including cache writes) and 0.50 for output. Full output and all eligible
+   attempts are reserved even when unused. This can stop dispatch well before
+   the invoiced amount reaches the cap. Check aggregate throughput, 429/422,
+   persistence and actual spend again after promotion and at the first reset.
+   Existing API, velocity, monthly and any enabled tenant limits still apply.
+   Never enable tenant enforcement as a substitute for this shared limit.

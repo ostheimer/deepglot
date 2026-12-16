@@ -769,7 +769,10 @@ export async function executeAuthenticatedTranslateRequest(
       // and refunds velocity. Once one reservation commits, keep the charge
       // even if later attempts fail or the provider outcome is unknown.
       let providerStarted = false;
+      let dispatches = 0;
+      let lunaResults = 0;
       const markProviderStarted = () => {
+        dispatches++;
         providerStarted = true;
         velocityReservation = null;
         forceRetranslate?.onProviderDispatch?.();
@@ -784,6 +787,7 @@ export async function executeAuthenticatedTranslateRequest(
           providerSettings,
           {
             onProviderDispatch: markProviderStarted,
+            onLunaResult: () => { lunaResults++; },
             onMissingModel: () => { reportFailure = true; },
             spendControl: selectAiBudgetSpendControl(aiBudgetEnforcement, {
               beforeAttempt: async (candidate, input) => {
@@ -1129,6 +1133,14 @@ export async function executeAuthenticatedTranslateRequest(
         // work is real, and refunding it would make retry loops bypass the
         // spend guard.
         throw error;
+      }
+
+      // Keep trial evidence separate from cache hits, mixed chains and
+      // unsuccessful transactions. Correlate with the final HTTP status.
+      if (process.env.VERCEL_ENV === "production" && !forceRetranslate &&
+          translatedWords > 0 && hashesWrittenInTransaction.size > 0 &&
+          lunaResults > 0 && lunaResults === dispatches) {
+        console.info("[translation] luna_fresh_committed");
       }
 
       // The increment just applied may have crossed the 90% warning line —

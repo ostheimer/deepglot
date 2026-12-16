@@ -53,6 +53,7 @@ export type TranslationProviderConfig = {
   baseUrl?: string;
   apiKey?: string;
   maxOutputUnits?: number;
+  onConfirmedLuna?: () => void;
   onUsage?: (usage: { inputUnits: number; outputUnits: number }) => void;
 };
 
@@ -229,7 +230,9 @@ export function approvedRecoveryProvider(config: TranslationProviderConfig, env:
   return (config.provider === "openai" && config.model === "gpt-6-luna" &&
     config.baseUrl?.replace(/\/+$/, "") === DEFAULT_OPENAI_BASE_URL) ||
     (config.provider === "gemini" && config.model === "gemini-3.1-flash-lite" &&
-    config.baseUrl?.replace(/\/+$/, "") === DEFAULT_GEMINI_BASE_URL && env.TRANSLATION_RECOVERY_GEMINI === "approved");
+    config.baseUrl?.replace(/\/+$/, "") === DEFAULT_GEMINI_BASE_URL &&
+    (env.TRANSLATION_RECOVERY_MODE === "regular"
+      ? env.TRANSLATION_REGULAR_GEMINI : env.TRANSLATION_RECOVERY_GEMINI) === "approved");
 }
 
 /** Preserve deliberate project selections and gateway aliases. */

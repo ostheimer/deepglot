@@ -270,6 +270,7 @@ export const DEFAULT_TRANSLATION_REQUEST_TIMEOUT_MS = 100_000;
 export type TranslationExecutionOptions = {
   onProviderDispatch?: () => void;
   onMissingModel?: () => void;
+  onLunaResult?: () => void;
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -816,6 +817,9 @@ async function translateChunk(
             dispatchConfig.onUsage = reported => { usage = reported; };
           }
           if (restartLimit) {
+            if (index === 0 && candidate.provider === "openai") {
+              dispatchConfig.onConfirmedLuna = options?.onLunaResult;
+            }
             dispatchConfig.maxOutputUnits = Math.min(dispatchConfig.maxOutputUnits ?? restartLimit, restartLimit);
           }
           results = await translateWithProvider(input, env, dispatchConfig, requestSignal);

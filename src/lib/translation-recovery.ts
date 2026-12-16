@@ -33,23 +33,36 @@ export async function reserveRecovery(
   chain: TranslationProviderConfig[], inputs: TranslateTextsInput[], env: TranslationEnv,
   counters: RateLimitStore = store, now = new Date(),
 ) {
-  const perMinute = Number(env.TRANSLATION_RECOVERY_PER_MINUTE || "5");
-  const cents = Number(env.TRANSLATION_RECOVERY_CENTS);
+  // Expiry alone never enables daily spending. A separate deployment must
+  // select regular operation and supply an independently authorized ceiling.
+  const mode = env.TRANSLATION_RECOVERY_MODE || "trial";
+  const regular = mode === "regular";
+  const perMinute = Number(regular
+    ? env.TRANSLATION_REGULAR_PER_MINUTE || "7"
+    : env.TRANSLATION_RECOVERY_PER_MINUTE || "5");
+  const cents = Number(regular ? env.TRANSLATION_REGULAR_DAILY_CENTS : env.TRANSLATION_RECOVERY_CENTS);
   const until = Date.parse(env.TRANSLATION_RECOVERY_UNTIL ?? "");
   const remaining = until - now.getTime();
-  if (!chain.length || !inputs.length || !chain.every(config => approvedRecoveryProvider(config, env)) ||
-      !Number.isInteger(perMinute) || perMinute < 1 || perMinute > 5 ||
-      !Number.isInteger(cents) || cents < 1 || cents > 100 ||
-      !Number.isFinite(remaining) || remaining <= 0 || remaining > day) {
+  const validMode = regular
+    ? env.VERCEL_ENV === "production" && !env.TRANSLATION_RECOVERY_CENTS && !env.TRANSLATION_RECOVERY_UNTIL
+    : mode === "trial" && Number.isFinite(remaining) && remaining > 0 && remaining <= day;
+  if (!validMode || !chain.length || !inputs.length ||
+      !chain.every(config => approvedRecoveryProvider(config, env)) ||
+      !Number.isInteger(perMinute) || perMinute < 1 || perMinute > (regular ? 14 : 5) ||
+      !Number.isInteger(cents) || cents < 1 || cents > (regular ? 2000 : 100)) {
     throw new TranslationRecoveryLimit();
   }
   const attempts = inputs.length * chain.length;
-  // USD 0.25/1.50 per million for BOTH adapters, including prompt overhead
-  // and maximum output. Reject oversized batches before charging any chunk.
+  // Retain the trial ceiling. Regular operation reserves each allowed
+  // adapter at its reviewed maximum rate, including Luna cache writes,
+  // full output and prompt overhead. Never discount unconfirmed receipts.
   const micros = inputs.reduce((sum, input) => {
     const inputLimit = conservativeInputUnits(input, "TOKEN");
     if (inputLimit > 32_000) throw new TranslationRecoveryOversize();
-    return sum + Math.ceil(inputLimit * 0.25 + outputLimit * 1.5) * chain.length;
+    return sum + chain.reduce((cost, config) =>
+      cost + (regular && config.provider === "openai"
+        ? Math.ceil(inputLimit * 0.125 + outputLimit * 0.5)
+        : Math.ceil(inputLimit * 0.25 + outputLimit * 1.5)), 0);
   }, 0);
   if (attempts > perMinute || micros > cents * 10_000) throw new TranslationRecoveryOversize();
   try {
@@ -57,13 +70,17 @@ export async function reserveRecovery(
       ...bucket("translation:restart:minute", now, minute), cost: attempts, limit: perMinute,
     });
     if (!pace.reserved) throw new TranslationRecoveryLimit(60);
-    // A grant can span a global bucket reset. Its independent counter
-    // must not refill at that boundary, even during overlapping deployments.
-    const grant = await counters.reserveBucket({
-      ...bucket("translation:restart:grant", now, remaining, String(until)),
-      cost: micros, limit: cents * 10_000,
-    });
-    if (!grant.reserved) throw new TranslationRecoveryLimit(3600);
+    if (!regular) {
+      // A grant can span a global bucket reset. Its independent counter
+      // must not refill at that boundary, even during overlapping deployments.
+      const grant = await counters.reserveBucket({
+        ...bucket("translation:restart:grant", now, remaining, String(until)),
+        cost: micros, limit: cents * 10_000,
+      });
+      if (!grant.reserved) throw new TranslationRecoveryLimit(3600);
+    }
+    // Same database key in both modes. A redeploy or promotion cannot
+    // erase reservations already made in this fixed 24-hour window.
     const funds = await counters.reserveBucket({
       ...bucket("translation:restart:micros", now, day), cost: micros, limit: cents * 10_000,
     });

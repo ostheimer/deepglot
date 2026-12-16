@@ -15,6 +15,7 @@ import {
 } from "@/lib/translation-config";
 
 type OpenAIChatCompletionResponse = {
+  model?: unknown;
   usage?: { prompt_tokens?: number; completion_tokens?: number };
   choices?: Array<{
     message?: {
@@ -245,7 +246,11 @@ export async function translateWithOpenAICompatible(
   }
   const rawContent = getOpenAIMessageText(data.choices?.[0]?.message?.content);
 
-  return parseOpenAITranslations(rawContent, texts.length);
+  const results = parseOpenAITranslations(rawContent, texts.length);
+  if (typeof data.model === "string" && /^gpt-6-luna(?:-\d{4}-\d{2}-\d{2})?$/.test(data.model)) {
+    config.onConfirmedLuna?.();
+  }
+  return results;
 }
 
 export function translateWithOpenAI(

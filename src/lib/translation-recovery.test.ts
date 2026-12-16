@@ -258,3 +258,136 @@ test("Luna as a fallback reserves all parallel chunks together before its first 
   await assert.rejects(batch(24), TranslationRecoveryLimit);
   assert.equal(lunaCalls, 3);
 });
+
+const regular = { ...env, VERCEL_ENV: "production", TRANSLATION_RECOVERY_MODE: "regular",
+  TRANSLATION_REGULAR_DAILY_CENTS: "20" };
+
+test("regular mode needs explicit separate production limits and never inherits an expired grant", async () => {
+  for (const settings of [
+    { ...regular, TRANSLATION_RECOVERY_MODE: "" },
+    { ...regular, TRANSLATION_RECOVERY_MODE: "typo" },
+    { ...regular, VERCEL_ENV: "preview" },
+    { ...regular, TRANSLATION_REGULAR_DAILY_CENTS: "" },
+    { ...regular, TRANSLATION_REGULAR_DAILY_CENTS: "-5" },
+    { ...regular, TRANSLATION_REGULAR_DAILY_CENTS: "2001" },
+    { ...regular, TRANSLATION_REGULAR_PER_MINUTE: "15" },
+    { ...regular, ...grant },
+    { ...grant, TRANSLATION_RECOVERY_MODE: "off" },
+    { ...grant, TRANSLATION_RECOVERY_UNTIL: now.toISOString() },
+  ]) {
+    await assert.rejects(reserveRecovery([luna], [input], settings, new MemoryRateLimitStore(), now),
+      TranslationRecoveryLimit);
+  }
+  await assert.rejects(reserveRecovery([luna, gemini], [input], regular, new MemoryRateLimitStore(), now),
+    TranslationRecoveryLimit);
+});
+
+test("trial spend and pace survive the switch, only the daily window replenishes automatically", async () => {
+  const store = new MemoryRateLimitStore();
+  const low = { ...regular, TRANSLATION_REGULAR_DAILY_CENTS: "1" };
+  await reserveRecovery([luna], [input], grant, store, now);
+  // A tiny trial reservation plus two regular attempts cannot fit into one cent.
+  await assert.rejects(reserveRecovery([luna], [input, input], low, store, new Date(+now + 700_000)),
+    TranslationRecoveryLimit);
+  const tomorrow = new Date(+now + 86_400_000);
+  await reserveRecovery([luna], [input, input], low, store, tomorrow);
+  await assert.rejects(reserveRecovery([luna], [input, input], low, store, new Date(+tomorrow + 70_000)),
+    TranslationRecoveryLimit);
+  await reserveRecovery([luna], [input], low, store, new Date(+tomorrow + 86_400_000));
+  const shared = new MemoryRateLimitStore();
+  await reserveRecovery([luna], [input], grant, shared, now);
+  await assert.rejects(reserveRecovery([luna], Array(7).fill(input), regular, shared, now),
+    error => error instanceof TranslationRecoveryLimit && error.retryAfter === 60);
+});
+
+test("regular Luna accepts 50 texts as one admission, with or without tenant enforcement", async t => {
+  const store = new MemoryRateLimitStore();
+  t.mock.method(PrismaRateLimitStore.prototype, "reserveBucket", store.reserveBucket.bind(store));
+  let attempts = 0;
+  let max = 4096;
+  t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+    attempts++;
+    assert.ok(url.includes("openai.com"));
+    const body = JSON.parse(String(init.body));
+    assert.equal(body.max_completion_tokens, max);
+    const { texts } = JSON.parse(body.messages[1].content);
+    const content = JSON.stringify({ translations: texts.map(() => ({ text: "Hello" })) });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  const batch = { ...input, texts: Array(50).fill("Hallo") };
+  const pair = await Promise.allSettled([translateTexts(batch, regular), translateTexts(batch, regular)]);
+  assert.equal(pair.filter(result => result.status === "fulfilled" && result.value.length === 50).length, 1);
+  assert.equal(pair.filter(result => result.status === "rejected" && result.reason.retryAfter === 60).length, 1);
+  assert.equal(attempts, 7);
+  max = 256;
+  let approved = 0;
+  const results = await translateTexts(batch, { ...regular, TRANSLATION_REGULAR_PER_MINUTE: "14" }, null, {
+    spendControl: { beforeAttempt: async () => {
+      approved++;
+      return { maxOutputUnits: max, settle: async () => {} };
+    } },
+  });
+  assert.equal(results.length, 50);
+  assert.equal(approved, 7);
+  assert.equal(attempts, 14);
+});
+
+test("a missing or expired recovery grant does not suppress working project models", async t => {
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    calls++;
+    const content = JSON.stringify({ translations: [{ text: "Hello" }] });
+    return Response.json({ choices: [{ message: { content } }] });
+  });
+  for (const settings of [{ ...env, VERCEL_ENV: "production" }, regular, { ...grant, TRANSLATION_RECOVERY_UNTIL: "2000-01-01" }]) {
+    await translateTexts(input, settings, { translationProvider: "openai", translationModel: "working-model" });
+  }
+  assert.equal(calls, 3);
+});
+
+test("only a successful, guarded Luna response is eligible as fresh model evidence", async t => {
+  const store = new MemoryRateLimitStore();
+  t.mock.method(PrismaRateLimitStore.prototype, "reserveBucket", store.reserveBucket.bind(store));
+  t.mock.method(console, "warn", () => {});
+  let fallback = true;
+  let model: string | undefined;
+  let receipts = 0;
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    const text = JSON.stringify({ translations: [{ text: "Hello" }] });
+    if (url.includes("generativelanguage.googleapis.com")) {
+      return Response.json({ candidates: [{ content: { parts: [{ text }] } }] });
+    }
+    if (fallback) return Response.json({ error: { code: "model_not_found" } }, { status: 404 });
+    return Response.json({ model, choices: [{ message: { content: text } }] });
+  });
+  const active = { ...grant, TRANSLATION_RECOVERY_GEMINI: "approved",
+    TRANSLATION_RECOVERY_UNTIL: new Date(Date.now() + 300_000).toISOString() };
+  const options = { onLunaResult: () => { receipts++; } };
+  await translateTexts(input, active, null, options);
+  assert.equal(receipts, 0);
+  fallback = false;
+  for (model of [undefined, "different-model", "gpt-6-luna-preview", "gpt-6-luna", "gpt-6-luna-2026-12-01"]) {
+    const before: number = receipts;
+    await translateTexts(input, regular, null, options);
+    const matches = model === "gpt-6-luna" || model === "gpt-6-luna-2026-12-01";
+    assert.equal(receipts, before + Number(matches));
+  }
+});
+
+test("regular mode cannot inherit a more expensive trial fallback", async () => {
+  const trialFallback = { ...regular, TRANSLATION_RECOVERY_GEMINI: "approved" };
+  await assert.rejects(reserveRecovery([luna, gemini], [input], trialFallback, new MemoryRateLimitStore(), now),
+    TranslationRecoveryLimit);
+});
+
+test("seven Luna chunks plus seven authorized fallback slots require the whole 14-slot window", async () => {
+  const store = new MemoryRateLimitStore();
+  const inputs = Array(7).fill(input);
+  const approved = { ...regular, TRANSLATION_REGULAR_GEMINI: "approved" };
+  await assert.rejects(reserveRecovery([luna, gemini], inputs, approved, store, now),
+    TranslationRecoveryOversize);
+  const full = { ...approved, TRANSLATION_REGULAR_PER_MINUTE: "14" };
+  await reserveRecovery([luna, gemini], inputs, full, store, now);
+  await assert.rejects(reserveRecovery([luna], [input], full, store, now),
+    error => error instanceof TranslationRecoveryLimit && error.retryAfter === 60);
+});
