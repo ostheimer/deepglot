@@ -1,0 +1,77 @@
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { translateTexts, type TranslationExecutionOptions } from "./translation";
+import { AiBudgetError } from "./ai-budget-math";
+
+const source = ["Read the guide", "Choose a colour"];
+const bad = "Kılavuzu порталдан okuyun";
+const good = "Kılavuzu portaldan okuyun";
+const env = { TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "offline" };
+
+function fixture(t: TestContext, answers: string[][]) {
+  const calls: string[][] = [];
+  const reserved: string[][] = [];
+  let settled = 0;
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    calls.push(JSON.parse(body.messages[1].content).texts);
+    const translations = (answers.shift() ?? []).map(text => ({ text }));
+    return Response.json({ choices: [{ message: { content: JSON.stringify({ translations }) } }] });
+  });
+  const control: NonNullable<TranslationExecutionOptions["spendControl"]> = {
+    async beforeAttempt(_, input) {
+      reserved.push(input.texts);
+      return { maxOutputUnits: 500, settle: async () => { settled++; } };
+    },
+  };
+  return {
+    calls, reserved, control, settled: () => settled,
+    run: async (texts = source, options: TranslationExecutionOptions = {}, targetLang = "tr-TR") =>
+      (await translateTexts({ texts, sourceLang: "en", targetLang }, env, null,
+        { scriptCheckOriginals: texts, spendControl: control, ...options })).map(r => r.text),
+  };
+}
+
+test("retry only the suspect segment with the same spend gate and stable ordering", async t => {
+  const f = fixture(t, [[bad, "Renk seçin"], [good]]);
+  assert.deepEqual(await f.run(), [good, "Renk seçin"]);
+  assert.deepEqual(f.calls, [source, [source[0]]]);
+  assert.deepEqual(f.reserved, f.calls);
+  assert.equal(f.settled(), 2);
+});
+
+test("persistent script drift falls back to originals, once per request", async t => {
+  const f = fixture(t, [[bad, bad], [bad]]);
+  assert.deepEqual(await f.run(), source);
+  assert.equal(f.calls.length, 2);
+});
+
+test("no paid repair without spend control, preflight slot or sufficient time", async t => {
+  const f = fixture(t, [[bad, good], [bad], [bad, good]]);
+  assert.deepEqual(await f.run(source, { spendControl: undefined }), [source[0], good]);
+  assert.deepEqual(await f.run([source[0]]), [source[0]]);
+  assert.deepEqual(await f.run(source, { maxRequestTimeoutMs: 2000 }), [source[0], good]);
+  assert.equal(f.calls.length, 3);
+});
+
+test("declined reservation gives original without sending another request", async t => {
+  const f = fixture(t, [[bad, good]]);
+  const spendControl = { beforeAttempt: async (...args: Parameters<typeof f.control.beforeAttempt>) => {
+    if (f.calls.length) throw new AiBudgetError("budget_exhausted", "test");
+    return f.control.beforeAttempt(...args);
+  }};
+  assert.deepEqual(await f.run(source, { spendControl }), [source[0], good]);
+  assert.equal(f.calls.length, 1);
+});
+
+test("keep copied text, original scripts, regional variants and multilingual writing", async t => {
+  const f = fixture(t, [[bad, "API 42 · İstanbul β"], ["東京のサイトへようこそ", "API テスト"],
+    ["서울 漢字", "한국어 API"], ["Читати", "Україна"], ["東京", "Δοκιμή"], [bad, good]]);
+  assert.deepEqual(await f.run(["портал", "API 42 · İstanbul β"]), [bad, "API 42 · İstanbul β"]);
+  assert.deepEqual(await f.run(source, {}, "ja"), ["東京のサイトへようこそ", "API テスト"]);
+  assert.deepEqual(await f.run(source, {}, "ko"), ["서울 漢字", "한국어 API"]);
+  assert.deepEqual(await f.run(source, {}, "uk"), ["Читати", "Україна"]);
+  assert.deepEqual(await f.run(source, {}, "unknown"), ["東京", "Δοκιμή"]);
+  assert.deepEqual(await f.run(source, { scriptCheckOriginals: undefined }), [bad, good]);
+  assert.equal(f.calls.length, 6);
+});
