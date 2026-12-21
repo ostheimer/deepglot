@@ -538,7 +538,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
   actorUserId?: string;
   reversible?: ReversibleEdit;
   undoRevisionId?: string;
-}) {
+}, block?: { binding: string }) {
   assertValidTranslationContent(translatedText);
   const { queueProjectWebhookEvent } =
     await import("@/lib/project-webhook-delivery");
@@ -605,7 +605,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       throw new TranslationWorkflowError("FORBIDDEN", "A current project manager is required.");
     }
     const plan = guarded && actorUserId ? await planReversal(tx, {
-      projectId, translationId, actorId: actorUserId, translatedText, reversible, undoRevisionId,
+      projectId, translationId, actorId: actorUserId, translatedText, reversible, undoRevisionId, block: block?.binding,
     }) : null;
     if (guarded && !plan) {
       throw new TranslationWorkflowError("INVALID_TRANSITION", "This change cannot be reversed safely.");
@@ -666,7 +666,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       },
       tx,
     );
-    await recordTranslationCacheInvalidations(tx, projectId, [current], true);
+    if (!block) await recordTranslationCacheInvalidations(tx, projectId, [current], true);
     const eventType = undoRevisionId ? "translation.updated" : "translation.manual_updated";
     await queueProjectWebhookEvent(
       {

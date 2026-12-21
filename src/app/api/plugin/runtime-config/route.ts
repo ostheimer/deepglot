@@ -11,6 +11,7 @@ import {
 import { MAX_RUNTIME_MEDIA_REPLACEMENTS } from "@/lib/media-replacements";
 import { apiProblem } from "@/lib/problem-details";
 import { buildProjectRuntimeSettings } from "@/lib/project-general-settings";
+import { acknowledgePage } from "@/lib/wordpress-block";
 import { wordpressCacheEvents } from "@/lib/wordpress-cache-events";
 import {
   PLUGIN_RATE_LIMIT_SCOPE,
@@ -179,10 +180,12 @@ export async function GET(request: NextRequest) {
       select: { id: true, urlPath: true, cacheKey: true },
     });
 
+    const query = new URL(request.url).searchParams;
+    const acceptsBlocks = await acknowledgePage(db, apiKey, query, cacheAfter);
     return NextResponse.json({
       cacheInvalidations: await wordpressCacheEvents(
         db, apiKey.projectId, cacheInvalidationRows,
-        new URL(request.url).searchParams.get("cache_values") === "1",
+        query.get("cache_values") === "1", acceptsBlocks,
       ),
       exclusions,
       mediaReplacements,

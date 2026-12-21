@@ -1,0 +1,213 @@
+import { createHash } from "node:crypto";
+import type { Prisma } from "@prisma/client";
+import { z } from "zod";
+import { safeValue, sourceDisplayAllowed } from "./translation-reversal";
+import { canonicalSiteIdentity, hasRuntimeSyncDomainConflict } from "./plugin-settings-sync";
+import { computeTranslationHash } from "./translation-hash";
+import { wordpressCacheKey } from "./url-operations";
+
+export const blockPrefix = "block1:";
+const scope = "wordpress-block-ack-v1";
+export function digest(data: unknown) {
+  return createHash("sha256").update(JSON.stringify(data)).digest("hex");
+}
+
+type Site = {
+  domain: string;
+  settings?: {
+    runtimeSyncApiKeyId: string | null;
+    runtimeSyncSiteHost: string | null;
+    runtimeSyncConflicts: string[];
+  } | null;
+};
+function clientSite(project: Site, keyId: string) {
+  const settings = project.settings;
+  if (settings?.runtimeSyncApiKeyId && settings.runtimeSyncApiKeyId !== keyId) return null;
+  if (hasRuntimeSyncDomainConflict(project.domain, settings?.runtimeSyncSiteHost, settings?.runtimeSyncConflicts)) return null;
+  return canonicalSiteIdentity(settings?.runtimeSyncSiteHost || project.domain);
+}
+
+// An authenticated, expiring receipt for the last applied page. A version
+// string alone is not an acknowledgement of a successful cache write.
+export type BlockClient = { identity: string; site: string; synced: boolean };
+export async function acknowledgePage(
+  db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord" | "apiKey">,
+  key: { id: string; projectId: string; project: Site },
+  query: URLSearchParams, cursor: bigint,
+) {
+  if (query.get("cache_ack") !== "1") return null;
+  const identity = { scope, keyHash: digest(key.projectId) };
+  const host = clientSite(key.project, key.id);
+  const proof = query.get("block_receipt") ?? "";
+  const capable = !!host && query.has("cache_after") && query.get("cache_values") === "1" && query.get("cache_blocks") === "1" &&
+    canonicalSiteIdentity(query.get("cache_host")) === host && /^(?:[a-f0-9]{64})?$/.test(proof);
+  if (!capable || (!key.project.settings?.runtimeSyncApiKeyId && await db.apiKey.count({
+    where: { projectId: key.projectId, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+  }) !== 1)) {
+    await db.apiIdempotencyRecord.deleteMany({ where: identity });
+    return null;
+  }
+  const until = new Date(Date.now() + 30 * 60_000);
+  const fields = {
+    requestHash: digest([key.id, host, String(cursor), proof]), status: "COMPLETED",
+    leaseExpiresAt: until, expiresAt: until,
+  };
+  await db.apiIdempotencyRecord.upsert({
+    where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
+  });
+  return {
+    identity: digest([key.projectId, key.id, host]), site: digest([key.projectId, host]),
+    synced: key.project.settings?.runtimeSyncApiKeyId === key.id && !!key.project.settings.runtimeSyncSiteHost,
+  };
+}
+
+export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: string) {
+  const project = await tx.project.findUniqueOrThrow({
+    where: { id: projectId }, select: { domain: true,
+      settings: { select: { runtimeSyncApiKeyId: true, runtimeSyncSiteHost: true, runtimeSyncConflicts: true } },
+      apiKeys: {
+      where: { isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+      select: { id: true },
+    } },
+  });
+  const head = await tx.urlCacheInvalidation.findFirst({ where: { projectId }, orderBy: { id: "desc" } });
+  const [receipt] = await tx.$queryRaw<{ requestHash: string; expiresAt: Date }[]>`
+    SELECT "requestHash", "expiresAt" FROM "ApiIdempotencyRecord"
+    WHERE scope = ${scope} AND "keyHash" = ${digest(projectId)} FOR UPDATE
+  `;
+  const proof = head?.cacheKey.startsWith(blockPrefix) ? pageProof(head) : "";
+  // Older installations do not always have a recorded sync origin. In
+  // that case require a single active key, never choose between clients.
+  const keys = project.apiKeys.filter(key => clientSite(project, key.id));
+  if (keys.length !== 1 || !receipt || receipt.expiresAt <= new Date()) return null;
+  const site = clientSite(project, keys[0].id);
+  if (!site || receipt.requestHash !== digest([keys[0].id, site, String(head?.id ?? 0), proof])) return null;
+  return { head, identity: digest([projectId, keys[0].id, site]), site: digest([projectId, site]) };
+}
+
+const manifest = z.object({
+  stage: z.enum(["prepare", "edit", "restore"]),
+  path: z.string().max(2048),
+  ids: z.array(z.string().max(128)).min(1).max(16),
+  versions: z.array(z.string().length(64)).min(1).max(16),
+  client: z.string().length(64),
+  site: z.string().length(64),
+  writes: z.array(z.string()).min(1).max(8),
+  contexts: z.array(z.array(z.string().length(64)).max(2)).max(16),
+  keys: z.array(z.string().regex(/^[a-f0-9]{40}$/)).max(16),
+  intent: z.string().length(64),
+});
+type Event = { id: bigint; cacheKey: string; urlPath: string };
+type Reader = Pick<Prisma.TransactionClient, "translation" | "$queryRaw">;
+function pageProof(event: Event) {
+  return digest([String(event.id), event.cacheKey, event.urlPath]);
+}
+export function readManifest(event: Event) {
+  if (!event.cacheKey.startsWith(blockPrefix)) return null;
+  try { return manifest.parse(JSON.parse(event.urlPath)); } catch { return null; }
+}
+
+// Store references and a fingerprint only. Re-read all members and controls
+// together. A changed, missing or oversized member invalidates the entire page.
+async function snapshot(
+  db: Reader, projectId: string,
+  plan: Pick<z.infer<typeof manifest>, "ids" | "contexts"> & { versions?: string[] },
+) {
+  const { ids, contexts } = plan;
+  const rows = await db.translation.findMany({
+    where: { projectId, id: { in: ids } },
+    select: {
+      id: true, originalText: true, translatedText: true, originalHash: true,
+      source: true, isManual: true, updatedAt: true, workflowStatus: true,
+      assignedToId: true, langFrom: true, langTo: true,
+      contexts: { take: 10, orderBy: { urlPath: "asc" }, select: { urlPath: true } },
+      contentRevisions: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1,
+        select: { id: true, afterText: true, actorUserId: true } },
+    },
+  });
+  if (rows.length !== ids.length) return null;
+  const ordered = ids.map(id => rows.find(row => row.id === id)!);
+  const members = [];
+  const versions = [];
+  for (const [index, row] of ordered.entries()) {
+    if (!row || row.langFrom !== "de" || row.langTo !== "en" ||
+        row.originalHash !== computeTranslationHash(row.originalText, "de", "en") ||
+        !contexts[index]?.includes(digest(row.contexts.map(context => context.urlPath).sort())) ||
+        row.translatedText.length > 8000 || row.originalText.length > 8000) return null;
+    // A status-only transition does not invalidate content. A subsequent
+    // regular edit must have its own attributable, matching history row.
+    const version = digest([row.id, row.originalHash, row.originalText, row.translatedText, row.source, row.isManual]);
+    const [revision] = row.contentRevisions;
+    if (plan.versions && version !== plan.versions[index] && !(
+      row.isManual && row.source === "MANUAL" && revision?.actorUserId &&
+      !revision.id.startsWith("correct2_") && revision.afterText === row.translatedText
+    )) return null;
+    versions.push(version);
+    const cacheKey = wordpressCacheKey("de", "en", row.originalText);
+    if (!row.isManual && sourceDisplayAllowed(row.originalText, row.translatedText)) {
+      members.push({ cacheKey, useSource: true as const });
+    } else if (safeValue(row.originalText, row.translatedText)) {
+      members.push({ cacheKey, value: row.translatedText });
+    } else return null;
+  }
+  if (new Set(members.map(m => m.cacheKey)).size !== ids.length ||
+      Buffer.byteLength(JSON.stringify(members)) > 256 * 1024) return null;
+  return { versions, members };
+}
+
+export async function publishBlock(
+  tx: Prisma.TransactionClient, projectId: string, cacheKey: string,
+  plan: Omit<z.infer<typeof manifest>, "versions" | "keys">,
+) {
+  // Under the project lock, reserve each changed member for one group.
+  // Two groups may share an unchanged control, never a write.
+  if (plan.stage === "prepare") {
+    const overlap = await tx.$queryRaw<{ id: bigint }[]>`
+      SELECT id FROM "UrlCacheInvalidation"
+      WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
+        AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
+          ("urlPath"::jsonb->'ids') ?| ${plan.writes}::text[] OR
+          ("urlPath"::jsonb->'writes') ?| ${plan.ids}::text[]
+        ELSE false END LIMIT 1
+    `;
+    if (overlap.length) return false;
+  }
+  const current = await snapshot(tx, projectId, plan);
+  if (!current) return false;
+  const urlPath = JSON.stringify({ ...plan, versions: current.versions, keys: current.members.map(member => member.cacheKey) });
+  await tx.urlCacheInvalidation.create({ data: { projectId, cacheKey, urlPath } });
+  return true;
+}
+
+export async function blockPage(db: Reader, projectId: string, event: Event, client: BlockClient) {
+  const [latest] = await db.$queryRaw<Event[]>`
+    SELECT id, "cacheKey", "urlPath" FROM "UrlCacheInvalidation"
+    WHERE "projectId" = ${projectId} AND "cacheKey" = ${event.cacheKey}
+    ORDER BY id DESC LIMIT 1
+  `;
+  const plan = latest && readManifest(latest);
+  // Key rotation permits replay only after a recorded sync from the same
+  // installation. A different installation cannot consume the old block.
+  if (!plan || plan.site !== client.site || (plan.client !== client.identity && !client.synced)) return null;
+  const current = await snapshot(db, projectId, plan);
+  if (!current) {
+    // A changed context, failed proof or oversized value is not a deletion.
+    // Only retire a group when an absent member has a subsequent explicit
+    // invalidation for its own digest in this project.
+    const [deleted] = await db.$queryRaw<{ id: bigint }[]>`
+      SELECT e.id FROM unnest(${plan.ids}::text[], ${plan.keys}::text[]) AS m(id, digest)
+      JOIN "UrlCacheInvalidation" e ON e."projectId" = ${projectId}
+        AND e.id > ${latest.id} AND e."cacheKey" = 'v2:en:' || m.digest
+        AND e."urlPath" NOT LIKE '%#edit=%'
+      WHERE NOT EXISTS (SELECT 1 FROM "Translation" t WHERE t.id = m.id AND t."projectId" = ${projectId})
+      LIMIT 1
+    `;
+    return deleted ? "deleted" as const : null;
+  }
+  return {
+    id: String(event.id), urlPath: plan.path, targetLang: "en",
+    cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
+    block: { version: 1, sourceLang: "de", receipt: pageProof(event),
+      count: current.members.length, members: current.members },
+  };
+}
