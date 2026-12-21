@@ -134,4 +134,27 @@ checkBlock($run($page(1, $after), 0) && $read() === $after, 'Re-upgrade failed')
 $opts[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
 checkBlock(!$run($page(2, $before), 1), 'Accepted a stale language generation');
 checkBlock($run($page(1, $before), 0) && $read() === $before, 'Language generation replay failed');
+// Keep a request-local pre-switch option while another process has committed.
+define('WP_ROCKET_CACHE_PATH', __DIR__ . '/no-cache-directory/');
+function add_filter($hook, $callback, $priority) {
+    if ($hook === 'do_rocket_generate_caching_files') $GLOBALS['rocketGuard'] = $callback;
+}
+function maybe_unserialize($value) { return $value; }
+$wpdb = new class {
+    public $options = 'test_options';
+    public $last_error = '';
+    public $stored;
+    public function prepare($sql, $key) { return $key; }
+    public function get_var($key) { return $key === CURSOR ? $this->stored : null; }
+};
+$wpdb->stored = $opts[CURSOR];
+$wpdb->stored['cursor'] = '8';
+$read();
+checkBlock(!$rocketGuard(true), 'Rocket accepted an obsolete page');
+$unchanged = $values;
+checkBlock(!$run($regular, 1) && $values === $unchanged, 'Stale request modified storage before comparison');
+$wpdb->stored = $opts[CURSOR];
+checkBlock(!$rocketGuard(false) && $rocketGuard(true), 'Rocket guard changed a prior decision or blocked the current page');
+checkBlock(!$run($regular, 1) && $values === $unchanged, 'Writer overlapped the Rocket file write');
+
 echo "TranslationBlockTest: OK\n";
