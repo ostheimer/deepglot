@@ -60,3 +60,33 @@ test("never suppress manual, imported or reviewed wording on a machine heuristic
     assert.equal(usableSavedText({ ...row, ...patch }), true);
   }
 });
+
+for (const provider of ["openai", "gemini", "deepl", "openrouter", "ollama", "openai-compatible"]) {
+  test(`${provider} transports complete DE to EN boundaries across chunks`, async t => {
+    const { translateTexts } = await import("./translation");
+    const originals = ["Rot", "Milch", "Grün", "Blau", "Gelb"];
+    const { texts, restore } = batch(originals);
+    const calls: string[][] = [];
+    t.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
+      const body = provider === "deepl" ? null : JSON.parse(String(init.body));
+      const items: string[] = provider === "deepl"
+        ? new URLSearchParams(String(init.body)).getAll("text")
+        : JSON.parse(body.messages?.[1].content ?? body.contents[0].parts[0].text).texts;
+      calls.push(items);
+      const translations = items.map(text => ({ text: text.replace("Rot", "Red")
+        .replace("Grün", "Green").replace("Blau", "Blue").replace("Gelb", "Yellow") }));
+      const content = JSON.stringify({ translations });
+      if (provider === "deepl") return Response.json({ translations });
+      if (provider === "gemini") return Response.json({ candidates: [{ content: { parts: [{ text: content }] } }] });
+      return Response.json({ choices: [{ message: { content } }] });
+    });
+    const output = await translateTexts({ texts, sourceLang: "de", targetLang: "en" }, {
+      TRANSLATION_PROVIDER: provider, TRANSLATION_CHUNK_SIZE: "2", TRANSLATION_CHUNK_CONCURRENCY: "1",
+      TRANSLATION_FALLBACK_PROVIDERS: provider, TRANSLATION_MODEL: "fixture",
+      TRANSLATION_API_KEY: "offline", TRANSLATION_BASE_URL: "https://fixture.invalid",
+      OPENAI_API_KEY: "offline", DEEPL_API_KEY: "offline", GEMINI_API_KEY: "offline", OPENROUTER_API_KEY: "offline",
+    }, null, { scriptCheckOriginals: originals });
+    assert.deepEqual(calls, [texts.slice(0, 2), texts.slice(2, 4), texts.slice(4)]);
+    assert.deepEqual(restore(output), ["Red", "Milk", "Green", "Blue", "Yellow"]);
+  });
+}

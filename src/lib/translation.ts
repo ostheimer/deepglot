@@ -287,6 +287,8 @@ export type TranslationExecutionOptions = {
   onLunaResult?: () => void;
   /** Fresh machine work only, in input order, before glossary masking. */
   scriptCheckOriginals?: readonly string[];
+  /** A rejected pairing must not initiate fallback or paid script repair. */
+  validatePairing?: (results: TranslationResult[]) => boolean;
   /** Caller-owned ceiling for all provider work in this translation. */
   maxRequestTimeoutMs?: number;
   /** Caller-owned abort signal, which may start before translateTexts. */
@@ -607,6 +609,7 @@ export async function translateTexts(
     // Recovery admission only covers the original shapes and fallback hops.
     // A regular hosted Luna repair must book a separate, single-provider call.
     const finish = async (results: TranslationResult[]) => {
+      if (executionOptions?.validatePairing && !executionOptions.validatePairing(results)) return results;
       const originals = executionOptions?.scriptCheckOriginals;
       if (!originals) return results;
       const daily = env.TRANSLATION_REGULAR_DAILY_CENTS;
@@ -1007,6 +1010,7 @@ async function translateChunk(
       return results;
     } catch (error) {
       if (error instanceof TranslationRecoveryLimit) throw error;
+      if (options?.validatePairing && error instanceof TranslationProviderResponseError) throw error;
       if (error instanceof OpenAIHttpError && error.missingModel) {
         options?.onMissingModel?.();
         recovery ||= Boolean(env.VERCEL_ENV || env.VERCEL === "1");
