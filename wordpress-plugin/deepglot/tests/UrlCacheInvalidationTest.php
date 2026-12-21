@@ -23,6 +23,7 @@ function wp_schedule_single_event(int $timestamp, string $hook, array $args = []
 require_once __DIR__ . '/../includes/Support/TranslationCache.php';
 require_once __DIR__ . '/../includes/Config/Options.php';
 require_once __DIR__ . '/../includes/Api/Client.php';
+require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
 require_once __DIR__ . '/../includes/Sync/SettingsSync.php';
 
 $cache = new \Deepglot\Support\TranslationCache();

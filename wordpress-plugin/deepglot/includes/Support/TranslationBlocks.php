@@ -1,0 +1,177 @@
+<?php
+
+namespace Deepglot\Support;
+
+use Deepglot\Api\Client;
+use Deepglot\Config\Options;
+
+/**
+ * One non-autoloaded option contains the cursor and all active overrides.
+ * No segment transient is changed during a switch. A cold reader can resolve
+ * even an unchanged middle without making a translation request.
+ */
+final class TranslationBlocks
+{
+    private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
+
+    private static function epoch(): int
+    {
+        return max(0, (int) (get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0));
+    }
+
+    public static function values(array $record): array
+    {
+        if (($record['blockEpoch'] ?? null) !== self::epoch() || empty($record['blocks'])) return [];
+        $settings = get_option(Options::OPTION_KEY, []);
+        $identity = Client::configurationIdentityFor(
+            (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
+        );
+        if ($identity === '' || ($record['identity'] ?? '') !== $identity) return [];
+        return $record['blocks'];
+    }
+
+    /** get_option may still hold the state before another request committed. */
+    private static function matchesStorage(array $record): bool
+    {
+        global $wpdb;
+        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var')) return get_option(self::CURSOR, []) === $record;
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Check persisted state under the cache file lock.
+        $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::CURSOR));
+        return !$wpdb->last_error && ($raw === null ? [] : maybe_unserialize($raw)) === $record;
+    }
+
+    /** Serialize every local writer, including regular edits after the refresh lease expired. */
+    public static function withWriter(callable $apply): bool
+    {
+        $writer = fopen(__FILE__, 'rb');
+        if (!$writer) return false;
+        try {
+            if (!flock($writer, LOCK_EX | LOCK_NB)) return false;
+            $prior = get_option(self::CURSOR, []);
+            return is_array($prior) && self::matchesStorage($prior) && $apply();
+        } finally {
+            fclose($writer);
+        }
+    }
+
+    /**
+     * Rocket can finish rendering old HTML after a successful purge. Check
+     * storage again at its final write filter, bypassing request-local options.
+     * Hold a shared lock through the file write (end of this PHP request).
+     */
+    public static function guardRocket(array $record): void
+    {
+        if (!defined('WP_ROCKET_CACHE_PATH') || !function_exists('add_filter')) return;
+        static $pinned = false;
+        if ($pinned) return;
+        $pinned = true;
+        add_filter('do_rocket_generate_caching_files', static function ($allow) use ($record) {
+            static $reader = null;
+            if (!$allow || $reader) return $allow;
+            $handle = fopen(__FILE__, 'rb');
+            if (!$handle || !flock($handle, LOCK_SH | LOCK_NB)) return false;
+            if (!self::matchesStorage($record)) {
+                fclose($handle);
+                return false;
+            }
+            $reader = $handle;
+            return true;
+        }, PHP_INT_MAX);
+    }
+
+    /** Do not acknowledge a purge that an older Rocket writer could undo. */
+    public static function publish(array $prior, array $visible, array $finished, Options $options, array $paths): bool
+    {
+        if (strlen(serialize($finished)) > 1024 * 1024 || !self::commit($prior, $visible)) return false;
+        if ($paths && !(new TranslationPageCache($options))->purge($paths)) return false;
+        return self::commit($visible, $finished);
+    }
+
+    /** Reject a late writer even if the refresh lease expired during the request. */
+    public static function commit(array $prior, array $next): bool
+    {
+        global $wpdb;
+        if ($prior === $next) return get_option(self::CURSOR, []) === $next;
+        if (strlen(serialize($next)) > 1024 * 1024) return false;
+        if (isset($wpdb->options) && method_exists($wpdb, 'update')) {
+            if (!$prior && get_option(self::CURSOR, false) === false) {
+                if (!add_option(self::CURSOR, $next, '', false)) return false;
+            } else {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Compare the complete prior receipt in the same write.
+                $changed = $wpdb->update($wpdb->options,
+                    ['option_value' => maybe_serialize($next)],
+                    ['option_name' => self::CURSOR, 'option_value' => maybe_serialize($prior)],
+                    ['%s'], ['%s', '%s']
+                );
+                wp_cache_delete(self::CURSOR, 'options');
+                if ((int) $changed !== 1) return false;
+            }
+        } else {
+            if (get_option(self::CURSOR, []) !== $prior) return false;
+            update_option(self::CURSOR, $next, false);
+        }
+        return get_option(self::CURSOR, []) === $next;
+    }
+
+    public static function apply(array $batch, Options $options, string $identity, string $cursor): bool
+    {
+        $prior = get_option(self::CURSOR, []);
+        if (!is_array($prior) || $identity === '' ||
+            $identity !== Client::configurationIdentityFor($options->getApiKey(), $options->getApiBaseUrl())) return false;
+        $same = ($prior['identity'] ?? '') === $identity;
+        if (Client::cacheCursorFor($prior, $identity) !== $cursor) return false;
+        if ($cursor === '0' && ($prior['cursor'] ?? '0') !== '0') $same = false;
+        $next = $same ? $prior : ['identity' => $identity, 'cursor' => '0'];
+        $id = $batch['skippedTo'] ?? ($batch['entries'][0]['id'] ?? null);
+        if (!is_string($id) || !preg_match('/^[1-9][0-9]{0,18}$/D', $id)
+            || (string) (int) $id !== $id || (int) $id <= (int) $cursor) return false;
+        if (isset($batch['skippedTo'])) {
+            if ($batch['entries'] !== [] || ($batch['hasMore'] ?? false) !== true) return false;
+            unset($next['blockReceipt']);
+            if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
+            $next['cursor'] = $id;
+            return self::commit($prior, $next);
+        }
+        if (count($batch['entries']) !== 1) return false;
+        $entry = $batch['entries'][0];
+        $block = $entry['block'] ?? null;
+        $path = $entry['urlPath'] ?? null;
+        if (!is_array($block) || ($block['version'] ?? null) !== 1 || isset($entry['replacement'])
+            || ($block['sourceLang'] ?? '') !== 'de' || ($entry['targetLang'] ?? '') !== 'en'
+            || $options->getSourceLanguage() !== 'de' || !in_array('en', $options->getTargetLanguages(), true)
+            || !is_string($path) || strlen($path) > 2048 || !preg_match('~^/en/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*$~D', $path)
+            || preg_match('~^/en/wp-(admin|includes|json|content)(/|$)~i', $path)
+            || !is_string($block['receipt'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $block['receipt'])
+            || !is_array($block['members'] ?? null) || !$block['members'] || count($block['members']) > 16
+            || ($block['count'] ?? 0) !== count($block['members'])) return false;
+
+        $changes = [];
+        foreach ($block['members'] as $index => $member) {
+            $key = $member['cacheKey'] ?? null;
+            if ($index !== count($changes) || !is_array($member) || !is_string($key)
+                || !preg_match('/^[a-f0-9]{40}$/D', $key) || isset($changes[$key])) return false;
+            if (array_key_exists('useSource', $member)) {
+                if ($member['useSource'] !== true || array_key_exists('value', $member)) return false;
+                $changes[$key] = true;
+            } else {
+                $value = $member['value'] ?? null;
+                if (!is_string($value) || strlen($value) > 32000 || !preg_match('/[^\p{Z}\s]/u', $value)
+                    || preg_match('/__DEEPGLOT_GLOSSARY_|__DGSEG_/i', $value)) return false;
+                $changes[$key] = base64_encode($value);
+            }
+        }
+        // Keep the old cursor until the exact page has been invalidated. An
+        // interruption between the two commits replays the full page safely.
+        if (get_option(Client::BLOCK_OWNER, null) !== $identity) {
+            update_option(Client::BLOCK_OWNER, $identity, false);
+            if (get_option(Client::BLOCK_OWNER, null) !== $identity) return false;
+        }
+        $next['blocks'] = $changes + self::values($next);
+        $next['blockEpoch'] = self::epoch();
+        unset($next['blockReceipt']);
+        $finished = $next;
+        $finished['cursor'] = $id;
+        $finished['blockReceipt'] = $block['receipt'];
+        return self::publish($prior, $next, $finished, $options, ['en' => [$path]]);
+    }
+}

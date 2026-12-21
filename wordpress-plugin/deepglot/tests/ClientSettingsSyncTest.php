@@ -342,4 +342,26 @@ settingsSyncCheck($legacyOptions->getVisibleTargetLanguages() === ['en']
     && $legacyOptions->shouldAutomaticallyTranslateTarget('en'),
     'A previously released SaaS runtime without lifecycle keys must retain legacy visible and automatic behavior.');
 
+require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+$activeClient = new Client($legacyOptions);
+$record = ['identity' => Client::configurationIdentityForOptions($legacyOptions), 'cursor' => '91',
+    'blockEpoch' => get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0,
+    'blocks' => [sha1('de|en|Rose') => true], 'blockReceipt' => str_repeat('b', 64)];
+update_option('deepglot_url_cache_invalidation_cursor', $record);
+$readQuery = static function (...$overrides) use ($activeClient) {
+    $activeClient->fetchRuntimeConfig(...$overrides);
+    parse_str(parse_url($GLOBALS['_deepglot_last_request']['url'], PHP_URL_QUERY), $query);
+    return $query;
+};
+$query = $readQuery();
+settingsSyncCheck(($query['cache_ack'] ?? '') === '1' && ($query['block_receipt'] ?? '') === $record['blockReceipt'],
+    'An active client must acknowledge its durable snapshot.');
+foreach ([[$legacyOptions->getApiKey()], [null, $legacyOptions->getApiBaseUrl()]] as $overrides) {
+    $query = $readQuery(...$overrides);
+    settingsSyncCheck(!isset($query['cache_ack']) && !isset($query['block_receipt']), 'Connection test acknowledged a block.');
+}
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => $record['blockEpoch'] + 1]);
+$query = $readQuery();
+settingsSyncCheck($query['cache_after'] === '0' && !isset($query['block_receipt']), 'Generation change must replay without old proof.');
+
 fwrite(STDOUT, "ClientSettingsSyncTest: OK\n");

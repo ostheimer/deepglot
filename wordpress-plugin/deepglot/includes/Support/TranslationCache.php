@@ -61,8 +61,31 @@ class TranslationCache
     /**
      * Returns the cached translation or null if not found.
      */
+    private function blockValues(string $source, string $target, bool $render = false): array
+    {
+        if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')) return [];
+        $record = get_option(self::CURSOR_OPTION, []);
+        if ($render && defined('WP_ROCKET_CACHE_PATH') && is_array($record) && function_exists('add_filter')) {
+            TranslationBlocks::guardRocket($record);
+        }
+        return empty($record['blocks']) ? [] : TranslationBlocks::values($record);
+    }
+
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
+        return $this->readValue($text, $sourceLang, $targetLang, $this->blockValues($sourceLang, $targetLang));
+    }
+
+    private function readValue(string $text, string $sourceLang, string $targetLang, array $blocks): ?string
+    {
+        if ($blocks) {
+            $saved = $blocks[sha1($sourceLang . '|' . $targetLang . '|' . $text)] ?? null;
+            if ($saved === true) return $text;
+            if (is_string($saved)) {
+                $decoded = base64_decode($saved, true);
+                if (is_string($decoded) && !$this->isBlank($decoded)) return $decoded;
+            }
+        }
         [$envelopeKey, $binding, $epoch, $upgrade] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         // A provider response already in flight cannot overwrite an accepted
         // edit. Only a later event or a language generation change retires it.
@@ -117,6 +140,10 @@ class TranslationCache
             return false;
         }
 
+        $blocks = $this->blockValues($sourceLang, $targetLang);
+        if (isset($blocks[sha1($sourceLang . '|' . $targetLang . '|' . $text)])) {
+            return $this->readValue($text, $sourceLang, $targetLang, $blocks) === $translated;
+        }
         [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         $suffix = $this->editSuffix();
         $manual = $suffix === '' ? false : get_transient($key . $suffix);
@@ -145,6 +172,8 @@ class TranslationCache
     public function getMany(array $texts, string $sourceLang, string $targetLang): array
     {
         $hits = [];
+        // Pin one version for the entire DOM, even with a shared object cache.
+        $blocks = $this->blockValues($sourceLang, $targetLang, true);
 
         // Avoid one extra database round trip per segment for the edit guard.
         $suffix = $this->editSuffix();
@@ -161,7 +190,7 @@ class TranslationCache
         }
 
         foreach ($texts as $text) {
-            $cached = $this->get($text, $sourceLang, $targetLang);
+            $cached = $this->readValue($text, $sourceLang, $targetLang, $blocks);
 
             if ($cached !== null) {
                 $hits[$text] = $cached;

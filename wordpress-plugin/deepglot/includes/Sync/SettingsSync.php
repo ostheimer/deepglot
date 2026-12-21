@@ -6,6 +6,7 @@ use Deepglot\Api\Client;
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationWarmer;
 use Deepglot\Support\TranslationCache;
+use Deepglot\Support\TranslationBlocks;
 use Deepglot\Support\TranslationPageCache;
 
 class SettingsSync
@@ -261,10 +262,7 @@ class SettingsSync
 
         $identity = Client::configurationIdentityFor($fetchKey, $fetchBaseUrl);
         $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-        $cacheAfter = is_array($cursorRecord)
-            && ($cursorRecord['identity'] ?? '') === $identity
-            && preg_match('/^\d{1,20}$/D', (string) ($cursorRecord['cursor'] ?? '')) === 1
-                ? (string) $cursorRecord['cursor'] : '0';
+        $cacheAfter = Client::cacheCursorFor($cursorRecord, $identity);
         $runtimeConfig = $this->client->fetchRuntimeConfig($apiKeyOverride, $baseUrlOverride);
 
         if (is_wp_error($runtimeConfig)) {
@@ -332,8 +330,9 @@ class SettingsSync
                     }
                     try {
                         $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-                        $cursor = ($record['identity'] ?? '') === $identity ? ($record['cursor'] ?? '0') : '0';
+                        $cursor = Client::cacheCursorFor($record, $identity);
                         if ($cursor === $cacheAfter) $this->applyAndSchedule($batch, $identity, $cacheAfter);
+                        else $this->scheduleCacheInvalidationDrain($identity);
                     } finally {
                         $this->releaseRuntimeRefreshLock($token);
                     }
@@ -368,7 +367,7 @@ class SettingsSync
     {
         if (!$this->applyCacheInvalidations(['cacheInvalidations' => $batch], $identity, $cursor)) {
             $this->scheduleCacheInvalidationDrain($identity, 60);
-        } elseif (!empty($batch['hasMore'])) {
+        } elseif (!empty($batch['hasMore']) || isset($batch['entries'][0]['block'])) {
             $this->scheduleCacheInvalidationDrain($identity);
         }
     }
@@ -397,7 +396,7 @@ class SettingsSync
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                 if (!is_array($record)) return;
-                $cursor = ($record['identity'] ?? '') === $identity ? (string) ($record['cursor'] ?? '') : '0';
+                $cursor = Client::cacheCursorFor($record, $identity);
                 if (preg_match('/^\d{1,20}$/D', $cursor) !== 1) return;
                 $runtimeConfig = $this->client->fetchRuntimeConfig();
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
@@ -406,7 +405,8 @@ class SettingsSync
                     $this->scheduleCacheInvalidationDrain($identity, 60);
                     return;
                 }
-                if (empty($runtimeConfig['cacheInvalidations']['hasMore'])) return;
+                if (empty($runtimeConfig['cacheInvalidations']['hasMore'])
+                    && !isset($runtimeConfig['cacheInvalidations']['entries'][0]['block'])) return;
                 $advanced = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                 if (!is_array($advanced) || ($advanced['identity'] ?? '') !== $identity
                     || (int) ($advanced['cursor'] ?? 0) <= (int) $cursor) return;
@@ -423,6 +423,18 @@ class SettingsSync
         $batch = $runtimeConfig['cacheInvalidations'] ?? null;
         if (!is_array($batch) || !is_array($batch['entries'] ?? null) || count($batch['entries']) > 250) {
             return false;
+        }
+        if (!$batch['entries'] && !isset($batch['skippedTo'])) return true;
+        return TranslationBlocks::withWriter(fn() => $this->applyLockedPage($batch, $identity, $cursor));
+    }
+
+    private function applyLockedPage(array $batch, string $identity, string $cursor): bool
+    {
+        if (isset($batch['skippedTo'])) return TranslationBlocks::apply($batch, $this->options, $identity, $cursor);
+        foreach ($batch['entries'] as $entry) {
+            if (is_array($entry) && array_key_exists('block', $entry)) {
+                return TranslationBlocks::apply($batch, $this->options, $identity, $cursor);
+            }
         }
         $nextCursor = $cursor;
         $replacements = [];
@@ -460,18 +472,29 @@ class SettingsSync
         }
         if ($batch['entries'] !== []) {
             $prior = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+            if (!is_array($prior) || Client::cacheCursorFor($prior, $identity) !== $cursor) return false;
             $receipt = ['identity' => $identity, 'cursor' => $nextCursor];
             if (($prior['identity'] ?? '') === $identity && isset($prior['editEpoch'])) {
                 $receipt['editEpoch'] = $prior['editEpoch'];
             } elseif ($replacements) {
                 $receipt['editEpoch'] = $nextCursor;
             }
+            if (get_option(Client::BLOCK_OWNER, null) === $identity) $receipt['blocks'] = [];
+            $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
-            if (!$cache->applyDigests(array_column($batch['entries'], 'cacheKey'), $replacements, $receipt)) return false;
+            if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
+            if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {
+                // Publish later single edits before removing cached HTML. Keep
+                // the old cursor until purge succeeds so a retry is harmless.
+                $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
+                $receipt['blockEpoch'] = $prior['blockEpoch'];
+                $visible = $receipt;
+                $visible['cursor'] = $cursor;
+                return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);
+            }
             if ($paths && function_exists('get_site_url')
                 && !(new TranslationPageCache($this->options))->purge($paths)) return false;
-            update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, $receipt, false);
-            if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== $receipt) return false;
+            return TranslationBlocks::commit($prior, $receipt);
         }
         return true;
     }

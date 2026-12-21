@@ -4,7 +4,7 @@ Tags: translation, multilingual, language switcher, localization, machine transl
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 0.12.20
+Stable tag: 0.12.21
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -100,6 +100,10 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Privacy policy: https://deepglot.ai/privacy
 
 == Changelog ==
+
+= 0.12.21 =
+* Keeps related translation corrections and undo together across retries and interrupted cache updates.
+* Includes unchanged text within a group on cold reads. Refreshes only the known page after the complete update is in place.
 
 = 0.12.20 =
 * Applies saved manual corrections and undo before refreshing known translated pages. No new machine translation is needed for these updates.
@@ -255,6 +259,9 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Added independent switcher instances, templates, visual placement, AMP handling, and a multilingual sitemap.
 
 == Upgrade Notice ==
+
+= 0.12.21 =
+Upgrade the hosted service before using grouped corrections. Keep WP-Cron enabled for recovery and acknowledgement.
 
 = 0.12.20 =
 Update the hosted service first. Keep WP-Cron enabled for retries and use finite page-cache lifetimes for pages without a recorded location.
