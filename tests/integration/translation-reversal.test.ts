@@ -12,9 +12,13 @@ function checkClient(
   source: string,
   pages: [Awaited<ReturnType<typeof wordpressCacheEvents>>, string, string[]][],
 ) {
-  const marker = execFileSync("php", ["-d", "allow_url_fopen=0", "tests/integration/translation-reversal-client.php"], {
-    input: JSON.stringify({ source, pages }),
-  });
+  const marker = execFileSync(
+    "php",
+    ["-d", "allow_url_fopen=0", "tests/integration/translation-reversal-client.php"],
+    {
+      input: JSON.stringify({ source, pages }),
+    },
+  );
   assert.equal(marker.toString(), "Checked both epochs");
 }
 const options = { skip: !resolveDatabaseUrl() };
@@ -146,6 +150,7 @@ test(
             isManual: true,
           })),
         });
+        others.sort((a, b) => Number(a.originalText.slice(6)) - Number(b.originalText.slice(6)));
         await recordTranslationCacheInvalidations(tx, projectId, [row, ...others]);
         return row;
       });
@@ -153,7 +158,24 @@ test(
       const page = await wordpressCacheEvents(db, projectId, all, true);
       assert.equal(page.entries.length, 8);
       assert.equal(page.hasMore, true);
-      assert.ok(page.entries.every((e) => e.replacement));
+      const tail = await wordpressCacheEvents(db, projectId, all.slice(page.entries.length), true);
+      assert.equal(tail.hasMore, false);
+      const delivered = [...page.entries, ...tail.entries];
+      assert.deepEqual(
+        delivered.map((e) => e.id),
+        all.map((e) => String(e.id)),
+      );
+      for (const [i, event] of delivered.entries()) {
+        const original = i === 0 ? input.originalText : "Blatt " + (i - 1);
+        assert.equal(event.cacheKey, encodeWordpressCacheInvalidationKey("de", "en", original).split(":")[2]);
+        assert.equal(event.replacement?.value, i === 0 ? input.translatedText : "Leaf " + (i - 1));
+      }
+      const two = await wordpressCacheEvents(db, projectId, all.slice(0, 2), true);
+      assert.equal(two.hasMore, false);
+      checkClient(input.originalText, [[two, input.translatedText, []]]);
+      checkClient("Blatt 0", [[two, "Leaf 0", []]]);
+      const foreign = await wordpressCacheEvents(db, projectId + "-other", all.slice(0, 2), true);
+      assert.ok(foreign.entries.every((e) => !e.replacement));
       const old = all.filter(
         (e) => e.cacheKey === encodeWordpressCacheInvalidationKey("de", "en", input.originalText),
       );
