@@ -88,6 +88,13 @@ try {
         && $cache->get('Sample', 'de', 'fr') === 'Après', 'Mapped domain not updated.');
     checkPage(!$run(4, 'en', ' ', ['/en/']) && get_option($cursor)['cursor'] === '3',
         'Invalid values must remain retryable.');
+    // An older plugin advances the same cursor but knows only the ordinary transient.
+    $options[$cursor] = ['identity' => 'fixture', 'cursor' => '4'];
+    $cache->set('Sample', 'de', 'en', 'Downgrade');
+    checkPage($cache->get('Sample', 'de', 'en') === 'Downgrade'
+        && $run(5, 'fr', 'Encore', []) && $cache->get('Sample', 'de', 'en') === 'Downgrade',
+        'Re-upgrading must not revive protected values superseded by older clients.');
+    checkPage($run(6, 'en', 'Current', []), 'A fresh edit after re-upgrade must succeed.');
     $options[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
     checkPage($cache->get('Sample', 'de', 'en') === null, 'A language change must retire protected edits.');
     checkPage($cache->deleteByDigest(sha1('de|fr|Sample')) && $cache->get('Sample', 'de', 'fr') === null,

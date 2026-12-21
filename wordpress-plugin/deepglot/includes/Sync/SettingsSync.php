@@ -459,14 +459,19 @@ class SettingsSync
             $nextCursor = $id;
         }
         if ($batch['entries'] !== []) {
+            $prior = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+            $receipt = ['identity' => $identity, 'cursor' => $nextCursor];
+            if (($prior['identity'] ?? '') === $identity && isset($prior['editEpoch'])) {
+                $receipt['editEpoch'] = $prior['editEpoch'];
+            } elseif ($replacements) {
+                $receipt['editEpoch'] = $nextCursor;
+            }
             $cache = new TranslationCache();
-            if (!$cache->applyDigests(array_column($batch['entries'], 'cacheKey'), $replacements)) return false;
+            if (!$cache->applyDigests(array_column($batch['entries'], 'cacheKey'), $replacements, $receipt)) return false;
             if ($paths && function_exists('get_site_url')
                 && !(new TranslationPageCache($this->options))->purge($paths)) return false;
-        }
-        if ($nextCursor !== $cursor) {
-            update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, ['identity' => $identity, 'cursor' => $nextCursor], false);
-            if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== ['identity' => $identity, 'cursor' => $nextCursor]) return false;
+            update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, $receipt, false);
+            if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== $receipt) return false;
         }
         return true;
     }
