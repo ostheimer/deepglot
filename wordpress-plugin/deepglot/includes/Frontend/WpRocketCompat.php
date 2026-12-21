@@ -11,7 +11,7 @@ namespace Deepglot\Frontend;
  * emoji flag glyphs from assets/css/switcher.css (e.g. `content: "🇩🇪"`)
  * as HTML entities (`content: "&#127465;&#127466;"`) — invalid inside a
  * CSS string, so browsers render the literal entity text instead of the
- * flag on every translated page (observed live on meinhaushalt.at).
+ * flag on every translated page.
  *
  * The fix is to tell WP Rocket to leave the switcher CSS alone:
  * keep the original switcher.css <link> tag (RUCSS + minify exclusions)
