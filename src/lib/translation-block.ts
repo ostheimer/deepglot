@@ -18,18 +18,18 @@ const change = segment.extend({
   translatedText: text,
   undoRevisionId: z.string().regex(/^correct2_[a-f0-9]{64}$/).optional(),
 }).strict();
-const control = segment.extend({ control: z.literal(true), paths: z.array(path).max(1) }).strict();
+const control = segment.extend({ control: z.literal(true), paths: z.array(path).max(8).transform(paths => paths.sort()) }).strict();
 
 export const blockPatchSchema = z.object({
   path,
   prepare: z.literal(true).optional(),
   block: z.array(z.union([change, control])).min(1).max(16),
-}).strict().refine(({ block, path, prepare }) => {
+}).strict().refine(({ block, prepare }) => {
   const writes = block.filter((item): item is z.infer<typeof change> => "translatedText" in item);
   return writes.length >= 1 && !(prepare && writes[0].undoRevisionId) && writes.length <= 8 && writes[0] === block[0] &&
     new Set(block.map(item => item.translationId)).size === block.length &&
     writes.every(item => !!item.undoRevisionId === !!writes[0].undoRevisionId) &&
-    block.every(item => !("control" in item) || item.paths.every(p => p === path));
+    block.every(item => !("control" in item) || new Set(item.paths).size === item.paths.length);
 });
 
 function conflict(): never {
@@ -76,9 +76,9 @@ export async function updateTranslationBlock(
     if (locked.length !== block.length) conflict();
     const paths = await tx.$queryRaw<{ translationId: string }[]>`
       SELECT "translationId" FROM "TranslationContext" WHERE "translationId" IN (${ids})
-      ORDER BY "translationId", "urlPath" LIMIT 17 FOR UPDATE
+      ORDER BY "translationId", "urlPath" LIMIT 137 FOR UPDATE
     `;
-    if (paths.length > block.length) conflict();
+    if (paths.length > 136) conflict();
     for (const item of block) {
       const row = locked.find(r => r.id === item.translationId);
       if (!row || row.originalHash !== item.originalHash || row.translatedText !== item.expectedText ||
@@ -116,7 +116,9 @@ export async function updateTranslationBlock(
       stage: input.prepare ? "prepare" : undo ? "restore" : "edit",
       client: client.identity, site: client.site,
       writes: block.flatMap(item => "control" in item ? [] : [item.translationId]),
-      pathless: block.flatMap(item => "control" in item && !item.paths.length ? [item.translationId] : []),
+      // Contexts on read-only controls are evidence, never purge targets.
+      contexts: block.map(item => "control" in item
+        ? [digest(item.paths), digest([...new Set([...item.paths, path])].sort())] : [digest([path])]),
       path, ids: block.map(item => item.translationId), intent,
     })) conflict();
     return changes.map(({ id, updatedAt }) => ({ translationId: id, updatedAt }));

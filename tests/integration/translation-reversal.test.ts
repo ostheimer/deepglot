@@ -341,7 +341,7 @@ test("manager edits and restores one checked block without splitting the deliver
     const { domain } = await db.project.findUniqueOrThrow({ where: { id: projectId } });
     const runtime = async (cursor = "0", proof = "", host = domain) => {
       const query = new URLSearchParams({ cache_after: cursor, cache_values: "1",
-        cache_blocks: "1", cache_host: host, block_receipt: proof });
+        cache_blocks: "1", cache_ack: "1", cache_host: host, block_receipt: proof });
       const result = await GET(new NextRequest("https://example.test/?" + query, {
         headers: { authorization: "Bearer " + rawKey },
       }));
@@ -424,6 +424,10 @@ test("manager edits and restores one checked block without splitting the deliver
     assert.deepEqual(await revisions(), []);
     assert.deepEqual(await read(), rows);
     await db.translationContext.delete({ where: { translationId_urlPath: extra } });
+    const verify = await GET(new NextRequest("https://example.test/?cache_after=0&cache_values=1", {
+      headers: { authorization: "Bearer " + rawKey },
+    }));
+    assert.equal((await verify.json()).cacheInvalidations.blocked, true);
     // Two writers holding the same version, followed by a retry after a lost response.
     const results = await Promise.all([send(block), send(block)]);
     assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
@@ -497,21 +501,27 @@ test("manager edits and restores one checked block without splitting the deliver
       assert.deepEqual(page.entries[0].block?.members.map((m, i) => m.useSource ? source[i] : m.value), before);
     }
     await runtime(last.entries[0].id, last.entries[0].block!.receipt);
+    const common = await db.translation.create({
+      data: { ...data("Blumen", "flowers"), contexts: { create: [{ urlPath: "/one/" }, { urlPath: "/two/" }] } },
+    });
+    const guard = { translationId: common.id, expectedUpdatedAt: common.updatedAt.toISOString(),
+      originalHash: common.originalHash, expectedText: "flowers", control: true, paths: ["/one/", "/two/"] };
     const single = [{ translationId: withheld.id, expectedUpdatedAt: withheld.updatedAt.toISOString(),
       originalHash: withheld.originalHash, expectedText: unsafe, translatedText: "The flowers are watered every day." }];
-    assert.equal((await send(single, path, true, withheld.id)).status, 200);
+    assert.equal((await send([...single, { ...guard, paths: ["/one/"] }], path, true, withheld.id)).status, 409);
+    assert.equal((await send([...single, guard], path, true, withheld.id)).status, 200);
     const pre = (await runtime(last.entries[0].id, last.entries[0].block!.receipt)).entries[0];
     assert.equal(pre.block.members[0].useSource, true);
     assert.equal(pre.block.members[0].value, undefined);
     await runtime(pre.id, pre.block.receipt);
-    assert.equal((await send(single, path, undefined, withheld.id)).status, 200);
+    assert.equal((await send([...single, guard], path, undefined, withheld.id)).status, 200);
     const edit = (await runtime(pre.id, pre.block.receipt)).entries[0];
     await runtime(edit.id, edit.block.receipt);
     const revision = await db.translationContentRevision.findFirstOrThrow({ where: { translationId: withheld.id } });
     const edited = await db.translation.findUniqueOrThrow({ where: { id: withheld.id } });
     assert.equal((await send([{ ...single[0], expectedUpdatedAt: edited.updatedAt.toISOString(),
       expectedText: edited.translatedText, translatedText: unsafe, undoRevisionId: revision.id,
-    }], path, undefined, withheld.id)).status, 200);
+    }, guard], path, undefined, withheld.id)).status, 200);
     const returned = (await runtime(edit.id, edit.block.receipt)).entries[0];
     assert.equal(returned.block.members[0].useSource, true);
     assert.ok(!JSON.stringify(returned).includes(unsafe));
@@ -526,7 +536,14 @@ test("manager edits and restores one checked block without splitting the deliver
     assert.equal((await feed(first)).entries[0].block?.members[4].value, "the building.");
     await db.translation.update({ where: { id: rows[4].id }, data: { translatedText: "x".repeat(8001) } });
     assert.deepEqual((await feed(first)).entries, []);
+    await db.translation.update({ where: { id: rows[4].id }, data: { translatedText: "the building." } });
+    await db.translationContext.create({ data: foreign });
+    assert.deepEqual((await feed([...first, ...(await events()).slice(-1)])).entries, []);
+    await db.translationContext.delete({ where: { translationId_urlPath: foreign } });
     await db.translation.delete({ where: { id: rows[1].id } });
+    const unrelated = (await events()).slice(-1);
+    assert.deepEqual((await feed([...first, ...unrelated])).entries, []);
+    await db.$transaction(tx => recordTranslationCacheInvalidations(tx, projectId, [rows[1]]));
     const tail = (await events()).slice(-1);
     const recovery = await feed([...first, ...tail]);
     assert.deepEqual(recovery, { entries: [], skippedTo: String(first[0].id), hasMore: true });

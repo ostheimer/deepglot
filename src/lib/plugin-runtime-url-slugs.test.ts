@@ -95,7 +95,6 @@ const rateLimitQuery = test.mock.fn(async () => [{
   projectMediaReplacement: {
     findMany: async () => [],
   },
-  apiIdempotencyRecord: { deleteMany: async () => ({ count: 0 }) },
   urlCacheInvalidation: {
     findMany: async () => [],
   },

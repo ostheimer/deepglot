@@ -91,7 +91,7 @@ export function replayableRestoration(row: Version & { contentRevisions: { id: s
 }
 
 async function checkedSegment(
-  tx: Prisma.TransactionClient, projectId: string, translationId: string, allowSource = false,
+  tx: Prisma.TransactionClient, projectId: string, translationId: string, allowSource = false, control = false,
 ) {
   const row = await tx.translation.findFirst({
     where: { projectId, id: translationId },
@@ -119,7 +119,7 @@ async function checkedSegment(
   const paths = row.contexts.map((c) => c.urlPath).sort();
   // Strict subset of paths accepted by the client page-cache resolver.
   if (
-    paths.some(
+    !control && paths.some(
       (path) =>
         path.length > 2048 ||
         !/^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/.test(path) ||
@@ -140,12 +140,12 @@ async function checkedSegment(
 export async function matchesBlockControl(
   tx: Prisma.TransactionClient, projectId: string, translationId: string, expectedPaths: string[], blockPath: string,
 ) {
-  const checked = await checkedSegment(tx, projectId, translationId);
+  const checked = await checkedSegment(tx, projectId, translationId, false, true);
   if (!checked) return false;
   const { row, paths } = checked;
   return !row.isManual && providers.includes(row.source) && !row.contentRevisions.length &&
     usableSavedText(row) && (JSON.stringify(paths) === JSON.stringify(expectedPaths) ||
-      (!expectedPaths.length && paths.length === 1 && paths[0] === blockPath));
+      JSON.stringify([...new Set([...expectedPaths, blockPath])].sort()) === JSON.stringify(paths));
 }
 
 // Called with project and translation locked. Only the first, unassigned

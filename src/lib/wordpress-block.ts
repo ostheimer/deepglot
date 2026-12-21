@@ -35,6 +35,7 @@ export async function acknowledgePage(
   key: { id: string; projectId: string; project: Site },
   query: URLSearchParams, cursor: bigint,
 ) {
+  if (query.get("cache_ack") !== "1") return null;
   const identity = { scope, keyHash: digest(key.projectId) };
   const host = clientSite(key.project, key.id);
   const proof = query.get("block_receipt") ?? "";
@@ -92,7 +93,8 @@ const manifest = z.object({
   client: z.string().length(64),
   site: z.string().length(64),
   writes: z.array(z.string()).min(1).max(8),
-  pathless: z.array(z.string()).max(15),
+  contexts: z.array(z.array(z.string().length(64)).max(2)).max(16),
+  keys: z.array(z.string().regex(/^[a-f0-9]{40}$/)).max(16),
   intent: z.string().length(64),
 });
 type Event = { id: bigint; cacheKey: string; urlPath: string };
@@ -109,16 +111,16 @@ export function readManifest(event: Event) {
 // together. A changed, missing or oversized member invalidates the entire page.
 async function snapshot(
   db: Reader, projectId: string,
-  plan: Pick<z.infer<typeof manifest>, "ids" | "path" | "pathless"> & { versions?: string[] },
+  plan: Pick<z.infer<typeof manifest>, "ids" | "contexts"> & { versions?: string[] },
 ) {
-  const { ids, path, pathless } = plan;
+  const { ids, contexts } = plan;
   const rows = await db.translation.findMany({
     where: { projectId, id: { in: ids } },
     select: {
       id: true, originalText: true, translatedText: true, originalHash: true,
       source: true, isManual: true, updatedAt: true, workflowStatus: true,
       assignedToId: true, langFrom: true, langTo: true,
-      contexts: { take: 2, orderBy: { urlPath: "asc" }, select: { urlPath: true } },
+      contexts: { take: 10, orderBy: { urlPath: "asc" }, select: { urlPath: true } },
       contentRevisions: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1,
         select: { id: true, afterText: true, actorUserId: true } },
     },
@@ -130,7 +132,7 @@ async function snapshot(
   for (const [index, row] of ordered.entries()) {
     if (!row || row.langFrom !== "de" || row.langTo !== "en" ||
         row.originalHash !== computeTranslationHash(row.originalText, "de", "en") ||
-        row.contexts.length > 1 || (row.contexts.length ? row.contexts[0].urlPath !== path : !pathless.includes(row.id)) ||
+        !contexts[index]?.includes(digest(row.contexts.map(context => context.urlPath).sort())) ||
         row.translatedText.length > 8000 || row.originalText.length > 8000) return null;
     // A status-only transition does not invalidate content. A subsequent
     // regular edit must have its own attributable, matching history row.
@@ -155,7 +157,7 @@ async function snapshot(
 
 export async function publishBlock(
   tx: Prisma.TransactionClient, projectId: string, cacheKey: string,
-  plan: Omit<z.infer<typeof manifest>, "versions">,
+  plan: Omit<z.infer<typeof manifest>, "versions" | "keys">,
 ) {
   // Under the project lock, reserve each changed member for one group.
   // Two groups may share an unchanged control, never a write.
@@ -172,7 +174,7 @@ export async function publishBlock(
   }
   const current = await snapshot(tx, projectId, plan);
   if (!current) return false;
-  const urlPath = JSON.stringify({ ...plan, versions: current.versions });
+  const urlPath = JSON.stringify({ ...plan, versions: current.versions, keys: current.members.map(member => member.cacheKey) });
   await tx.urlCacheInvalidation.create({ data: { projectId, cacheKey, urlPath } });
   return true;
 }
@@ -188,7 +190,20 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
   // installation. A different installation cannot consume the old block.
   if (!plan || plan.site !== client.site || (plan.client !== client.identity && !client.synced)) return null;
   const current = await snapshot(db, projectId, plan);
-  if (!current) return null;
+  if (!current) {
+    // A changed context, failed proof or oversized value is not a deletion.
+    // Only retire a group when an absent member has a subsequent explicit
+    // invalidation for its own digest in this project.
+    const [deleted] = await db.$queryRaw<{ id: bigint }[]>`
+      SELECT e.id FROM unnest(${plan.ids}::text[], ${plan.keys}::text[]) AS m(id, digest)
+      JOIN "UrlCacheInvalidation" e ON e."projectId" = ${projectId}
+        AND e.id > ${latest.id} AND e."cacheKey" = 'v2:en:' || m.digest
+        AND e."urlPath" NOT LIKE '%#edit=%'
+      WHERE NOT EXISTS (SELECT 1 FROM "Translation" t WHERE t.id = m.id AND t."projectId" = ${projectId})
+      LIMIT 1
+    `;
+    return deleted ? "deleted" as const : null;
+  }
   return {
     id: String(event.id), urlPath: plan.path, targetLang: "en",
     cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
