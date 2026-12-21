@@ -27,8 +27,9 @@ import { appendProjectAuditEvent } from "@/lib/audit-events";
 import {
   buildGlossaryProtection,
   hasGlossaryProtection,
-  restoreGlossaryTerms,
 } from "@/lib/glossary";
+import { TranslationProviderResponseError } from "@/lib/translation-types";
+import { germanToEnglish, prepareTranslationBatch, usableSavedText } from "@/lib/translation-pairing";
 import {
   getUsageMonthKey,
   incrementUsageRecord,
@@ -127,7 +128,8 @@ export const BotType = {
  *   bot: number,
  *   cache_only: boolean,       // true when uncached identities must not be persisted
  *   from_words: string[],
- *   to_words: string[],
+ *   to_words: (string | null)[], // null for an unresolved position alongside fresh paid hits
+ *   unresolved_indices?: number[],
  * }
  */
 type ValidatedApiKeyRecord = NonNullable<
@@ -366,14 +368,14 @@ export async function executeAuthenticatedTranslateRequest(
         })
       : new Map();
 
-    const pendingTranslations: Array<{
+    let pendingTranslations: Array<{
       index: number;
       hash: string;
       wordCount: number;
       protection: ReturnType<typeof buildGlossaryProtection>;
-      protectedText: string;
     }> = [];
 
+    const withheld = new Set<number>();
     let totalWords = 0;
     let cachedWords = 0;
     let manualWords = 0;
@@ -397,6 +399,12 @@ export async function executeAuthenticatedTranslateRequest(
 
       const hash = hashes[index];
       const cached = cachedByHash.get(hash);
+      // Withhold suspect machine hits without turning a read into paid work.
+      if (cached && !forceRetranslate?.hashes.has(hash) && !usableSavedText(cached)) {
+        withheld.add(index);
+        translatedTexts[index] = text;
+        continue;
+      }
       const glossaryInvalidatesCache =
         cached &&
         !cached.isManual &&
@@ -426,6 +434,11 @@ export async function executeAuthenticatedTranslateRequest(
         ? fallbackLocales.map((locale) => fallbackByHash.get(computeTranslationHash(text, l_from, locale))).find(Boolean)
         : undefined;
       if (parentTranslation) {
+        if (!usableSavedText(parentTranslation)) {
+          withheld.add(index);
+          translatedTexts[index] = text;
+          continue;
+        }
         translatedTexts[index] = parentTranslation.translatedText;
         cachedWords += wordCount;
         continue;
@@ -436,9 +449,6 @@ export async function executeAuthenticatedTranslateRequest(
         hash,
         wordCount,
         protection,
-        protectedText: hasGlossaryProtection(protection)
-          ? protection.protectedText
-          : text,
       });
     }
 
@@ -482,6 +492,26 @@ export async function executeAuthenticatedTranslateRequest(
         automaticTranslation: providerSettings?.automaticTranslation === false || providerSettings?.providerReconnectRequired === true || currentRuntimeConfiguration?.languages.find((language) => language.langCode.toLowerCase() === l_to.toLowerCase())?.automaticTranslation === false ? false : true,
       });
       providerName = canCreateFreshTranslations ? "cache" : "disabled";
+    }
+
+    // Suppress each rejected pending item independently, including when a
+    // later visit changes order, splits a batch or adds a new neighbour.
+    const checkPairing = germanToEnglish(l_from, l_to);
+    const pairingScope = checkPairing && !forceRetranslate && canCreateFreshTranslations
+      ? `pairing:${project.id}` : null;
+    if (pairingScope && pendingTranslations.length) {
+      const held = await db.apiIdempotencyRecord.findMany({
+        where: { scope: pairingScope, keyHash: { in: pendingTranslations.map(item => item.hash) },
+          expiresAt: { gt: new Date() } },
+        select: { keyHash: true },
+      });
+      const heldHashes = new Set(held.map(item => item.keyHash));
+      pendingTranslations = pendingTranslations.filter(item => {
+        if (!heldHashes.has(item.hash)) return true;
+        withheld.add(item.index);
+        translatedTexts[item.index] = texts[item.index];
+        return false;
+      });
     }
 
     // 6. Check usage limits after cache/manual/glossary short-circuiting.
@@ -746,8 +776,11 @@ export async function executeAuthenticatedTranslateRequest(
         glossaryRules,
         examples: approvedExamples,
       });
+      const batch = prepareTranslationBatch(
+        pendingTranslations, texts, checkPairing, providerName === "mock",
+      );
       const dispatchInput = {
-        texts: pendingTranslations.map((item) => item.protectedText),
+        texts: batch.texts,
         sourceLang: l_from, targetLang: l_to,
         ...(projectContext ? { projectContext } : {}),
       };
@@ -787,6 +820,7 @@ export async function executeAuthenticatedTranslateRequest(
           providerSettings,
           {
             onProviderDispatch: markProviderStarted,
+            validatePairing: checkPairing ? results => batch.restore(results) !== null : undefined,
             onLunaResult: () => { lunaResults++; },
             onMissingModel: () => { reportFailure = true; },
             scriptCheckOriginals: pendingTranslations.map((item) => texts[item.index]),
@@ -825,8 +859,51 @@ export async function executeAuthenticatedTranslateRequest(
           },
         ).catch(async (error) => {
           if (!providerStarted) await refundBeforeProvider();
+          if (checkPairing && providerStarted && error instanceof TranslationProviderResponseError) return [];
           throw error;
         });
+
+      const restored = batch.restore(results);
+      if (!restored && pairingScope) {
+        // Keep the paid attempt settled. No word usage, translation writes,
+        // new provider call or immediate background retry for this rejection.
+        const expiresAt = new Date(Date.now() + 60 * 60 * 1000);
+        const active = await db.$transaction(async tx => {
+          if (!await lockAndValidateProjectLanguageWrite(tx, {
+            projectId: project.id, sourceLanguages: [l_from], targetLanguages: [l_to],
+          })) return false;
+          const keys = [...new Set(pendingTranslations.map(item => item.hash))];
+          const scope = pairingScope;
+          await tx.apiIdempotencyRecord.createMany({
+            data: keys.map(keyHash => ({ scope, keyHash, requestHash: keyHash,
+              status: "REJECTED", expiresAt, leaseExpiresAt: expiresAt })),
+            skipDuplicates: true,
+          });
+          await tx.apiIdempotencyRecord.updateMany({
+            where: { scope, keyHash: { in: keys }, expiresAt: { lt: expiresAt } },
+            data: { expiresAt, leaseExpiresAt: expiresAt },
+          });
+          return true;
+        });
+        if (!active) return apiProblem({
+          status: 409, title: "Project language configuration changed",
+          detail: "The target language was paused or removed during translation.",
+          code: "project_language_configuration_changed", instance: "/api/translate",
+        });
+        console.warn("[translation] pairing_rejected");
+        return NextResponse.json({
+          l_from, l_to, request_url, title, bot, cache_only: true, from_words: texts,
+          to_words: texts.map((text, index) => translatedTexts[index] ?? text),
+        });
+      }
+      if (!restored) {
+        return apiProblem({
+          status: 422, title: "Translation rejected",
+          detail: "No translations were saved or words billed. Provider costs may apply.",
+          code: forceRetranslate ? "unusable_retranslation" : "unverified_translation_pair",
+          instance: "/api/translate",
+        });
+      }
 
       const enabledTranslationWebhookEvents = await db.webhookEndpoint.findMany(
         {
@@ -945,9 +1022,7 @@ export async function executeAuthenticatedTranslateRequest(
                 translatedTexts[item.index] = current.translatedText;
                 continue;
               }
-              const translated = results[resultIndex].originalFallback
-                ? texts[item.index]
-                : restoreGlossaryTerms(results[resultIndex].text, item.protection);
+              const translated = restored[resultIndex];
 
               assertPostgresTextFields(
                 {
@@ -1273,6 +1348,11 @@ export async function executeAuthenticatedTranslateRequest(
       }
     }
 
+    // A mixed response with paid results must not release the client's
+    // spend ticket or pause warming for unrelated work. A null keeps the
+    // position intact and is skipped by clients checking isset/is_string.
+    const mixed = withheld.size > 0 && translatedWords > 0;
+
     // 9. Return the drop-in-compatible response format.
     return NextResponse.json({
       l_from,
@@ -1280,9 +1360,10 @@ export async function executeAuthenticatedTranslateRequest(
       request_url,
       title,
       bot,
-      cache_only: !canCreateFreshTranslations,
+      cache_only: !canCreateFreshTranslations || (withheld.size > 0 && !mixed),
       from_words: texts,
-      to_words: translatedTexts,
+      to_words: mixed ? translatedTexts.map((value, i) => withheld.has(i) ? null : value) : translatedTexts,
+      ...(mixed ? { unresolved_indices: [...withheld].sort((a, b) => a - b) } : {}),
     });
   } catch (error) {
     if (error instanceof AiBudgetError) {
