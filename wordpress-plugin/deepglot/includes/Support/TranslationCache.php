@@ -61,19 +61,22 @@ class TranslationCache
     /**
      * Returns the cached translation or null if not found.
      */
-    private function blockValues(string $source, string $target, bool $render = false): array
+    private function blockValues(string $source, string $target, array $texts, bool $render = false): array
     {
         if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')) return [];
         $record = get_option(self::CURSOR_OPTION, []);
         if ($render && defined('WP_ROCKET_CACHE_PATH') && is_array($record) && function_exists('add_filter')) {
             TranslationBlocks::guardRocket($record);
         }
-        return empty($record['blocks']) ? [] : TranslationBlocks::values($record);
+        if (empty($record['blocks'])) return [];
+        $keys = isset($record['blocks']['pages'])
+            ? array_map(static fn($text) => sha1('de|en|' . $text), $texts) : null;
+        return TranslationBlocks::values($record, $keys);
     }
 
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
-        return $this->readValue($text, $sourceLang, $targetLang, $this->blockValues($sourceLang, $targetLang));
+        return $this->readValue($text, $sourceLang, $targetLang, $this->blockValues($sourceLang, $targetLang, [$text]));
     }
 
     private function readValue(string $text, string $sourceLang, string $targetLang, array $blocks): ?string
@@ -140,7 +143,7 @@ class TranslationCache
             return false;
         }
 
-        $blocks = $this->blockValues($sourceLang, $targetLang);
+        $blocks = $this->blockValues($sourceLang, $targetLang, [$text]);
         if (isset($blocks[sha1($sourceLang . '|' . $targetLang . '|' . $text)])) {
             return $this->readValue($text, $sourceLang, $targetLang, $blocks) === $translated;
         }
@@ -173,7 +176,7 @@ class TranslationCache
     {
         $hits = [];
         // Pin one version for the entire DOM, even with a shared object cache.
-        $blocks = $this->blockValues($sourceLang, $targetLang, true);
+        $blocks = $this->blockValues($sourceLang, $targetLang, $texts, true);
 
         // Avoid one extra database round trip per segment for the edit guard.
         $suffix = $this->editSuffix();

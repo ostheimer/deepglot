@@ -6,7 +6,7 @@ use Deepglot\Api\Client;
 use Deepglot\Config\Options;
 
 /**
- * One non-autoloaded option contains the cursor and all active overrides.
+ * One non-autoloaded option selects the entire visible version and cursor.
  * No segment transient is changed during a switch. A cold reader can resolve
  * even an unchanged middle without making a translation request.
  */
@@ -19,7 +19,7 @@ final class TranslationBlocks
         return max(0, (int) (get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0));
     }
 
-    public static function values(array $record): array
+    public static function values(array $record, ?array $keys = null): array
     {
         if (($record['blockEpoch'] ?? null) !== self::epoch() || empty($record['blocks'])) return [];
         $settings = get_option(Options::OPTION_KEY, []);
@@ -27,17 +27,91 @@ final class TranslationBlocks
             (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
         );
         if ($identity === '' || ($record['identity'] ?? '') !== $identity) return [];
-        return $record['blocks'];
+        if (!isset($record['blocks']['pages'])) return $record['blocks'];
+        $values = self::readPages($record['blocks']['pages'], $keys);
+        if ($values !== null) return $values;
+        // A request may have outlived two switches of the same bucket.
+        // Discard the whole attempted read and resolve one current snapshot.
+        $fresh = self::stored(self::CURSOR);
+        if (!is_array($fresh) || ($fresh['identity'] ?? '') !== $identity
+            || ($fresh['blockEpoch'] ?? null) !== self::epoch()) return [];
+        if (!isset($fresh['blocks']['pages'])) return $fresh['blocks'] ?? [];
+        return self::readPages($fresh['blocks']['pages'], $keys, true) ?? [];
+    }
+
+    private static function readPages(array $pages, ?array $keys, bool $fresh = false): ?array
+    {
+        $wanted = $keys === null ? null : array_fill_keys(array_map(static fn($key) => $key[0], $keys), true);
+        $values = [];
+        foreach ($pages as $prefix => $page) {
+            if ($wanted !== null && !isset($wanted[$prefix])) continue;
+            $json = '';
+            for ($i = 0; $i < $page['count']; $i++) {
+                $name = self::partName($prefix, $page['slot'], $i);
+                $part = $fresh ? self::stored($name) : get_option($name, null);
+                if (!is_string($part)) return null;
+                $json .= $part;
+            }
+            if (hash('sha256', $json) !== $page['hash']) return null;
+            $bucket = json_decode($json, true);
+            if (!is_array($bucket)) return null;
+            $values += $bucket;
+        }
+        return $values;
+    }
+
+    private static function partName(string $prefix, int $slot, int $part): string
+    {
+        return 'deepglot_group_' . $prefix . '_' . $slot . '_' . $part;
+    }
+
+    /**
+     * Keep small snapshots inline. Large ones use two alternating slots per
+     * digest prefix, with bounded option sizes. Never overwrite the referenced
+     * slot. Only the single cursor compare-and-swap publishes the new pages.
+     */
+    private static function pack(array $prior, array &$visible, array &$finished): bool
+    {
+        if (strlen(serialize($finished)) <= 512 * 1024) return true;
+        $buckets = [];
+        foreach ($finished['blocks'] as $key => $value) $buckets[$key[0]][$key] = $value;
+        $pages = [];
+        foreach ($buckets as $prefix => $items) {
+            ksort($items);
+            $json = json_encode($items, JSON_UNESCAPED_SLASHES);
+            if (!is_string($json)) return false;
+            $hash = hash('sha256', $json);
+            $old = $prior['blocks']['pages'][$prefix] ?? null;
+            if (($old['hash'] ?? '') === $hash) {
+                $pages[$prefix] = $old;
+                continue;
+            }
+            $slot = 1 - ($old['slot'] ?? 1);
+            $parts = str_split($json, 256 * 1024);
+            foreach ($parts as $i => $part) {
+                $name = self::partName($prefix, $slot, $i);
+                update_option($name, $part, false);
+                if (self::stored($name) !== $part) return false;
+            }
+            $pages[$prefix] = ['slot' => $slot, 'count' => count($parts), 'hash' => $hash];
+        }
+        $visible['blocks'] = $finished['blocks'] = ['pages' => $pages];
+        return true;
     }
 
     /** get_option may still hold the state before another request committed. */
-    private static function matchesStorage(array $record): bool
+    private static function stored(string $name)
     {
         global $wpdb;
-        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var')) return get_option(self::CURSOR, []) === $record;
-        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Check persisted state under the cache file lock.
-        $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::CURSOR));
-        return !$wpdb->last_error && ($raw === null ? [] : maybe_unserialize($raw)) === $record;
+        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var')) return get_option($name, null);
+        // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Check persisted state independently of the request cache.
+        $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name));
+        return $wpdb->last_error ? false : maybe_unserialize($raw);
+    }
+
+    private static function matchesStorage(array $record): bool
+    {
+        return (self::stored(self::CURSOR) ?? []) === $record;
     }
 
     /** Serialize every local writer, including regular edits after the refresh lease expired. */
@@ -82,7 +156,7 @@ final class TranslationBlocks
     /** Do not acknowledge a purge that an older Rocket writer could undo. */
     public static function publish(array $prior, array $visible, array $finished, Options $options, array $paths): bool
     {
-        if (strlen(serialize($finished)) > 1024 * 1024 || !self::commit($prior, $visible)) return false;
+        if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths)) return false;
         return self::commit($visible, $finished);
     }

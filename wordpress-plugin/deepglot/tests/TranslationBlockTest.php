@@ -10,6 +10,7 @@ const CURSOR = 'deepglot_url_cache_invalidation_cursor';
 function get_site_url() { return 'https://example.invalid'; }
 function get_option($key, $default = false) { return $GLOBALS['opts'][$key] ?? $default; }
 function update_option($key, $value, $autoload = false) {
+    if (str_starts_with($key, 'deepglot_group_') && !empty($GLOBALS['failPage'])) return false;
     if ($key === CURSOR && ++$GLOBALS['writes'] === $GLOBALS['failure']) return false;
     $GLOBALS['opts'][$key] = $value;
     return true;
@@ -134,6 +135,51 @@ checkBlock($run($page(1, $after), 0) && $read() === $after, 'Re-upgrade failed')
 $opts[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
 checkBlock(!$run($page(2, $before), 1), 'Accepted a stale language generation');
 checkBlock($run($page(1, $before), 0) && $read() === $before, 'Language generation replay failed');
+// A small preparation must never make the next full edit impossible.
+$small = $opts;
+$afterId = 1;
+$long = str_repeat('x', 8000);
+foreach (range(1, 16) as $group) {
+    $members = [];
+    foreach (range(1, 8) as $part) {
+        $members[] = ['cacheKey' => sha1("de|en|$group-$part"), 'useSource' => true];
+    }
+    foreach ([true, false] as $prepare) {
+        $payload = $page($afterId + 1, $after);
+        $payload['block']['count'] = 8;
+        $payload['block']['members'] = $prepare ? $members : array_map(
+            static fn($m) => ['cacheKey' => $m['cacheKey'], 'value' => $long], $members);
+        if ($group === 13 && !$prepare) {
+            $failPage = true;
+            checkBlock(!$run($payload, $afterId) && $opts[CURSOR]['cursor'] === (string) $afterId
+                && $cache->get('13-1', 'de', 'en') === '13-1', 'Failed staging exposed an incomplete edit');
+            $failPage = false;
+        }
+        checkBlock($run($payload, $afterId), "Long group stalled at $group");
+        $afterId++;
+        checkBlock($cache->get("$group-1", 'de', 'en') === ($prepare ? "$group-1" : $long), 'Partial large edit');
+    }
+}
+checkBlock($cache->get('1-1','de','en') === $long, 'Lost earlier large edit');
+$regular['id'] = (string) ($afterId + 1);
+checkBlock($run($regular, $afterId) && $cache->get('steht','de','en') === 'first', 'Feed blocked after large page');
+checkBlock($cache->get('16-8','de','en') === $long, 'Single edit discarded a different group');
+$past = $opts[CURSOR];
+$afterId++;
+foreach (['new A', 'new B'] as $label) {
+    $payload['id'] = (string) ($afterId + 1);
+    $payload['block']['members'][0]['value'] = $label;
+    checkBlock($run($payload, $afterId), 'Rotating storage failed');
+    $afterId++;
+}
+$oldRead = Deepglot\Support\TranslationBlocks::values($past);
+checkBlock(base64_decode($oldRead[sha1('de|en|16-1')]) === 'new B', 'Stale slot prevented a complete read');
+foreach ($opts as $name => $part) {
+    if (str_starts_with($name, 'deepglot_group_')) checkBlock(strlen($part) <= 256 * 1024, 'Oversized page');
+}
+$opts = $small;
+$regular['id'] = '6';
+
 // Keep a request-local pre-switch option while another process has committed.
 define('WP_ROCKET_CACHE_PATH', __DIR__ . '/no-cache-directory/');
 function add_filter($hook, $callback, $priority) {
