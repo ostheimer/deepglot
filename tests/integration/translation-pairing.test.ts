@@ -22,7 +22,7 @@ test("DE to EN binds pending texts across cache gaps before persistence and reus
   });
   const project = await db.project.create({ data: {
     id, organizationId: org.id, name: "Fixture", domain: `${id}.example.invalid`, originalLang: "de",
-    languages: { create: [{ langCode: "en" }] }, settings: { create: { translationProvider: "openai" } },
+    languages: { create: [{ langCode: "en" }, { langCode: "en-gb" }] }, settings: { create: { translationProvider: "openai" } },
   }, include: { languages: true, settings: true, organization: { include: { subscription: true } } } });
   const row = (originalText: string, translatedText: string, isManual = false) => ({
     projectId: id, originalHash: computeTranslationHash(originalText, "de", "en"),
@@ -33,8 +33,8 @@ test("DE to EN binds pending texts across cache gaps before persistence and reus
   const leaked = "Please enter __DEEPGLOT_GLOSSARY_0__";
   await db.translation.createMany({ data: [row(manual, manual, true), row("Eingang", leaked)] });
   const request = new NextRequest("https://example.invalid/api/translate", { method: "POST" });
-  const run = (texts: string[]) => executeAuthenticatedTranslateRequest(request, { project, id }, {
-    l_from: "de", l_to: "en", words: texts.map(w => ({ w, t: 0 })),
+  const run = (texts: string[], target = "en") => executeAuthenticatedTranslateRequest(request, { project, id }, {
+    l_from: "de", l_to: target, words: texts.map(w => ({ w, t: 0 })),
   });
   let calls = 0;
   let swap = true;
@@ -58,6 +58,9 @@ test("DE to EN binds pending texts across cache gaps before persistence and reus
   const mixed = await (await run(["Blau", "Eingang", manual, "Rot"])).json();
   assert.deepEqual(mixed.to_words, ["Blue", "Eingang", manual, "Red"]);
   assert.equal(mixed.cache_only, true, "clients must not cache the unresolved original as translated");
+  const regional = await (await run(["Eingang", "Rot"], "en-gb")).json();
+  assert.deepEqual(regional.to_words, ["Eingang", "Red"]);
+  assert.equal(regional.cache_only, true);
   assert.equal(calls, 2);
   const rows = await db.translation.findMany({ where: { projectId: id } });
   assert.equal(rows.length, 4);
