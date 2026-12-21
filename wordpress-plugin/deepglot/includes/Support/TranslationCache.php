@@ -258,33 +258,37 @@ class TranslationCache
             $envelope = $this->encodeEnvelope($value, $binding);
             $guard = $key . $suffix;
             $active = $this->editSuffix() === $suffix;
+            $base = get_transient($key);
             $protected = get_transient($guard);
+            $before = [$key => $base, $guard => $protected];
+            $writes = [];
             if ($active && (!is_string($protected) || $this->decodeEnvelope($protected, $binding) === null)) {
-                // A first edit in an existing edit generation used to leak
-                // through the base key if storing the protected value failed.
-                // Pin only a verified hit from the same language generation.
-                $base = get_transient($key);
+                // Pin the currently readable machine value while replacing
+                // the base key. Never copy a different language generation.
                 if (is_string($base) && $this->decodeEnvelope($base, $binding) !== null) {
-                    set_transient($guard, $base, self::TTL);
-                    if (get_transient($guard) !== $base) return false;
+                    $writes[] = [$guard, $base];
                 } else {
                     $active = false;
                 }
             }
-            // With a readable guard, publish it last. Otherwise stage the
-            // guard before touching the only visible fallback.
-            foreach ($active ? [$key, $guard] : [$guard, $key] as $slot) {
-                $previous = get_transient($slot);
-                if ($previous !== $envelope) {
-                    set_transient($slot, $envelope, self::TTL);
-                    $stored = get_transient($slot);
-                    if ($stored !== $envelope) {
-                        if ($previous !== false && $stored !== $previous) set_transient($slot, $previous, self::TTL);
-                        return false;
+            // Publish the readable slot last. If either write fails restore
+            // both, including a formerly absent slot. Otherwise a later
+            // eviction can reveal the unconfirmed edit through the fallback.
+            $writes[] = [$active ? $key : $guard, $envelope];
+            $writes[] = [$active ? $guard : $key, $envelope];
+            foreach ($writes as [$slot, $payload]) {
+                if (get_transient($slot) === $payload) continue;
+                set_transient($slot, $payload, self::TTL);
+                if (get_transient($slot) !== $payload) {
+                    foreach ($before as $name => $old) {
+                        if (get_transient($name) === $old) continue;
+                        if ($old === false) delete_transient($name);
+                        else set_transient($name, $old, self::TTL);
                     }
+                    return false;
                 }
-                $keep[$slot] = true;
             }
+            $keep[$key] = $keep[$guard] = true;
         }
         if (($state['until'] ?? 0) > time()) {
             $buckets = [];

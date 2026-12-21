@@ -116,11 +116,36 @@ try {
         checkPage($run(9, 'en', 'Current', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Current'
             && $options[$cursor]['cursor'] === '9' && count($urls) === 1, 'First edit retry failed.');
         $failSlot = $guard;
-        checkPage(!$run(10, 'en', 'Later', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Current'
+        $before = $GLOBALS['cacheValues'];
+        checkPage(!$run(10, 'en', 'Later', ['/en/']) && $GLOBALS['cacheValues'] == $before && $cache->get('Sample', 'de', 'en') === 'Current'
             && $options[$cursor]['cursor'] === '9' && count($urls) === 1, 'Failed subsequent edit leaked.');
         unset($failSlot);
         checkPage($run(10, 'en', 'Later', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Later',
             'Subsequent retry failed.');
+    }
+    foreach (['cold', 'legacy', 'upgrade'] as $fixture) {
+        $GLOBALS['cacheValues'] = [];
+        $epoch = $fixture === 'upgrade' ? 2 : 0;
+        $options = [TranslationCache::LANGUAGE_EPOCHS_OPTION => ['en' => $epoch],
+            $cursor => ['cursor' => '8', 'identity' => 'fixture', 'editEpoch' => '5']];
+        if ($fixture === 'legacy') $GLOBALS['cacheValues']['dg_' . sha1('de|en|Sample')] = 'Old';
+        if ($fixture === 'upgrade') {
+            $options[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en'] = 0;
+            $cache->set('Sample|2', 'de', 'en', 'Old');
+            $options[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en'] = 2;
+            $options['deepglot_epoch_upgrade_01218'] = ['until' => time() + 120, 'epochs' => ['en' => 2]];
+        }
+        $old = $fixture === 'cold' ? null : 'Old';
+        checkPage($cache->get('Sample', 'de', 'en') === $old, 'Fixture did not reproduce prior value');
+        $urls = [];
+        $failSlot = 'dgv1_' . sha1('de|en|Sample') . ($epoch ? '_e' : '');
+        $before = $GLOBALS['cacheValues'];
+        checkPage(!$run(9, 'en', 'Current', ['/en/']) && $options[$cursor]['cursor'] === '8' && !$urls
+            && $cache->get('Sample', 'de', 'en') === $old && $GLOBALS['cacheValues'] == $before,
+            'Failed base write leaked the new protected value for ' . $fixture);
+        unset($failSlot);
+        checkPage($run(9, 'en', 'Current', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Current',
+            'First protected edit retry failed for ' . $fixture);
     }
 } finally {
     foreach ($files as $file) {
