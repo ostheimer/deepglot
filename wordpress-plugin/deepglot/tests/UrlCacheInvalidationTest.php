@@ -41,8 +41,8 @@ $cursor = $GLOBALS['_dg_url_cache_options']['deepglot_url_cache_invalidation_cur
 if ($cursor !== ['identity' => 'test-identity', 'cursor' => '1']) {
     throw new RuntimeException('The digest must be applied before cursor advancement.');
 }
-if ($GLOBALS['_dg_page_purges'] !== 1) {
-    throw new RuntimeException('Rendered page cache must be purged before cursor advancement.');
+if ($GLOBALS['_dg_page_purges'] !== 0) {
+    throw new RuntimeException('A digest or a path hint must never clear the entire site.');
 }
 $apply->invoke($sync, ['cacheInvalidations' => ['entries' => [[
     'id' => '2', 'urlPath' => '/en/test', 'cacheKey' => 'bad',
@@ -62,7 +62,7 @@ if ($GLOBALS['_dg_url_cache_options']['deepglot_url_cache_invalidation_cursor'] 
 if (get_option('deepglot_language_cache_epochs', []) !== ['en' => 2, 'fr' => 3]) {
     throw new RuntimeException('A failed deletion must not rotate cache epochs.');
 }
-if ($GLOBALS['_dg_page_purges'] !== 1) {
+if ($GLOBALS['_dg_page_purges'] !== 0) {
     throw new RuntimeException('A failed deletion must not purge rendered pages.');
 }
 

@@ -9,8 +9,10 @@ import { verifyEditorSessionToken } from "@/lib/editor-session";
 import { lockAndValidateProjectLanguageWrite } from "@/lib/project-runtime-configuration-lock";
 import { queueProjectWebhookEvent } from "@/lib/project-webhook-delivery";
 import { recordTranslationBatch, upsertTranslatedUrlHit } from "@/lib/translation-batches";
+import { recordTranslationCacheInvalidations } from "@/lib/translation-cache-invalidation";
+import { recordTranslationContexts } from "@/lib/translation-context";
 import { computeTranslationHash } from "@/lib/translation-hash";
-import { workflowResetFieldsIfTranslatedTextChanged } from "@/lib/translation-workflow";
+import { MAX_TRANSLATION_CONTENT_LENGTH, workflowResetFieldsIfTranslatedTextChanged } from "@/lib/translation-workflow";
 import {
   assertPostgresTextFields,
   inspectPostgresText,
@@ -28,7 +30,7 @@ export const runtime = "nodejs";
 const manualTranslationSchema = z.object({
   token: z.string().min(1),
   originalText: z.string().trim().min(1),
-  translatedText: z.string().trim().min(1),
+  translatedText: z.string().trim().min(1).max(MAX_TRANSLATION_CONTENT_LENGTH),
   langFrom: z.string().trim().min(2).max(16).transform((value) => value.toLowerCase()),
   langTo: z.string().trim().min(2).max(16).transform((value) => value.toLowerCase()),
   requestUrl: z.string().url().optional(),
@@ -259,6 +261,14 @@ export async function POST(
           : {}),
       },
     });
+
+    if (parsed.data.requestUrl) {
+      await recordTranslationContexts(tx, {
+        projectId: projektId, domain: project.domain, requestUrl: parsed.data.requestUrl,
+        langFrom: saved.langFrom, langTo: saved.langTo, hashes: [saved.originalHash],
+      });
+    }
+    await recordTranslationCacheInvalidations(tx, projektId, [saved], true);
 
     await recordTranslationBatch(
       {

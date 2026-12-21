@@ -595,7 +595,7 @@ class Client
 
         return $this->request(
             'GET',
-            '/plugin/runtime-config?api_key=' . rawurlencode($apiKey) . '&cache_after=' . rawurlencode($cacheAfter),
+            '/plugin/runtime-config?api_key=' . rawurlencode($apiKey) . '&cache_after=' . rawurlencode($cacheAfter) . '&cache_values=1',
             null,
             $baseUrl
         );

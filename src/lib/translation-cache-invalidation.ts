@@ -1,9 +1,10 @@
 import { Prisma } from "@prisma/client";
 import { encodeWordpressCacheInvalidationKey } from "@/lib/url-operations";
 
-/** Commit digest-only transient invalidations with the authoritative edit. */
+/** Store only a digest and, for manual edits, a reference to the current value. */
 export async function recordTranslationCacheInvalidations(tx: Prisma.TransactionClient,
-  projectId: string, rows: ReadonlyArray<{ id: string; originalText: string; langFrom: string; langTo: string }>) {
+  projectId: string, rows: ReadonlyArray<{ id: string; originalText: string; langFrom: string; langTo: string }>,
+  manualEdit = false) {
   if (!rows.length) return;
   const contexts = await tx.$queryRaw<Array<{ translationId: string; urlPath: string }>>`
     SELECT DISTINCT ON ("translationId") "translationId", "urlPath"
@@ -13,7 +14,9 @@ export async function recordTranslationCacheInvalidations(tx: Prisma.Transaction
   `;
   const firstPath = new Map(contexts.map((context) => [context.translationId, context.urlPath]));
   await tx.urlCacheInvalidation.createMany({ data: rows.map((row) => ({
-    projectId, urlPath: firstPath.get(row.id) ?? "",
+    // Keep v2 digests readable even after rolling back the service. Paths
+    // never contain a fragment, and older plugins ignore the path hint.
+    projectId, urlPath: (firstPath.get(row.id) ?? "") + (manualEdit ? `#edit=${row.id}` : ""),
     cacheKey: encodeWordpressCacheInvalidationKey(row.langFrom, row.langTo, row.originalText),
   })) });
 }
