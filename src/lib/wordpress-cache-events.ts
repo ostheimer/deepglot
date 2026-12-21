@@ -56,6 +56,13 @@ export async function wordpressCacheEvents(
   }> = [];
   if (rows[0]?.cacheKey.startsWith(blockPrefix)) {
     const whole = client && withReplacements ? await blockPage(db, projectId, rows[0], client) : null;
+    // A later deletion or regular edit must remain reachable even after a
+    // cold restart. Skip only a superseded, unresolvable page, without any
+    // content or success receipt. Never skip a pending head or expose a
+    // partial replacement to a legacy reader.
+    if (!whole && client && withReplacements && rows.length > 1) {
+      return { entries, hasMore: true, skippedTo: String(rows[0].id) };
+    }
     if (!whole) return { entries, hasMore: false, blocked: true };
     entries.push(whole);
     return { entries, hasMore: rows.length > 1 };

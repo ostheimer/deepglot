@@ -527,7 +527,11 @@ test("manager edits and restores one checked block without splitting the deliver
     await db.translation.update({ where: { id: rows[4].id }, data: { translatedText: "x".repeat(8001) } });
     assert.deepEqual((await feed(first)).entries, []);
     await db.translation.delete({ where: { id: rows[1].id } });
-    assert.deepEqual((await feed(first)).entries, []);
+    const tail = (await events()).slice(-1);
+    const recovery = await feed([...first, ...tail]);
+    assert.deepEqual(recovery, { entries: [], skippedTo: String(first[0].id), hasMore: true });
+    assert.equal(recovery.hasMore, true);
+    assert.equal((await feed(tail)).entries[0].id, String(tail[0].id));
   } finally {
     auth.exports = access;
     await close();
