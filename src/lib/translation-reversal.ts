@@ -52,8 +52,11 @@ export function correctionId(
   actorId: string,
   paths: string[],
   organizationId: string,
+  block?: string,
 ) {
-  return "correct1_" + fingerprint(saved, [before, provider, actorId, [...paths].sort(), organizationId]);
+  const identity = [before, provider, actorId, [...paths].sort(), organizationId];
+  return block ? "correct2_" + fingerprint(saved, [...identity, block])
+    : "correct1_" + fingerprint(saved, identity);
 }
 export function restorationId(saved: Version) {
   return "restore1_" + fingerprint(saved, null);
@@ -65,6 +68,14 @@ export function safeValue(original: string, value: string) {
     !suspiciousMachineText(original, value) &&
     allPlaceholderQuality(original, value) !== "mismatch"
   );
+}
+
+// Only a proven exact source match may be represented as "use local source".
+// This never makes suspect machine text replayable as a translation.
+export function sourceDisplayAllowed(original: string, value: string) {
+  return original === value && original.length <= 8000 && !!original.trim() &&
+    !/__DEEPGLOT_GLOSSARY_|__DGSEG_|[<>]/i.test(original) &&
+    allPlaceholderQuality(original, value) === "none";
 }
 
 export function replayableRestoration(row: Version & { contentRevisions: { id: string }[] }) {
@@ -79,20 +90,9 @@ export function replayableRestoration(row: Version & { contentRevisions: { id: s
   );
 }
 
-// Called with project and translation locked. Only the first, unassigned
-// machine -> manual edit can be undone. Reject normal or older history.
-export async function planReversal(
-  tx: Prisma.TransactionClient,
-  input: {
-    projectId: string;
-    translationId: string;
-    actorId: string;
-    translatedText: string;
-    reversible?: ReversibleEdit;
-    undoRevisionId?: string;
-  },
+async function checkedSegment(
+  tx: Prisma.TransactionClient, projectId: string, translationId: string, allowSource = false,
 ) {
-  const { projectId, translationId, actorId, reversible, undoRevisionId, translatedText } = input;
   const row = await tx.translation.findFirst({
     where: { projectId, id: translationId },
     include: {
@@ -110,12 +110,10 @@ export async function planReversal(
     row.project.exclusions.length ||
     row.langFrom !== "de" ||
     row.langTo !== "en" ||
-    !row.contexts.length ||
     row.contexts.length > 100 ||
-    row.translatedText === translatedText ||
     row.originalHash !== computeTranslationHash(row.originalText, row.langFrom, row.langTo) ||
-    !safeValue(row.originalText, row.translatedText) ||
-    !safeValue(row.originalText, translatedText)
+    (!safeValue(row.originalText, row.translatedText) &&
+      !(allowSource && !row.isManual && sourceDisplayAllowed(row.originalText, row.translatedText)))
   )
     return null;
   const paths = row.contexts.map((c) => c.urlPath).sort();
@@ -135,20 +133,55 @@ export async function planReversal(
     where: { projectId, langFrom: row.langFrom, langTo: row.langTo },
   });
   if (hasGlossaryProtection(buildGlossaryProtection(row.originalText, rules))) return null;
+  return { row, paths };
+}
+
+// Read-only guards may lack a path. They never qualify a write to a pathless segment.
+export async function matchesBlockControl(
+  tx: Prisma.TransactionClient, projectId: string, translationId: string, expectedPaths: string[], blockPath: string,
+) {
+  const checked = await checkedSegment(tx, projectId, translationId);
+  if (!checked) return false;
+  const { row, paths } = checked;
+  return !row.isManual && providers.includes(row.source) && !row.contentRevisions.length &&
+    usableSavedText(row) && (JSON.stringify(paths) === JSON.stringify(expectedPaths) ||
+      (!expectedPaths.length && paths.length === 1 && paths[0] === blockPath));
+}
+
+// Called with project and translation locked. Only the first, unassigned
+// machine -> manual edit can be undone. Reject normal or older history.
+export async function planReversal(
+  tx: Prisma.TransactionClient,
+  input: {
+    projectId: string;
+    translationId: string;
+    actorId: string;
+    translatedText: string;
+    reversible?: ReversibleEdit;
+    undoRevisionId?: string;
+    block?: string;
+  },
+) {
+  const { projectId, translationId, actorId, reversible, undoRevisionId, translatedText } = input;
+  const checked = await checkedSegment(tx, projectId, translationId, !!input.block && !!reversible);
+  if (!checked || !checked.paths.length) return null;
+  const { row, paths } = checked;
+  const sourceReturn = input.block && undoRevisionId && sourceDisplayAllowed(row.originalText, translatedText);
+  if (row.translatedText === translatedText || (!safeValue(row.originalText, translatedText) && !sourceReturn)) return null;
   const org = row.project.organizationId;
   if (reversible && !undoRevisionId) {
     if (
       row.isManual ||
       !providers.includes(row.source) ||
       row.contentRevisions.length ||
-      !usableSavedText(row) ||
+      (!usableSavedText(row) && !(input.block && sourceDisplayAllowed(row.originalText, row.translatedText))) ||
       reversible.originalHash !== row.originalHash ||
       JSON.stringify([...reversible.paths].sort()) !== JSON.stringify(paths)
     )
       return null;
     return {
       source: "MANUAL" as const,
-      revision: (saved: Version) => correctionId(saved, row.translatedText, row.source, actorId, paths, org),
+      revision: (saved: Version) => correctionId(saved, row.translatedText, row.source, actorId, paths, org, input.block),
     };
   }
   const [revision] = row.contentRevisions;
@@ -164,8 +197,8 @@ export async function planReversal(
   )
     return null;
   const source = providers.find(
-    (p) => correctionId(row, revision.beforeText, p, actorId, paths, org) === revision.id,
+    (p) => correctionId(row, revision.beforeText, p, actorId, paths, org, input.block) === revision.id,
   );
-  if (!source || !usableSavedText({ ...row, translatedText, source, isManual: false })) return null;
+  if (!source || (!sourceReturn && !usableSavedText({ ...row, translatedText, source, isManual: false }))) return null;
   return { source, revision: restorationId };
 }

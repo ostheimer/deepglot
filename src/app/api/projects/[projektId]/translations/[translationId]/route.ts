@@ -4,6 +4,7 @@ import { z } from "zod";
 import { translationMetadataSchema } from "@/lib/translation-metadata";
 import { updateProjectTranslationMetadata } from "@/lib/translation-metadata-workflow";
 
+import { blockPatchSchema, updateTranslationBlock } from "@/lib/translation-block";
 import { db } from "@/lib/db";
 import {
   canAccessProject,
@@ -66,6 +67,7 @@ const metadataPatchSchema = z
   .strict();
 const patchSchema = z.union([
   contentPatchSchema,
+  blockPatchSchema,
   workflowPatchSchema,
   metadataPatchSchema,
 ]);
@@ -132,6 +134,10 @@ export async function PATCH(
       projectMemberId: membership?.id ?? null,
       langCode: access.langCode ?? null,
     };
+    if ("block" in parsed.data) {
+      const changes = await updateTranslationBlock(projektId, translationId, userId, parsed.data);
+      return NextResponse.json({ changes });
+    }
     if ("metadata" in parsed.data) {
       const metadata = await updateProjectTranslationMetadata({
         projectId: projektId,

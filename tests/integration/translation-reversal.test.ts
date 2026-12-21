@@ -308,3 +308,219 @@ test(
     }
   },
 );
+
+test("manager edits and restores one checked block without splitting the delivery", options, async () => {
+  const { db, projectId, user, data, events, close } = await fixture();
+  const { createRequire } = await import("node:module");
+  const load = createRequire(import.meta.url);
+  const access = load("@/lib/project-access");
+  const auth = load.cache[load.resolve("@/lib/project-access")]!;
+  let sessionUser = user.id;
+  auth.exports = { ...access, getAuthenticatedUserId: async () => sessionUser };
+  try {
+    const { PATCH } = load("@/app/api/projects/[projektId]/translations/[translationId]/route");
+    const { NextRequest } = load("next/server");
+    const path = "/en/flowers/";
+    const source = ["Die\u00a0rote", "Blume", "steht", "neben", "dem Haus."];
+    const target = ["The\u00a0red", "flower", "stands", "next to", "the house."];
+    const before = source.map((s, i) => i === 1 ? target[i] : s);
+    const rows = await Promise.all(source.map((s, i) => db.translation.create({ data: {
+      ...data(s, before[i]), ...(i === 1 ? {} : { contexts: { create: { urlPath: path } } }),
+    } })));
+    const block = rows.map((row, i) => ({
+      translationId: row.id, originalHash: row.originalHash, expectedUpdatedAt: row.updatedAt.toISOString(),
+      expectedText: before[i], ...(i === 1 ? { control: true, paths: [] } : { translatedText: target[i] }),
+    }));
+    const send = async (items: unknown[], urlPath = path, prepare?: true, anchor = rows[0].id) =>
+      PATCH(new NextRequest("https://example.test/", {
+        method: "PATCH", body: JSON.stringify({ block: items, path: urlPath, prepare }),
+      }), { params: Promise.resolve({ projektId: projectId, translationId: anchor }) });
+    const { generateApiKey } = await import("@/lib/api-keys");
+    const { GET } = await import("@/app/api/plugin/runtime-config/route");
+    const { rawKey } = await generateApiKey({ projectId, name: "Fixture" });
+    const { domain } = await db.project.findUniqueOrThrow({ where: { id: projectId } });
+    const runtime = async (cursor = "0", proof = "", host = domain) => {
+      const query = new URLSearchParams({ cache_after: cursor, cache_values: "1",
+        cache_blocks: "1", cache_host: host, block_receipt: proof });
+      const result = await GET(new NextRequest("https://example.test/?" + query, {
+        headers: { authorization: "Bearer " + rawKey },
+      }));
+      assert.equal(result.status, 200);
+      return (await result.json()).cacheInvalidations;
+    };
+    const prepare = (items: unknown[]) => send(items, path, true);
+    const read = () => Promise.all(rows.map(({ id }) => db.translation.findUniqueOrThrow({ where: { id } })));
+    const revisions = () => db.translationContentRevision.findMany({
+      where: { translationId: { in: rows.map(r => r.id) } },
+    });
+    const adjacent = await db.translation.create({ data: data("nebenan", "nearby") });
+    assert.equal((await send(block)).status, 409, "an older client cannot receive a block");
+    await runtime("0", "", "wrong.example.test");
+    assert.equal((await prepare(block)).status, 409);
+    await runtime();
+    assert.equal((await send([...block, block[0]])).status, 400);
+    assert.equal((await send(block, "/en/other/", true)).status, 409);
+    assert.equal((await prepare(block.map((v, i) => i === 1 ? { ...v, expectedText: "changed" } : v))).status, 409);
+    assert.equal((await prepare(block.map((v, i) => i === 1 ? { ...v, paths: [path] } : v))).status, 409);
+    const member = await db.user.create({ data: { email: crypto.randomUUID() + "@example.test" } });
+    try {
+      await db.projectMember.create({ data: { projectId, userId: member.id, email: member.email!, role: "TRANSLATOR" } });
+      sessionUser = member.id;
+      assert.equal((await send(block)).status, 403);
+    } finally {
+      sessionUser = user.id;
+      await db.user.delete({ where: { id: member.id } });
+    }
+    const guarded = await db.translation.update({
+      where: { id: rows[1].id }, data: { workflowStatus: "APPROVED" },
+    });
+    assert.equal((await prepare(block.map((v, i) => i === 1 ?
+      { ...v, expectedUpdatedAt: guarded.updatedAt.toISOString() } : v))).status, 409);
+    await db.translation.update({
+      where: { id: guarded.id }, data: { workflowStatus: "MACHINE", updatedAt: rows[1].updatedAt },
+    });
+    // The last member has an unexpected second use.
+    const extra = { translationId: rows[4].id, urlPath: "/en/other/" };
+    await db.translationContext.create({ data: extra });
+    assert.equal((await prepare(block)).status, 409);
+    await db.translationContext.delete({ where: { translationId_urlPath: extra } });
+    const unsafe = "Die Blumen sind im Garten und werden dort täglich gegossen.";
+    const withheld = await db.translation.create({ data: {
+      ...data(unsafe, unsafe), contexts: { create: { urlPath: path } },
+    } });
+    assert.equal((await prepare([...block.slice(0, 4), {
+      translationId: withheld.id, expectedUpdatedAt: withheld.updatedAt.toISOString(),
+      originalHash: withheld.originalHash, expectedText: unsafe, translatedText: "__DGSEG_1__",
+    }])).status, 409);
+    assert.deepEqual(await db.translation.findUnique({ where: { id: withheld.id } }), withheld);
+    assert.deepEqual(await read(), rows);
+    assert.deepEqual(await events(), []);
+    assert.deepEqual(await revisions(), []);
+    assert.equal(await db.translationBatchLog.count({ where: { projectId } }), 0);
+    assert.equal((await prepare(block)).status, 200);
+    assert.equal((await send(block)).status, 409);
+    const prepared = (await runtime()).entries[0];
+    assert.deepEqual(prepared.block.members.map((m: { useSource?: boolean; value?: string }, i: number) =>
+      m.useSource ? source[i] : m.value), before);
+    assert.equal(prepared.block.members[1].value, "flower");
+    await runtime(prepared.id, "0".repeat(64));
+    assert.equal((await send(block)).status, 409);
+    await runtime(prepared.id, prepared.block.receipt);
+    const alternate = await generateApiKey({ projectId, name: "Other fixture" });
+    assert.equal((await send(block)).status, 409);
+    await db.apiKey.delete({ where: { id: alternate.apiKey.id } });
+    assert.equal((await prepare(block)).status, 200);
+    assert.equal((await events()).length, 1);
+    // Last item fails after preceding writes. Nothing must escape the transaction.
+    await db.translationContext.create({ data: extra });
+    assert.equal((await send(block)).status, 409);
+    assert.deepEqual(await revisions(), []);
+    assert.deepEqual(await read(), rows);
+    await db.translationContext.delete({ where: { translationId_urlPath: extra } });
+    // Two writers holding the same version, followed by a retry after a lost response.
+    const results = await Promise.all([send(block), send(block)]);
+    assert.deepEqual(results.map(r => r.status).sort(), [200, 409]);
+    assert.equal((await send(block)).status, 409);
+    const after = await read();
+    assert.deepEqual(after.map(r => r.translatedText), target);
+    assert.deepEqual(after[1], rows[1]);
+    const first = (await events()).slice(1);
+    assert.equal(first.length, 1);
+    const feed = (items: typeof first) => wordpressCacheEvents(db, projectId, items, true, true);
+    assert.deepEqual((await wordpressCacheEvents(db, projectId, first, true)).entries, []);
+    assert.deepEqual((await wordpressCacheEvents(db, projectId, first, false, true)).entries, []);
+    const middle = { translationId: rows[1].id, urlPath: path };
+    await db.translationContext.create({ data: middle });
+    const corrected = await feed(first);
+    const foreign = { ...middle, urlPath: "/en/elsewhere/" };
+    await db.translationContext.create({ data: foreign });
+    assert.deepEqual((await feed(first)).entries, []);
+    await db.translationContext.delete({ where: { translationId_urlPath: foreign } });
+    const legacy = Array.from({ length: 249 }, (_, i) => ({
+      ...first[0], id: BigInt(i + 1), urlPath: i < 7 ? "/en/other/#edit=old" + i : "/en/other/",
+      cacheKey: encodeWordpressCacheInvalidationKey("de", "en", "Other"),
+    }));
+    const preceding = await feed([...legacy, ...first.slice(0, 2)]);
+    assert.equal(preceding.hasMore, true);
+    assert.equal(preceding.entries.length, 249);
+    assert.deepEqual(corrected.entries[0].block?.members.map(m => m.value), target);
+    assert.equal(corrected.entries[0].urlPath, path);
+    await runtime(corrected.entries[0].id, corrected.entries[0].block!.receipt);
+    assert.equal(corrected.hasMore, false);
+    const history = await revisions();
+    assert.equal(history.length, 4);
+    const undo = block.map((item, i) => i === 1 ? item : ({
+      ...item, expectedUpdatedAt: after[i].updatedAt.toISOString(), translatedText: before[i],
+      expectedText: target[i], undoRevisionId: history.find(h => h.translationId === rows[i].id)!.id,
+    }));
+    assert.equal((await send(undo.slice(0, 4))).status, 409);
+    assert.equal((await send(undo.filter((_, i) => i !== 1))).status, 409);
+    assert.equal((await send(undo.map((v, i) => i === 4 ? block[4] : v))).status, 400);
+    const changedControl = await db.translation.update({
+      where: { id: rows[1].id }, data: { translatedText: "bloom" },
+    });
+    assert.equal((await send(undo)).status, 409);
+    assert.deepEqual((await feed(first)).entries, []);
+    assert.equal((await send(undo.map((v, i) => i === 1 ? {
+      ...v, expectedUpdatedAt: changedControl.updatedAt.toISOString(), expectedText: "bloom",
+    } : v))).status, 409);
+    await db.translation.update({
+      where: { id: rows[1].id }, data: { translatedText: before[1], updatedAt: rows[1].updatedAt },
+    });
+    assert.deepEqual(await read(), after);
+    // ISO representations of the very same instant must verify identically.
+    assert.equal((await send(undo.map((v, i) => i === 1 ?
+      { ...v, expectedUpdatedAt: v.expectedUpdatedAt.replace("Z", "+00:00") } : v))).status, 200);
+    assert.equal((await send(undo)).status, 409);
+    const restored = await read();
+    assert.deepEqual(restored[1], rows[1]);
+    assert.deepEqual(restored.map(r => r.translatedText), before);
+    assert.ok(restored.every(r => !r.isManual && r.source === "OPENAI" && r.workflowStatus === "MACHINE"));
+    assert.deepEqual(await db.translation.findUnique({ where: { id: adjacent.id } }), adjacent);
+    assert.equal((await revisions()).length, 8);
+    const all = await events();
+    assert.equal(all.length, 3);
+    const delayed = await feed(all);
+    const last = await feed(all.slice(2));
+    assert.equal(delayed.hasMore, true);
+    assert.equal(last.hasMore, false);
+    for (const page of [delayed, last]) {
+      assert.deepEqual(page.entries[0].block?.members.map((m, i) => m.useSource ? source[i] : m.value), before);
+    }
+    await runtime(last.entries[0].id, last.entries[0].block!.receipt);
+    const single = [{ translationId: withheld.id, expectedUpdatedAt: withheld.updatedAt.toISOString(),
+      originalHash: withheld.originalHash, expectedText: unsafe, translatedText: "The flowers are watered every day." }];
+    assert.equal((await send(single, path, true, withheld.id)).status, 200);
+    const pre = (await runtime(last.entries[0].id, last.entries[0].block!.receipt)).entries[0];
+    assert.equal(pre.block.members[0].useSource, true);
+    assert.equal(pre.block.members[0].value, undefined);
+    await runtime(pre.id, pre.block.receipt);
+    assert.equal((await send(single, path, undefined, withheld.id)).status, 200);
+    const edit = (await runtime(pre.id, pre.block.receipt)).entries[0];
+    await runtime(edit.id, edit.block.receipt);
+    const revision = await db.translationContentRevision.findFirstOrThrow({ where: { translationId: withheld.id } });
+    const edited = await db.translation.findUniqueOrThrow({ where: { id: withheld.id } });
+    assert.equal((await send([{ ...single[0], expectedUpdatedAt: edited.updatedAt.toISOString(),
+      expectedText: edited.translatedText, translatedText: unsafe, undoRevisionId: revision.id,
+    }], path, undefined, withheld.id)).status, 200);
+    const returned = (await runtime(edit.id, edit.block.receipt)).entries[0];
+    assert.equal(returned.block.members[0].useSource, true);
+    assert.ok(!JSON.stringify(returned).includes(unsafe));
+    const reviewed = await db.translation.update({
+      where: { id: rows[4].id }, data: { workflowStatus: "APPROVED" },
+    });
+    assert.equal((await feed(first)).entries.length, 1);
+    await updateProjectTranslationContent({
+      projectId, translationId: reviewed.id, actorUserId: user.id, expectedUpdatedAt: reviewed.updatedAt,
+      actor: { canManage: true, projectMemberId: null, langCode: null }, translatedText: "the building.",
+    });
+    assert.equal((await feed(first)).entries[0].block?.members[4].value, "the building.");
+    await db.translation.update({ where: { id: rows[4].id }, data: { translatedText: "x".repeat(8001) } });
+    assert.deepEqual((await feed(first)).entries, []);
+    await db.translation.delete({ where: { id: rows[1].id } });
+    assert.deepEqual((await feed(first)).entries, []);
+  } finally {
+    auth.exports = access;
+    await close();
+  }
+});

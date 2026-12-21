@@ -2,6 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { decodeWordpressCacheInvalidationKey, wordpressCacheKey } from "./url-operations";
 
 import { replayableRestoration } from "./translation-reversal";
+import { blockPage, blockPrefix } from "./wordpress-block";
 import { resolveImportEvents } from "./wordpress-import-events";
 
 type Event = { id: bigint; urlPath: string; cacheKey: string };
@@ -13,11 +14,13 @@ export async function wordpressCacheEvents(
   projectId: string,
   rows: Event[],
   withReplacements: boolean,
+  acceptsBlocks = false,
 ) {
   const page = [];
   const imports: bigint[] = [];
   const ids = new Set<string>();
   for (const row of rows.slice(0, 250)) {
+    if (row.cacheKey.startsWith(blockPrefix)) break;
     const ref = /#edit=([a-zA-Z0-9_-]+)$/.exec(row.urlPath);
     const translationId = ref && withReplacements ? ref[1] : undefined;
     if (withReplacements && !row.urlPath && decodeWordpressCacheInvalidationKey(row.cacheKey).targetLang) {
@@ -48,8 +51,15 @@ export async function wordpressCacheEvents(
   }) : [];
   const byId = new Map(current.filter(row => row.isManual || replayableRestoration(row)).map(row => [row.id, row]));
   const entries: Array<typeof page[number]["entry"] & {
+    block?: NonNullable<Awaited<ReturnType<typeof blockPage>>>["block"];
     replacement?: { sourceLang: string; value: string; paths: string[] };
   }> = [];
+  if (rows[0]?.cacheKey.startsWith(blockPrefix)) {
+    const whole = acceptsBlocks && withReplacements ? await blockPage(db, projectId, rows[0]) : null;
+    if (!whole) return { entries, hasMore: false, blocked: true };
+    entries.push(whole);
+    return { entries, hasMore: rows.length > 1 };
+  }
   let bytes = 0;
   for (const { translationId, entry } of page) {
     const legacy = imported.get(entry.id);
