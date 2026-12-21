@@ -5,6 +5,7 @@ import type {
   TranslationWorkflowStatus,
 } from "@prisma/client";
 
+import { MAX_TRANSLATION_CONTENT_LENGTH, planReversal, type ReversibleEdit } from "./translation-reversal";
 import { inspectPostgresText } from "@/lib/postgres-text";
 import { Prisma as PrismaSql } from "@prisma/client";
 import {
@@ -62,7 +63,7 @@ export class TranslationWorkflowError extends Error {
   }
 }
 
-export const MAX_TRANSLATION_CONTENT_LENGTH = 100_000;
+export { MAX_TRANSLATION_CONTENT_LENGTH };
 
 export function assertValidTranslationContent(translatedText: string) {
   const postgresTextError = inspectPostgresText(translatedText, {
@@ -527,7 +528,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
   actor,
   translatedText,
   expectedUpdatedAt,
-  actorUserId,
+  actorUserId, reversible, undoRevisionId,
 }: {
   projectId: string;
   translationId: string;
@@ -535,6 +536,8 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
   translatedText: string;
   expectedUpdatedAt: Date;
   actorUserId?: string;
+  reversible?: ReversibleEdit;
+  undoRevisionId?: string;
 }) {
   assertValidTranslationContent(translatedText);
   const { queueProjectWebhookEvent } =
@@ -597,6 +600,16 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       );
     }
 
+    const guarded = reversible !== undefined || undoRevisionId !== undefined;
+    if (guarded && (!writeActor.canManage || !actorUserId)) {
+      throw new TranslationWorkflowError("FORBIDDEN", "A current project manager is required.");
+    }
+    const plan = guarded && actorUserId ? await planReversal(tx, {
+      projectId, translationId, actorId: actorUserId, translatedText, reversible, undoRevisionId,
+    }) : null;
+    if (guarded && !plan) {
+      throw new TranslationWorkflowError("INVALID_TRANSITION", "This change cannot be reversed safely.");
+    }
     if (current.translatedText === translatedText) {
       return tx.translation.findUniqueOrThrow({
         where: { id: current.id },
@@ -612,8 +625,9 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       },
       data: {
         translatedText,
-        isManual: true,
-        source: "MANUAL",
+        isManual: !undoRevisionId,
+        source: plan?.source ?? "MANUAL",
+        ...(plan ? { updatedAt: new Date(Math.max(Date.now(), expectedUpdatedAt.getTime() + 1)) } : {}),
         ...workflowResetFieldsIfTranslatedTextChanged(current, translatedText),
       },
     });
@@ -630,6 +644,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
     });
     await tx.translationContentRevision.create({
       data: {
+        ...(plan ? { id: plan.revision(saved) } : {}),
         translationId: current.id,
         actorUserId: actorUserId ?? null,
         beforeText: current.translatedText,
@@ -652,12 +667,13 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       tx,
     );
     await recordTranslationCacheInvalidations(tx, projectId, [current], true);
+    const eventType = undoRevisionId ? "translation.updated" : "translation.manual_updated";
     await queueProjectWebhookEvent(
       {
         projectId,
-        eventType: "translation.manual_updated",
+        eventType,
         payload: {
-          type: "translation.manual_updated",
+          type: eventType,
           translationId: saved.id,
           originalText: saved.originalText,
           translatedText: saved.translatedText,
@@ -673,7 +689,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       const { appendProjectAuditEvent } = await import("@/lib/audit-events");
       await appendProjectAuditEvent(tx, { projectId, actorUserId,
         action: "translation.content_updated", category: "translation",
-        metadata: { affectedId: translationId } });
+        metadata: { affectedId: translationId, ...(plan ? { kind: undoRevisionId ? "restored" : "reversible" } : {}) } });
     }
 
     return saved;

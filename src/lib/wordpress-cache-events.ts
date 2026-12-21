@@ -1,24 +1,32 @@
 import type { Prisma } from "@prisma/client";
 import { decodeWordpressCacheInvalidationKey, wordpressCacheKey } from "./url-operations";
 
+import { replayableRestoration } from "./translation-reversal";
+import { resolveImportEvents } from "./wordpress-import-events";
+
 type Event = { id: bigint; urlPath: string; cacheKey: string };
 
 // Keep the existing wire format for older clients. Resolve references at read
 // time so replay (including undo) never restores a historical translation.
 export async function wordpressCacheEvents(
-  db: Pick<Prisma.TransactionClient, "translation">,
+  db: Pick<Prisma.TransactionClient, "translation" | "$queryRaw">,
   projectId: string,
   rows: Event[],
   withReplacements: boolean,
 ) {
   const page = [];
+  const imports: bigint[] = [];
   const ids = new Set<string>();
   for (const row of rows.slice(0, 250)) {
     const ref = /#edit=([a-zA-Z0-9_-]+)$/.exec(row.urlPath);
     const translationId = ref && withReplacements ? ref[1] : undefined;
+    if (withReplacements && !row.urlPath && decodeWordpressCacheInvalidationKey(row.cacheKey).targetLang) {
+      if (ids.size + imports.length >= 8) break;
+      imports.push(row.id);
+    }
     if (translationId) {
       // Bound the extra reads and response size even for bulk edits.
-      if (ids.size >= 8 && !ids.has(translationId)) break;
+      if (ids.size + imports.length >= 8 && !ids.has(translationId)) break;
       ids.add(translationId);
     }
     page.push({ translationId, entry: {
@@ -26,18 +34,28 @@ export async function wordpressCacheEvents(
       ...decodeWordpressCacheInvalidationKey(row.cacheKey),
     } });
   }
+  const imported = await resolveImportEvents(db, projectId, imports);
   const current = ids.size ? await db.translation.findMany({
-    where: { projectId, id: { in: [...ids] }, isManual: true },
+    where: { projectId, id: { in: [...ids] }, OR: [
+      { isManual: true }, { contentRevisions: { some: { id: { startsWith: "restore1_" } } } },
+    ] },
     select: {
       id: true, originalText: true, translatedText: true, langFrom: true, langTo: true,
+      isManual: true, source: true, projectId: true, updatedAt: true, assignedToId: true, workflowStatus: true,
+      contentRevisions: { where: { id: { startsWith: "restore1_" } }, take: 1, select: { id: true } },
       contexts: { orderBy: [{ lastSeenAt: "desc" }, { urlPath: "asc" }], take: 100, select: { urlPath: true } },
     },
   }) : [];
-  const byId = new Map(current.map(row => [row.id, row]));
-  const entries = [];
+  const byId = new Map(current.filter(row => row.isManual || replayableRestoration(row)).map(row => [row.id, row]));
+  const entries: Array<typeof page[number]["entry"] & {
+    replacement?: { sourceLang: string; value: string; paths: string[] };
+  }> = [];
   let bytes = 0;
   for (const { translationId, entry } of page) {
-    const row = translationId && byId.get(translationId);
+    const legacy = imported.get(entry.id);
+    const row = translationId ? byId.get(translationId) : legacy && {
+      ...legacy, contexts: legacy.paths.map(urlPath => ({ urlPath })),
+    };
     const resolved = row && row.langTo.toLowerCase() === entry.targetLang &&
       wordpressCacheKey(row.langFrom, row.langTo, row.originalText) === entry.cacheKey
       ? { ...entry, replacement: {
