@@ -651,7 +651,7 @@ export async function updateProjectTranslationContentInTransaction(tx: Prisma.Tr
       },
       tx,
     );
-    await recordTranslationCacheInvalidations(tx, projectId, [current]);
+    await recordTranslationCacheInvalidations(tx, projectId, [current], true);
     await queueProjectWebhookEvent(
       {
         projectId,

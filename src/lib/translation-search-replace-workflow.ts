@@ -145,7 +145,7 @@ export async function applyWorkspaceReplacement(input: {
           langFrom: row.langFrom, langTo: row.langTo, created: false,
         } }, tx);
     }
-    await recordTranslationCacheInvalidations(tx, input.projectId, planned.map(({ row }) => row));
+    await recordTranslationCacheInvalidations(tx, input.projectId, planned.map(({ row }) => row), true);
     if (planned.length > 0) await appendProjectAuditEvent(tx, { projectId: input.projectId,
       actorUserId: input.userId, action: "translation.search_replaced", category: "translation",
       metadata: { count: planned.length } });

@@ -104,6 +104,9 @@ test(
       },
     });
 
+    await db.translationContext.createMany({ data: ["/en/a/", "/en/b/"].map(urlPath => ({
+      translationId: translation.id, urlPath,
+    })) });
     const manuallyEdited = await updateProjectTranslationContent({
       projectId: project.id,
       translationId: translation.id,
@@ -120,6 +123,16 @@ test(
     assert.equal(manuallyEdited.workflowStatus, "MACHINE");
     assert.equal(await db.urlCacheInvalidation.count({ where: { projectId: project.id } }), 1,
       "manual content edit must invalidate the WordPress translation transient");
+    const { wordpressCacheEvents } = await import("@/lib/wordpress-cache-events");
+    const rows = await db.urlCacheInvalidation.findMany({ where: { projectId: project.id } });
+    assert.match(rows[0].cacheKey, /^v2:en:[a-f0-9]{40}$/, "rollback must be able to consume the same event");
+    const feed = await wordpressCacheEvents(db, project.id, rows, true);
+    assert.deepEqual(feed.entries[0], {
+      ...(await wordpressCacheEvents(db, project.id, rows, false)).entries[0],
+      replacement: { sourceLang: "de", value: manuallyEdited.translatedText, paths: ["/en/a/", "/en/b/"] },
+    });
+    assert.deepEqual((await wordpressCacheEvents(db, foreignOrganization.id, rows, true)).entries,
+      (await wordpressCacheEvents(db, project.id, rows, false)).entries);
     await testContext.test("records workspace edits for activity digests", async () => {
       assert.deepEqual(
         await db.translationBatchLog.findFirst({

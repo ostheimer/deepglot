@@ -6,6 +6,7 @@ use Deepglot\Api\Client;
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationWarmer;
 use Deepglot\Support\TranslationCache;
+use Deepglot\Support\TranslationPageCache;
 
 class SettingsSync
 {
@@ -318,10 +319,27 @@ class SettingsSync
         }
 
         if ($applied) {
-            if ($this->applyCacheInvalidations($runtimeConfig, $identity, $cacheAfter)
-                && !empty($runtimeConfig['cacheInvalidations']['hasMore'])
-                && $apiKeyOverride === null && $baseUrlOverride === null) {
-                $this->scheduleCacheInvalidationDrain($identity);
+            $batch = $runtimeConfig['cacheInvalidations'] ?? null;
+            if (!empty($batch['entries']) && function_exists('doing_action') && doing_action('plugins_loaded')) {
+                // Rocket's helpers may not exist yet. Keep the old page and value
+                // together until init, then reacquire the lock and reject stale work.
+                add_action('init', function () use ($batch, $identity, $cacheAfter) {
+                    if ($identity !== Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl())) return;
+                    $token = $this->createRuntimeRefreshLockToken();
+                    if (!$this->acquireRuntimeRefreshLock($token)) {
+                        $this->scheduleCacheInvalidationDrain($identity, 60);
+                        return;
+                    }
+                    try {
+                        $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+                        $cursor = ($record['identity'] ?? '') === $identity ? ($record['cursor'] ?? '0') : '0';
+                        if ($cursor === $cacheAfter) $this->applyAndSchedule($batch, $identity, $cacheAfter);
+                    } finally {
+                        $this->releaseRuntimeRefreshLock($token);
+                    }
+                }, 0, 0);
+            } elseif (is_array($batch)) {
+                $this->applyAndSchedule($batch, $identity, $cacheAfter);
             }
             delete_transient(self::RUNTIME_REFRESH_BACKOFF_TRANSIENT);
 
@@ -344,6 +362,15 @@ class SettingsSync
         }
 
         return $runtimeConfig;
+    }
+
+    private function applyAndSchedule(array $batch, string $identity, string $cursor): void
+    {
+        if (!$this->applyCacheInvalidations(['cacheInvalidations' => $batch], $identity, $cursor)) {
+            $this->scheduleCacheInvalidationDrain($identity, 60);
+        } elseif (!empty($batch['hasMore'])) {
+            $this->scheduleCacheInvalidationDrain($identity);
+        }
     }
 
     /** Keep follow-up SaaS requests off the visitor request that refreshed settings. */
@@ -369,8 +396,8 @@ class SettingsSync
             for ($page = 0; $page < self::MAX_BACKGROUND_INVALIDATION_PAGES; $page++) {
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-                if (!is_array($record) || ($record['identity'] ?? '') !== $identity) return;
-                $cursor = (string) ($record['cursor'] ?? '');
+                if (!is_array($record)) return;
+                $cursor = ($record['identity'] ?? '') === $identity ? (string) ($record['cursor'] ?? '') : '0';
                 if (preg_match('/^\d{1,20}$/D', $cursor) !== 1) return;
                 $runtimeConfig = $this->client->fetchRuntimeConfig();
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
@@ -398,6 +425,8 @@ class SettingsSync
             return false;
         }
         $nextCursor = $cursor;
+        $replacements = [];
+        $paths = [];
         foreach ($batch['entries'] as $entry) {
             if (!is_array($entry)) return false;
             $id = (string) ($entry['id'] ?? '');
@@ -409,16 +438,40 @@ class SettingsSync
                 || preg_match('/^[a-z]{2,3}(?:-[a-z0-9]{2,8})*$/D', $entry['targetLang']) !== 1)) {
                 return false;
             }
+            $target = $entry['targetLang'] ?? null;
+            unset($replacements[$digest]);
+            if (array_key_exists('replacement', $entry)) {
+                $data = $entry['replacement'];
+                if (!$target || !is_array($data) || !is_string($data['value'] ?? null)
+                    || !is_string($data['sourceLang'] ?? null) || !is_array($data['paths'] ?? null)
+                    || count($data['paths']) > 100) return false;
+                if ($data['sourceLang'] === $this->options->getSourceLanguage()
+                    && in_array($target, $this->options->getTargetLanguages(), true)) {
+                    $replacements[$digest] = $entry;
+                    foreach ($data['paths'] as $path) {
+                        if (is_string($path) && $path !== '') $paths[$target][] = $path;
+                    }
+                }
+            }
+            if ($target && is_string($entry['urlPath'] ?? null) && $entry['urlPath'] !== '') {
+                $paths[$target][] = $entry['urlPath'];
+            }
             $nextCursor = $id;
         }
         if ($batch['entries'] !== []) {
+            $prior = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+            $receipt = ['identity' => $identity, 'cursor' => $nextCursor];
+            if (($prior['identity'] ?? '') === $identity && isset($prior['editEpoch'])) {
+                $receipt['editEpoch'] = $prior['editEpoch'];
+            } elseif ($replacements) {
+                $receipt['editEpoch'] = $nextCursor;
+            }
             $cache = new TranslationCache();
-            if (!$cache->deleteByDigests(array_column($batch['entries'], 'cacheKey'))) return false;
-            $this->purgeMediaPageCaches();
-        }
-        if ($nextCursor !== $cursor) {
-            update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, ['identity' => $identity, 'cursor' => $nextCursor], false);
-            if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== ['identity' => $identity, 'cursor' => $nextCursor]) return false;
+            if (!$cache->applyDigests(array_column($batch['entries'], 'cacheKey'), $replacements, $receipt)) return false;
+            if ($paths && function_exists('get_site_url')
+                && !(new TranslationPageCache($this->options))->purge($paths)) return false;
+            update_option(self::CACHE_INVALIDATION_CURSOR_OPTION, $receipt, false);
+            if (get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []) !== $receipt) return false;
         }
         return true;
     }

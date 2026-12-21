@@ -11,7 +11,7 @@ import {
 import { MAX_RUNTIME_MEDIA_REPLACEMENTS } from "@/lib/media-replacements";
 import { apiProblem } from "@/lib/problem-details";
 import { buildProjectRuntimeSettings } from "@/lib/project-general-settings";
-import { decodeWordpressCacheInvalidationKey } from "@/lib/url-operations";
+import { wordpressCacheEvents } from "@/lib/wordpress-cache-events";
 import {
   PLUGIN_RATE_LIMIT_SCOPE,
   buildRateLimitHeaders,
@@ -180,13 +180,10 @@ export async function GET(request: NextRequest) {
     });
 
     return NextResponse.json({
-      cacheInvalidations: {
-        entries: cacheInvalidationRows.slice(0, 250).map((item) => ({
-          id: item.id.toString(), urlPath: item.urlPath,
-          ...decodeWordpressCacheInvalidationKey(item.cacheKey),
-        })),
-        hasMore: cacheInvalidationRows.length > 250,
-      },
+      cacheInvalidations: await wordpressCacheEvents(
+        db, apiKey.projectId, cacheInvalidationRows,
+        new URL(request.url).searchParams.get("cache_values") === "1",
+      ),
       exclusions,
       mediaReplacements,
       pageViewsEnabled:
@@ -205,7 +202,7 @@ export async function GET(request: NextRequest) {
         : { contractVersion: 1, owner: "wordpress", revision: apiKey.project.settings?.switcherRevision ?? 0 },
       urlSlugs: buildRuntimeUrlSlugs(urlSlugs),
       syncedAt: new Date().toISOString(),
-    });
+    }, { headers: { "Cache-Control": "private, no-store" } });
   } catch (error) {
     console.error("[GET /api/plugin/runtime-config] Failed:", error);
     return apiProblem({

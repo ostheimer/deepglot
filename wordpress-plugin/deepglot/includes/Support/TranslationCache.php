@@ -25,6 +25,16 @@ class TranslationCache
     private const ENVELOPE_PREFIX = 'deepglot-cache:';
     private const ENVELOPE_VERSION = 'v1';
 
+    private const CURSOR_OPTION = 'deepglot_url_cache_invalidation_cursor';
+
+    // 0.12.19 rewrites the cursor without editEpoch. After a downgrade,
+    // a subsequent upgrade must never resurrect a superseded protected value.
+    private function editSuffix(): string
+    {
+        $record = function_exists('get_option') ? get_option(self::CURSOR_OPTION, []) : [];
+        return isset($record['editEpoch']) ? '_edit_' . $record['editEpoch'] : '';
+    }
+
     private const UPGRADE_OPTION = 'deepglot_epoch_upgrade_01218';
 
     /** Only languages already in a positive epoch can have old scoped values. */
@@ -54,6 +64,14 @@ class TranslationCache
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
         [$envelopeKey, $binding, $epoch, $upgrade] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+        // A provider response already in flight cannot overwrite an accepted
+        // edit. Only a later event or a language generation change retires it.
+        $suffix = $this->editSuffix();
+        $manual = $suffix === '' ? false : get_transient($envelopeKey . $suffix);
+        if (is_string($manual)) {
+            $decoded = $this->decodeEnvelope($manual, $binding);
+            if ($decoded !== null) return $decoded;
+        }
         $value = get_transient($envelopeKey);
 
         if ($value !== false) {
@@ -100,6 +118,11 @@ class TranslationCache
         }
 
         [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+        $suffix = $this->editSuffix();
+        $manual = $suffix === '' ? false : get_transient($key . $suffix);
+        if (is_string($manual) && ($saved = $this->decodeEnvelope($manual, $binding)) !== null) {
+            return $saved === $translated;
+        }
         $envelope = $this->encodeEnvelope($translated, $binding);
 
         if (set_transient($key, $envelope, self::TTL)) {
@@ -122,6 +145,20 @@ class TranslationCache
     public function getMany(array $texts, string $sourceLang, string $targetLang): array
     {
         $hits = [];
+
+        // Avoid one extra database round trip per segment for the edit guard.
+        $suffix = $this->editSuffix();
+        if ($suffix !== '' && function_exists('wp_prime_option_caches') && !wp_using_ext_object_cache()) {
+            foreach (array_chunk($texts, 100) as $chunk) {
+                $options = [];
+                foreach ($chunk as $text) {
+                    [$key] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+                    $options[] = '_transient_' . $key . $suffix;
+                    $options[] = '_transient_timeout_' . $key . $suffix;
+                }
+                wp_prime_option_caches($options);
+            }
+        }
 
         foreach ($texts as $text) {
             $cached = $this->get($text, $sourceLang, $targetLang);
@@ -160,6 +197,14 @@ class TranslationCache
     /** Called under the runtime refresh lock, once per validated feed page. */
     public function deleteByDigests(array $digests): bool
     {
+        return $this->applyDigests($digests, [], get_option(self::CURSOR_OPTION, []));
+    }
+
+    /** Replace in place before retiring legacy fallbacks. Never delete a live replacement. */
+    public function applyDigests(array $digests, array $replacements, array $receipt): bool
+    {
+        $suffix = isset($receipt['editEpoch']) ? '_edit_' . $receipt['editEpoch'] : '';
+        if ($replacements && $suffix === '') return false;
         foreach ($digests as $digest) {
             if (!is_string($digest) || preg_match('/^[a-f0-9]{40}$/D', $digest) !== 1) return false;
         }
@@ -172,6 +217,27 @@ class TranslationCache
             self::beginEpochUpgrade();
             $state = get_option(self::UPGRADE_OPTION, false);
             if ($state === false) return false;
+        }
+        $keep = [];
+        foreach ($replacements as $digest => $entry) {
+            $value = $entry['replacement']['value'];
+            if ($this->isBlank($value)) return false;
+            [$key, $binding] = $this->digestKeys($digest, $entry['targetLang']);
+            $envelope = $this->encodeEnvelope($value, $binding);
+            // The base key also keeps a downgraded plugin warm. Write it first
+            // so that it cannot outlive the protected value in normal operation.
+            foreach ([$key, $key . $suffix] as $slot) {
+                $previous = get_transient($slot);
+                if ($previous !== $envelope) {
+                    set_transient($slot, $envelope, self::TTL);
+                    $stored = get_transient($slot);
+                    if ($stored !== $envelope) {
+                        if ($previous !== false && $stored !== $previous) set_transient($slot, $previous, self::TTL);
+                        return false;
+                    }
+                }
+                $keep[$slot] = true;
+            }
         }
         if (($state['until'] ?? 0) > time()) {
             $buckets = [];
@@ -188,11 +254,15 @@ class TranslationCache
         foreach (array_unique($digests) as $digest) {
             $base = self::ENVELOPE_KEY_PREFIX . $digest;
             $keys = [$base . self::EPOCH_SUFFIX, self::LEGACY_PREFIX . $digest];
+            if ($suffix !== '') {
+                $keys[] = $base . $suffix;
+                $keys[] = $base . self::EPOCH_SUFFIX . $suffix;
+            }
             // During migration the base key for literal "text|2" may be
             // the old translation of "text" at epoch 2. Only block its digest.
             if (($state['until'] ?? 0) <= time()) $keys[] = $base;
             foreach ($keys as $key) {
-                if (get_transient($key) === false) continue;
+                if (isset($keep[$key]) || get_transient($key) === false) continue;
                 delete_transient($key);
                 if (get_transient($key) !== false) return false;
             }
@@ -234,8 +304,13 @@ class TranslationCache
      */
     private function envelopeKeys(string $text, string $sourceLang, string $targetLang): array
     {
+        return $this->digestKeys(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang);
+    }
+
+    private function digestKeys(string $digest, string $targetLang): array
+    {
         $epoch = $this->languageEpoch($targetLang);
-        $key = self::ENVELOPE_KEY_PREFIX . sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        $key = self::ENVELOPE_KEY_PREFIX . $digest;
         $upgrade = function_exists('get_option') ? (array) get_option(self::UPGRADE_OPTION, []) : [];
         if ($epoch === 0 && !$upgrade) return [$key, $key, 0, []];
 

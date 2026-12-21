@@ -1,6 +1,18 @@
 # Deepglot WordPress Plugin
 
-This directory contains the Deepglot WordPress plugin (**v0.12.19**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+This directory contains the Deepglot WordPress plugin (**v0.12.20**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+
+v0.12.20 applies manual corrections and undo before expiring known pages. Upgrade the service first. Older clients receive digest-only events and retain their previous purge behavior. The installer remains pinned to the last verified public download until both packages have been checked.
+
+### Manual corrections and page caches
+
+New clients request the current saved manual value with the authenticated runtime feed. The event stores a reference and digest, not a copy of the text. A response resolves at most eight distinct edited rows and includes up to 100 recently observed paths per row plus the original path hint. Edits are verified against the project, language pair and digest. A retry resolves the current value again, including after an undo. No provider or billing path is involved. Deleted records and older digest-only events retain transient invalidation without a global page purge.
+
+The plugin writes the replacement in place and verifies the exact cache envelope before removing public page variants. Early updates wait for WordPress initialization. Failed writes and file removals leave the cursor available for retry. Keep WP-Cron enabled. The existing no-cache protection still applies to incomplete renders. Full media or language changes keep their separate site-wide behavior.
+
+Locations are observations, never a complete inventory. The plugin maps safe paths through local language and slug routing, targets only the exact public WP Rocket HTML and compressed variants, and emits URL purges for W3 Total Cache and LiteSpeed. It does not recursively remove directories. Unobserved or excess locations, user-specific caches, query variants, unsupported page caches and external CDNs can retain an earlier complete page until their normal expiry. Use finite cache lifetimes or explicitly refresh the affected URLs there. A fresh render can use the updated translation even without a recorded path.
+
+### Earlier versions
 
 v0.12.19 defers early WP Rocket purges until WordPress initialization to prevent HTTP 500 errors during settings refresh. The plugin preserves paragraphs inside headings and the original spacing around translated text. For new machine translations, the hosted service checks for unexpected writing systems and can retry one affected segment once within existing limits. If the check still fails, the service keeps existing translations and does not charge for retained text. v0.12.18 keeps incomplete responses out of compatible page caches and limits individual translation invalidations to the edited text and language. The upgrade retains existing translations for paused languages until their cache entries expire. v0.12.17 stops redirecting a translated URL to itself when the request and the canonical URL differ only in the letter case of percent-encoded characters. v0.12.16 corrects doubled language-prefix redirects so the canonical single-prefix destination survives WordPress URL sanitization. It also applies translation-cache invalidations from XLIFF imports per target language and purges known page caches in bounded background work. v0.12.15 adds bounded, asynchronous source-page observation for the workspace's presence filter. v0.12.14 added bounded URL-sync result reporting and a digest-only translation-cache invalidation feed for confirmed manager URL actions. The WordPress.org package and GitHub release are verified at v0.12.19; customer installations do not update automatically. The dashboard installer is pinned to this verified public package.
 
@@ -365,8 +377,8 @@ a SHA-256 sidecar next to the ZIP:
 wordpress-plugin/build-zip.sh "$(git rev-parse --verify HEAD)" wordpress-plugin/dist
 ```
 
-For the v0.12.19 package this creates `deepglot-0.12.19.zip` and
-`deepglot-0.12.19.zip.sha256`. Build the same commit into two empty output
+For the v0.12.20 package this creates `deepglot-0.12.20.zip` and
+`deepglot-0.12.20.zip.sha256`. Build the same commit into two empty output
 directories and compare the ZIP hashes when validating a release candidate.
 The `WordPress plugin release` GitHub Actions workflow performs this check on
 `wp-plugin-v*` tags, verifies the tag against the plugin header and stable tag,
