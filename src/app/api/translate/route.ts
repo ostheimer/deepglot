@@ -27,8 +27,8 @@ import { appendProjectAuditEvent } from "@/lib/audit-events";
 import {
   buildGlossaryProtection,
   hasGlossaryProtection,
-  restoreGlossaryTerms,
 } from "@/lib/glossary";
+import { germanToEnglish, prepareTranslationBatch, usableSavedText } from "@/lib/translation-pairing";
 import {
   getUsageMonthKey,
   incrementUsageRecord,
@@ -371,9 +371,9 @@ export async function executeAuthenticatedTranslateRequest(
       hash: string;
       wordCount: number;
       protection: ReturnType<typeof buildGlossaryProtection>;
-      protectedText: string;
     }> = [];
 
+    let withheldMachineHit = false;
     let totalWords = 0;
     let cachedWords = 0;
     let manualWords = 0;
@@ -397,6 +397,12 @@ export async function executeAuthenticatedTranslateRequest(
 
       const hash = hashes[index];
       const cached = cachedByHash.get(hash);
+      // Withhold suspect machine hits without turning a read into paid work.
+      if (cached && !forceRetranslate?.hashes.has(hash) && !usableSavedText(cached)) {
+        withheldMachineHit = true;
+        translatedTexts[index] = text;
+        continue;
+      }
       const glossaryInvalidatesCache =
         cached &&
         !cached.isManual &&
@@ -426,6 +432,11 @@ export async function executeAuthenticatedTranslateRequest(
         ? fallbackLocales.map((locale) => fallbackByHash.get(computeTranslationHash(text, l_from, locale))).find(Boolean)
         : undefined;
       if (parentTranslation) {
+        if (!usableSavedText(parentTranslation)) {
+          withheldMachineHit = true;
+          translatedTexts[index] = text;
+          continue;
+        }
         translatedTexts[index] = parentTranslation.translatedText;
         cachedWords += wordCount;
         continue;
@@ -436,9 +447,6 @@ export async function executeAuthenticatedTranslateRequest(
         hash,
         wordCount,
         protection,
-        protectedText: hasGlossaryProtection(protection)
-          ? protection.protectedText
-          : text,
       });
     }
 
@@ -746,8 +754,11 @@ export async function executeAuthenticatedTranslateRequest(
         glossaryRules,
         examples: approvedExamples,
       });
+      const batch = prepareTranslationBatch(
+        pendingTranslations, texts, germanToEnglish(l_from, l_to), providerName === "mock",
+      );
       const dispatchInput = {
-        texts: pendingTranslations.map((item) => item.protectedText),
+        texts: batch.texts,
         sourceLang: l_from, targetLang: l_to,
         ...(projectContext ? { projectContext } : {}),
       };
@@ -827,6 +838,16 @@ export async function executeAuthenticatedTranslateRequest(
           if (!providerStarted) await refundBeforeProvider();
           throw error;
         });
+
+      const restored = batch.restore(results);
+      if (!restored) {
+        return apiProblem({
+          status: 422, title: "Translation rejected",
+          detail: "No translations were saved or words billed. Provider costs may apply.",
+          code: forceRetranslate ? "unusable_retranslation" : "unverified_translation_pair",
+          instance: "/api/translate",
+        });
+      }
 
       const enabledTranslationWebhookEvents = await db.webhookEndpoint.findMany(
         {
@@ -945,9 +966,7 @@ export async function executeAuthenticatedTranslateRequest(
                 translatedTexts[item.index] = current.translatedText;
                 continue;
               }
-              const translated = results[resultIndex].originalFallback
-                ? texts[item.index]
-                : restoreGlossaryTerms(results[resultIndex].text, item.protection);
+              const translated = restored[resultIndex];
 
               assertPostgresTextFields(
                 {
@@ -1280,7 +1299,7 @@ export async function executeAuthenticatedTranslateRequest(
       request_url,
       title,
       bot,
-      cache_only: !canCreateFreshTranslations,
+      cache_only: !canCreateFreshTranslations || withheldMachineHit,
       from_words: texts,
       to_words: translatedTexts,
     });
