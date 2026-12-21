@@ -76,7 +76,9 @@ final class TranslationPageCache
             if (!preg_match('/^index(?:-[^\/]*)?\.html(?:_gzip)?$/D', $name)) continue;
             $file = $directory . '/' . $name;
             if (is_link($file) || !is_file($file)) continue;
-            if (!wp_delete_file_from_directory($file, $directory) && file_exists($file)) return false;
+            wp_delete_file_from_directory($file, $directory);
+            clearstatcache(true, $file);
+            if (file_exists($file)) return false;
         }
         return true;
     }

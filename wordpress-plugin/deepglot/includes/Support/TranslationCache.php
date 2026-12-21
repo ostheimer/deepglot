@@ -134,6 +134,19 @@ class TranslationCache
     {
         $hits = [];
 
+        // Avoid one extra database round trip per segment for the edit guard.
+        if (function_exists('wp_prime_option_caches') && !wp_using_ext_object_cache()) {
+            foreach (array_chunk($texts, 100) as $chunk) {
+                $options = [];
+                foreach ($chunk as $text) {
+                    [$key] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+                    $options[] = '_transient_' . $key . '_edit';
+                    $options[] = '_transient_timeout_' . $key . '_edit';
+                }
+                wp_prime_option_caches($options);
+            }
+        }
+
         foreach ($texts as $text) {
             $cached = $this->get($text, $sourceLang, $targetLang);
 

@@ -26,7 +26,7 @@ function do_action($hook, $url = null) {
 }
 function rocket_clean_domain() { throw new RuntimeException('Unexpected domain purge.'); }
 function wp_delete_file_from_directory($file, $dir) {
-    return empty($GLOBALS['failDelete']) && dirname($file) === $dir && unlink($file);
+    return !empty($GLOBALS['failDelete']) || (dirname($file) === $dir && unlink($file));
 }
 function checkPage($ok, $message) { if (!$ok) throw new RuntimeException($message); }
 
@@ -88,6 +88,10 @@ try {
         && $cache->get('Sample', 'de', 'fr') === 'Après', 'Mapped domain not updated.');
     checkPage(!$run(4, 'en', ' ', ['/en/']) && get_option($cursor)['cursor'] === '3',
         'Invalid values must remain retryable.');
+    $options[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
+    checkPage($cache->get('Sample', 'de', 'en') === null, 'A language change must retire protected edits.');
+    checkPage($cache->deleteByDigest(sha1('de|fr|Sample')) && $cache->get('Sample', 'de', 'fr') === null,
+        'A later explicit deletion must retire the manual value too.');
 } finally {
     foreach ($files as $file) {
         if (is_file($file)) unlink($file);
