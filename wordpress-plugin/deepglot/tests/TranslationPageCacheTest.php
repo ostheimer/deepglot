@@ -15,6 +15,7 @@ function get_option($key, $default = false) { return $GLOBALS['options'][$key] ?
 function update_option($key, $value, $autoload = false) { $GLOBALS['options'][$key] = $value; return true; }
 function get_transient($key) { return $GLOBALS['cacheValues'][$key] ?? false; }
 function set_transient($key, $value, $ttl) {
+    if ($key === ($GLOBALS['failSlot'] ?? null)) return false;
     if (empty($GLOBALS['failWrite'])) $GLOBALS['cacheValues'][$key] = $value;
     return true;
 }
@@ -99,6 +100,28 @@ try {
     checkPage($cache->get('Sample', 'de', 'en') === null, 'A language change must retire protected edits.');
     checkPage($cache->deleteByDigest(sha1('de|fr|Sample')) && $cache->get('Sample', 'de', 'fr') === null,
         'A later explicit deletion must retire the manual value too.');
+    foreach ([0, 2] as $epoch) foreach ([false, true] as $existingEpoch) {
+        $GLOBALS['cacheValues'] = [];
+        $options = [TranslationCache::LANGUAGE_EPOCHS_OPTION => ['en' => $epoch],
+            $cursor => ['cursor' => '8', 'identity' => 'fixture'] + ($existingEpoch ? ['editEpoch' => '5'] : [])];
+        $base = 'dgv1_' . sha1('de|en|Sample') . ($epoch ? '_e' : '');
+        $guard = $base . '_edit_' . ($existingEpoch ? '5' : '9');
+        $cache->set('Sample', 'de', 'en', 'Machine');
+        $urls = [];
+        foreach ([$guard, $base] as $failSlot) {
+            checkPage(!$run(9, 'en', 'Current', ['/en/']) && $options[$cursor]['cursor'] === '8' && !$urls
+                && $cache->get('Sample', 'de', 'en') === 'Machine', 'Failed first protected edit leaked the new value.');
+        }
+        unset($failSlot);
+        checkPage($run(9, 'en', 'Current', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Current'
+            && $options[$cursor]['cursor'] === '9' && count($urls) === 1, 'First edit retry failed.');
+        $failSlot = $guard;
+        checkPage(!$run(10, 'en', 'Later', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Current'
+            && $options[$cursor]['cursor'] === '9' && count($urls) === 1, 'Failed subsequent edit leaked.');
+        unset($failSlot);
+        checkPage($run(10, 'en', 'Later', ['/en/']) && $cache->get('Sample', 'de', 'en') === 'Later',
+            'Subsequent retry failed.');
+    }
 } finally {
     foreach ($files as $file) {
         if (is_file($file)) unlink($file);

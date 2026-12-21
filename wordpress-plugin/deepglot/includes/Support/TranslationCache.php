@@ -256,9 +256,24 @@ class TranslationCache
             if ($this->isBlank($value)) return false;
             [$key, $binding] = $this->digestKeys($digest, $entry['targetLang']);
             $envelope = $this->encodeEnvelope($value, $binding);
-            // The base key also keeps a downgraded plugin warm. Write it first
-            // so that it cannot outlive the protected value in normal operation.
-            foreach ([$key, $key . $suffix] as $slot) {
+            $guard = $key . $suffix;
+            $active = $this->editSuffix() === $suffix;
+            $protected = get_transient($guard);
+            if ($active && (!is_string($protected) || $this->decodeEnvelope($protected, $binding) === null)) {
+                // A first edit in an existing edit generation used to leak
+                // through the base key if storing the protected value failed.
+                // Pin only a verified hit from the same language generation.
+                $base = get_transient($key);
+                if (is_string($base) && $this->decodeEnvelope($base, $binding) !== null) {
+                    set_transient($guard, $base, self::TTL);
+                    if (get_transient($guard) !== $base) return false;
+                } else {
+                    $active = false;
+                }
+            }
+            // With a readable guard, publish it last. Otherwise stage the
+            // guard before touching the only visible fallback.
+            foreach ($active ? [$key, $guard] : [$guard, $key] as $slot) {
                 $previous = get_transient($slot);
                 if ($previous !== $envelope) {
                     set_transient($slot, $envelope, self::TTL);
