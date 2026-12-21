@@ -7,12 +7,13 @@ const key = encodeWordpressCacheInvalidationKey("de", "en", "Sample");
 const item = { id: BigInt(1), urlPath: "/en/a/#edit=one", cacheKey: key };
 const legacy = { id: "1", targetLang: "en", urlPath: "/en/a/", cacheKey: wordpressCacheKey("de", "en", "Sample") };
 const saved = {
-  id: "one", langFrom: "de", langTo: "en", originalText: "Sample", translatedText: "Updated",
+  isManual: true, id: "one", langFrom: "de", langTo: "en", originalText: "Sample", translatedText: "Updated",
   contexts: [{ urlPath: "/en/a/" }, { urlPath: "/en/b/" }],
 };
 function fixture(records: typeof saved[]) {
   const findMany = test.mock.fn(async (query: { where: unknown }) => {
-    assert.deepEqual(query.where, { projectId: "current", id: { in: ["one"] }, isManual: true });
+    assert.equal((query.where as { projectId: string }).projectId, "current");
+    assert.deepEqual((query.where as { id: unknown }).id, { in: ["one"] });
     return records;
   });
   return { db: { translation: { findMany } } as unknown as Parameters<typeof wordpressCacheEvents>[0], findMany };

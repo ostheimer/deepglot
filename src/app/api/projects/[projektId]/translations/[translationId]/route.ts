@@ -49,8 +49,14 @@ const contentPatchSchema = z
         "Translation text is required.",
       ),
     expectedUpdatedAt: z.string().datetime({ offset: true }),
+    reversible: z.object({
+      originalHash: z.string().regex(/^[a-f0-9]{32}$/),
+      paths: z.array(z.string().min(1).max(2048)).min(1).max(100),
+    }).strict().optional(),
+    undoRevisionId: z.string().regex(/^correct1_[a-f0-9]{64}$/).optional(),
   })
-  .strict();
+  .strict()
+  .refine(value => !(value.reversible && value.undoRevisionId));
 
 const metadataPatchSchema = z
   .object({
@@ -144,6 +150,8 @@ export async function PATCH(
             translationId,
             actor,
             translatedText: parsed.data.translatedText,
+            reversible: parsed.data.reversible,
+            undoRevisionId: parsed.data.undoRevisionId,
             actorUserId: userId,
             expectedUpdatedAt: new Date(parsed.data.expectedUpdatedAt),
           })
