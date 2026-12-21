@@ -114,6 +114,8 @@ export async function updateTranslationBlock(
     if (input.prepare && previous?.stage === "prepare" && previous.intent === intent) return [];
     if (!await publishBlock(tx, projectId, cacheKey, {
       stage: input.prepare ? "prepare" : undo ? "restore" : "edit",
+      client: client.identity, site: client.site,
+      writes: block.flatMap(item => "control" in item ? [] : [item.translationId]),
       pathless: block.flatMap(item => "control" in item && !item.paths.length ? [item.translationId] : []),
       path, ids: block.map(item => item.translationId), intent,
     })) conflict();

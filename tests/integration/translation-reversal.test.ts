@@ -337,7 +337,7 @@ test("manager edits and restores one checked block without splitting the deliver
       }), { params: Promise.resolve({ projektId: projectId, translationId: anchor }) });
     const { generateApiKey } = await import("@/lib/api-keys");
     const { GET } = await import("@/app/api/plugin/runtime-config/route");
-    const { rawKey } = await generateApiKey({ projectId, name: "Fixture" });
+    const { rawKey, apiKey } = await generateApiKey({ projectId, name: "Fixture" });
     const { domain } = await db.project.findUniqueOrThrow({ where: { id: projectId } });
     const runtime = async (cursor = "0", proof = "", host = domain) => {
       const query = new URLSearchParams({ cache_after: cursor, cache_values: "1",
@@ -408,8 +408,15 @@ test("manager edits and restores one checked block without splitting the deliver
     await runtime(prepared.id, prepared.block.receipt);
     const alternate = await generateApiKey({ projectId, name: "Other fixture" });
     assert.equal((await send(block)).status, 409);
+    assert.deepEqual((await runtime()).entries, []);
     await db.apiKey.delete({ where: { id: alternate.apiKey.id } });
+    const newSite = { runtimeSyncSiteHost: domain + "/other", runtimeSyncApiKeyId: apiKey.id };
+    await db.projectSettings.create({ data: { projectId, ...newSite } });
+    assert.deepEqual((await runtime("0", "", newSite.runtimeSyncSiteHost)).entries, []);
+    await db.projectSettings.delete({ where: { projectId } });
+    await runtime(prepared.id, prepared.block.receipt);
     assert.equal((await prepare(block)).status, 200);
+    assert.equal((await prepare(block.slice(0, 3))).status, 409);
     assert.equal((await events()).length, 1);
     // Last item fails after preceding writes. Nothing must escape the transaction.
     await db.translationContext.create({ data: extra });
@@ -426,9 +433,11 @@ test("manager edits and restores one checked block without splitting the deliver
     assert.deepEqual(after[1], rows[1]);
     const first = (await events()).slice(1);
     assert.equal(first.length, 1);
-    const feed = (items: typeof first) => wordpressCacheEvents(db, projectId, items, true, true);
+    const { digest } = await import("@/lib/wordpress-block");
+    const client = { identity: digest([projectId, apiKey.id, domain]), site: digest([projectId, domain]), synced: false };
+    const feed = (items: typeof first) => wordpressCacheEvents(db, projectId, items, true, client);
     assert.deepEqual((await wordpressCacheEvents(db, projectId, first, true)).entries, []);
-    assert.deepEqual((await wordpressCacheEvents(db, projectId, first, false, true)).entries, []);
+    assert.deepEqual((await wordpressCacheEvents(db, projectId, first, false, client)).entries, []);
     const middle = { translationId: rows[1].id, urlPath: path };
     await db.translationContext.create({ data: middle });
     const corrected = await feed(first);

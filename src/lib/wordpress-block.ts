@@ -29,8 +29,9 @@ function clientSite(project: Site, keyId: string) {
 
 // An authenticated, expiring receipt for the last applied page. A version
 // string alone is not an acknowledgement of a successful cache write.
+export type BlockClient = { identity: string; site: string; synced: boolean };
 export async function acknowledgePage(
-  db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord">,
+  db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord" | "apiKey">,
   key: { id: string; projectId: string; project: Site },
   query: URLSearchParams, cursor: bigint,
 ) {
@@ -39,9 +40,11 @@ export async function acknowledgePage(
   const proof = query.get("block_receipt") ?? "";
   const capable = !!host && query.has("cache_after") && query.get("cache_values") === "1" && query.get("cache_blocks") === "1" &&
     canonicalSiteIdentity(query.get("cache_host")) === host && /^(?:[a-f0-9]{64})?$/.test(proof);
-  if (!capable) {
+  if (!capable || (!key.project.settings?.runtimeSyncApiKeyId && await db.apiKey.count({
+    where: { projectId: key.projectId, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
+  }) !== 1)) {
     await db.apiIdempotencyRecord.deleteMany({ where: identity });
-    return false;
+    return null;
   }
   const until = new Date(Date.now() + 30 * 60_000);
   const fields = {
@@ -51,7 +54,10 @@ export async function acknowledgePage(
   await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
   });
-  return true;
+  return {
+    identity: digest([key.projectId, key.id, host]), site: digest([key.projectId, host]),
+    synced: key.project.settings?.runtimeSyncApiKeyId === key.id && !!key.project.settings.runtimeSyncSiteHost,
+  };
 }
 
 export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: string) {
@@ -75,7 +81,7 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
   if (keys.length !== 1 || !receipt || receipt.expiresAt <= new Date()) return null;
   const site = clientSite(project, keys[0].id);
   if (!site || receipt.requestHash !== digest([keys[0].id, site, String(head?.id ?? 0), proof])) return null;
-  return { head, identity: digest([projectId, keys[0].id, site]) };
+  return { head, identity: digest([projectId, keys[0].id, site]), site: digest([projectId, site]) };
 }
 
 const manifest = z.object({
@@ -83,6 +89,9 @@ const manifest = z.object({
   path: z.string().max(2048),
   ids: z.array(z.string().max(128)).min(1).max(16),
   versions: z.array(z.string().length(64)).min(1).max(16),
+  client: z.string().length(64),
+  site: z.string().length(64),
+  writes: z.array(z.string()).min(1).max(8),
   pathless: z.array(z.string()).max(15),
   intent: z.string().length(64),
 });
@@ -111,7 +120,7 @@ async function snapshot(
       assignedToId: true, langFrom: true, langTo: true,
       contexts: { take: 2, orderBy: { urlPath: "asc" }, select: { urlPath: true } },
       contentRevisions: { orderBy: [{ createdAt: "desc" }, { id: "desc" }], take: 1,
-        select: { afterText: true, actorUserId: true } },
+        select: { id: true, afterText: true, actorUserId: true } },
     },
   });
   if (rows.length !== ids.length) return null;
@@ -129,7 +138,7 @@ async function snapshot(
     const [revision] = row.contentRevisions;
     if (plan.versions && version !== plan.versions[index] && !(
       row.isManual && row.source === "MANUAL" && revision?.actorUserId &&
-      revision.afterText === row.translatedText
+      !revision.id.startsWith("correct2_") && revision.afterText === row.translatedText
     )) return null;
     versions.push(version);
     const cacheKey = wordpressCacheKey("de", "en", row.originalText);
@@ -148,6 +157,19 @@ export async function publishBlock(
   tx: Prisma.TransactionClient, projectId: string, cacheKey: string,
   plan: Omit<z.infer<typeof manifest>, "versions">,
 ) {
+  // Under the project lock, reserve each changed member for one group.
+  // Two groups may share an unchanged control, never a write.
+  if (plan.stage === "prepare") {
+    const overlap = await tx.$queryRaw<{ id: bigint }[]>`
+      SELECT id FROM "UrlCacheInvalidation"
+      WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
+        AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
+          ("urlPath"::jsonb->'ids') ?| ${plan.writes}::text[] OR
+          ("urlPath"::jsonb->'writes') ?| ${plan.ids}::text[]
+        ELSE false END LIMIT 1
+    `;
+    if (overlap.length) return false;
+  }
   const current = await snapshot(tx, projectId, plan);
   if (!current) return false;
   const urlPath = JSON.stringify({ ...plan, versions: current.versions });
@@ -155,14 +177,16 @@ export async function publishBlock(
   return true;
 }
 
-export async function blockPage(db: Reader, projectId: string, event: Event) {
+export async function blockPage(db: Reader, projectId: string, event: Event, client: BlockClient) {
   const [latest] = await db.$queryRaw<Event[]>`
     SELECT id, "cacheKey", "urlPath" FROM "UrlCacheInvalidation"
     WHERE "projectId" = ${projectId} AND "cacheKey" = ${event.cacheKey}
     ORDER BY id DESC LIMIT 1
   `;
   const plan = latest && readManifest(latest);
-  if (!plan) return null;
+  // Key rotation permits replay only after a recorded sync from the same
+  // installation. A different installation cannot consume the old block.
+  if (!plan || plan.site !== client.site || (plan.client !== client.identity && !client.synced)) return null;
   const current = await snapshot(db, projectId, plan);
   if (!current) return null;
   return {

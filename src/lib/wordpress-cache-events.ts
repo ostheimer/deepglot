@@ -2,7 +2,7 @@ import type { Prisma } from "@prisma/client";
 import { decodeWordpressCacheInvalidationKey, wordpressCacheKey } from "./url-operations";
 
 import { replayableRestoration } from "./translation-reversal";
-import { blockPage, blockPrefix } from "./wordpress-block";
+import { blockPage, blockPrefix, type BlockClient } from "./wordpress-block";
 import { resolveImportEvents } from "./wordpress-import-events";
 
 type Event = { id: bigint; urlPath: string; cacheKey: string };
@@ -14,7 +14,7 @@ export async function wordpressCacheEvents(
   projectId: string,
   rows: Event[],
   withReplacements: boolean,
-  acceptsBlocks = false,
+  client?: BlockClient | null,
 ) {
   const page = [];
   const imports: bigint[] = [];
@@ -55,7 +55,7 @@ export async function wordpressCacheEvents(
     replacement?: { sourceLang: string; value: string; paths: string[] };
   }> = [];
   if (rows[0]?.cacheKey.startsWith(blockPrefix)) {
-    const whole = acceptsBlocks && withReplacements ? await blockPage(db, projectId, rows[0]) : null;
+    const whole = client && withReplacements ? await blockPage(db, projectId, rows[0], client) : null;
     if (!whole) return { entries, hasMore: false, blocked: true };
     entries.push(whole);
     return { entries, hasMore: rows.length > 1 };
