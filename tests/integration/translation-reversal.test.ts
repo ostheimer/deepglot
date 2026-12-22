@@ -562,6 +562,8 @@ test("manager edits and restores one checked block without splitting the deliver
     await db.translation.delete({ where: { id: rows[1].id } });
     const unrelated = (await events()).slice(-1);
     assert.deepEqual(await feed([...first, ...unrelated]), blockedPage);
+    await db.projectLanguage.update({ where: { id: en.id }, data: { isActive: false } });
+    assert.deepEqual(await readRetired(prepared.id), blockedPage, "a pause alone cannot prove a partial deletion");
     await db.$transaction(tx => recordTranslationCacheInvalidations(tx, projectId, [rows[1]]));
     const tail = (await events()).slice(-1);
     const recovery = await feed([...first, ...tail]);
@@ -578,6 +580,9 @@ test("manager edits and restores one checked block without splitting the deliver
     await db.projectLanguage.create({ data: { projectId, langCode: "fr" } });
     await db.$transaction(tx => recordTranslationCacheInvalidations(tx, projectId, [french]));
     const following = (await events()).slice(-1);
+    assert.deepEqual(await readRetired(prepared.id), recovery, "a proven deletion may advance while paused");
+    assert.equal((await readRetired(String(tail[0].id))).entries[0].targetLang, "fr");
+    await db.projectLanguage.update({ where: { id: en.id }, data: { isActive: true } });
     await db.translation.delete({ where: { id: withheld.id } });
     assert.deepEqual(await feed([...orphan, ...following]), blockedPage);
     await db.projectLanguage.deleteMany({ where: { projectId, langCode: "en" } });

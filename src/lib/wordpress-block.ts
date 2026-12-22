@@ -234,7 +234,7 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
   if (current && client.pausedGeneration) return { pausedGeneration: client.pausedGeneration };
   if (!current) {
     if (await removedGeneration(db, projectId, latest, plan.ids)) return "retired" as const;
-    if (client.retireOnly) return null;
+    if (client.retireOnly && !client.pausedGeneration) return null;
     // A changed context, failed proof or oversized value is not a deletion.
     // Only retire a group when an absent member has a subsequent explicit
     // invalidation for its own digest in this project.
