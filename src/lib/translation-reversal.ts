@@ -90,18 +90,18 @@ export function replayableRestoration(row: Version & { contentRevisions: { id: s
   );
 }
 
-async function checkedSegment(
-  tx: Prisma.TransactionClient, projectId: string, translationId: string, allowSource = false, control = false,
+export const reversalInclude = {
+  metadata: { select: { translationId: true } },
+  contexts: { take: 101, select: { urlPath: true } },
+  contentRevisions: { take: 2 },
+  project: { select: { organizationId: true, exclusions: { take: 1, select: { id: true } } } },
+} as const;
+type ReversalRow = Prisma.TranslationGetPayload<{ include: typeof reversalInclude }>;
+
+export function checkReversalRow(
+  row: ReversalRow | null, rules: Parameters<typeof buildGlossaryProtection>[1],
+  allowSource = false, control = false,
 ) {
-  const row = await tx.translation.findFirst({
-    where: { projectId, id: translationId },
-    include: {
-      metadata: { select: { translationId: true } },
-      contexts: { take: 101, select: { urlPath: true } },
-      contentRevisions: { take: 2 },
-      project: { select: { organizationId: true, exclusions: { take: 1, select: { id: true } } } },
-    },
-  });
   if (
     !row ||
     row.assignedToId ||
@@ -127,13 +127,22 @@ async function checkedSegment(
     )
   )
     return null;
-  if (await tx.professionalTranslationOrderItem.findFirst({ where: { translationId }, select: { id: true } }))
+  if (hasGlossaryProtection(buildGlossaryProtection(row.originalText, rules))) return null;
+  return { row, paths };
+}
+
+async function checkedSegment(
+  tx: Prisma.TransactionClient, projectId: string, translationId: string, allowSource = false, control = false,
+) {
+  const row = await tx.translation.findFirst({
+    where: { projectId, id: translationId }, include: reversalInclude,
+  });
+  if (!row || await tx.professionalTranslationOrderItem.findFirst({ where: { translationId }, select: { id: true } }))
     return null;
   const rules = await tx.glossaryRule.findMany({
     where: { projectId, langFrom: row.langFrom, langTo: row.langTo },
   });
-  if (hasGlossaryProtection(buildGlossaryProtection(row.originalText, rules))) return null;
-  return { row, paths };
+  return checkReversalRow(row, rules, allowSource, control);
 }
 
 // Read-only guards may lack a path. They never qualify a write to a pathless segment.
@@ -142,6 +151,10 @@ export async function matchesBlockControl(
 ) {
   const checked = await checkedSegment(tx, projectId, translationId, false, true);
   if (!checked) return false;
+  return validControl(checked, expectedPaths, blockPath);
+}
+
+export function validControl(checked: { row: ReversalRow; paths: string[] }, expectedPaths: string[], blockPath: string) {
   const { row, paths } = checked;
   return !row.isManual && providers.includes(row.source) && !row.contentRevisions.length &&
     usableSavedText(row) && (JSON.stringify(paths) === JSON.stringify(expectedPaths) ||
@@ -162,9 +175,16 @@ export async function planReversal(
     block?: string;
   },
 ) {
-  const { projectId, translationId, actorId, reversible, undoRevisionId, translatedText } = input;
+  const { projectId, translationId, reversible } = input;
   const checked = await checkedSegment(tx, projectId, translationId, !!input.block && !!reversible);
   if (!checked || !checked.paths.length) return null;
+  return reversalFor(checked, input);
+}
+
+export function reversalFor(
+  checked: { row: ReversalRow; paths: string[] }, input: Parameters<typeof planReversal>[1],
+) {
+  const { actorId, reversible, undoRevisionId, translatedText } = input;
   const { row, paths } = checked;
   const sourceReturn = input.block && undoRevisionId && sourceDisplayAllowed(row.originalText, translatedText);
   if (row.translatedText === translatedText || (!safeValue(row.originalText, translatedText) && !sourceReturn)) return null;

@@ -30,7 +30,41 @@ function clientSite(project: Site, keyId: string) {
 
 // An authenticated, expiring receipt for the last applied page. A version
 // string alone is not an acknowledgement of a successful cache write.
-export type BlockClient = { identity: string; site: string; synced: boolean; retireOnly?: boolean; pausedGeneration?: string };
+const presenceScope = "wordpress-chain-presence-v2";
+export const probeScope = "wordpress-chain-probe-v2";
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const installation = z.object({
+  install: hash, generation: z.string().min(1).max(128),
+  view: hash.nullable(), context: hash.nullable(),
+});
+export type ChainClient = z.infer<typeof installation>;
+export type BlockClient = { chain?: ChainClient; identity: string; site: string; synced: boolean; retireOnly?: boolean; pausedGeneration?: string };
+// A competing installation with the same project credentials must not
+// silently win by polling last. Keep one bounded registration per project.
+async function registerInstallation(
+  db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord">, projectId: string,
+  site: string, instance: string, until: Date,
+) {
+  const identity = { scope: presenceScope, keyHash: digest(projectId) };
+  const requestHash = digest([site, instance]);
+  const now = new Date();
+  const lease = { status: "COMPLETED", expiresAt: until, leaseExpiresAt: until };
+  await db.apiIdempotencyRecord.updateMany({
+    where: { ...identity, expiresAt: { lte: now } }, data: { requestHash, ...lease },
+  });
+  const row = await db.apiIdempotencyRecord.upsert({
+    where: { scope_keyHash: identity }, create: { ...identity, requestHash, ...lease },
+    update: { expiresAt: until },
+  });
+  if (row.requestHash !== requestHash) {
+    await db.apiIdempotencyRecord.updateMany({
+      where: identity, data: { status: "CONFLICT", leaseExpiresAt: until },
+    });
+    return false;
+  }
+  return row.status !== "CONFLICT" || row.leaseExpiresAt <= now;
+}
+
 export async function acknowledgePage(
   db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord" | "apiKey">,
   key: { id: string; projectId: string; project: Site },
@@ -61,14 +95,36 @@ export async function acknowledgePage(
     return { ...client, retireOnly: true, pausedGeneration: english?.isActive === false ? english.id : undefined };
   }
   const until = new Date(Date.now() + 30 * 60_000);
+  const id = query.get("chain_install") ?? "";
+  const chain = query.get("cache_chains") === "2" && english?.id && english.id === query.get("chain_generation") &&
+    hash.safeParse(id).success && await registerInstallation(db, key.projectId, client.site, id, until) ? {
+      install: digest([client.site, english.id, id]), generation: english.id,
+      view: hash.safeParse(query.get("chain_view")).data ?? null,
+      context: hash.safeParse(query.get("chain_context")).data ?? null,
+    } : undefined;
   const fields = {
+    responseBody: chain ? JSON.stringify(chain) : null,
     requestHash: digest([key.id, host, String(cursor), proof]), status: "COMPLETED",
     leaseExpiresAt: until, expiresAt: until,
   };
   await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
   });
-  return client;
+  return { ...client, chain };
+}
+
+export async function activeProbe(
+  db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord">, projectId: string,
+  client: BlockClient | null, cursor: bigint,
+) {
+  if (!client?.chain) return;
+  const row = await db.apiIdempotencyRecord.findUnique({
+    where: { scope_keyHash: { scope: probeScope, keyHash: digest(projectId) } },
+  });
+  if (!row?.responseBody || row.expiresAt <= new Date() || row.ownerToken !== client.chain.install) return;
+  const { after, nonce, path, keys, client: origin } = JSON.parse(row.responseBody);
+  if (after !== String(cursor) || client.identity !== origin) return;
+  return { nonce, path, keys, after, generation: client.chain.generation, expires: Math.floor(row.expiresAt.getTime() / 1000) };
 }
 
 export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: string) {
@@ -81,8 +137,8 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
     } },
   });
   const head = await tx.urlCacheInvalidation.findFirst({ where: { projectId }, orderBy: { id: "desc" } });
-  const [receipt] = await tx.$queryRaw<{ requestHash: string; expiresAt: Date }[]>`
-    SELECT "requestHash", "expiresAt" FROM "ApiIdempotencyRecord"
+  const [receipt] = await tx.$queryRaw<{ requestHash: string; expiresAt: Date; responseBody: string | null }[]>`
+    SELECT "requestHash", "expiresAt", "responseBody" FROM "ApiIdempotencyRecord"
     WHERE scope = ${scope} AND "keyHash" = ${digest(projectId)} FOR UPDATE
   `;
   const group = head?.cacheKey.startsWith(blockPrefix) ? head : null;
@@ -104,21 +160,32 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
     if (!group || !plan || !sameClient(plan, client) || !matches("") ||
         !await removedGeneration(tx, projectId, group, plan.ids)) return null;
   }
-  return { head, identity: client.identity, site: client.site };
+  let chain = receipt.responseBody ? installation.safeParse(JSON.parse(receipt.responseBody)).data : undefined;
+  if (chain) {
+    const [active] = await tx.$queryRaw<{ status: string; leaseExpiresAt: Date; expiresAt: Date }[]>`
+      SELECT "status", "leaseExpiresAt", "expiresAt" FROM "ApiIdempotencyRecord"
+      WHERE scope = ${presenceScope} AND "keyHash" = ${digest(projectId)} FOR UPDATE
+    `;
+    if (!active || active.expiresAt <= new Date() ||
+        (active.status === "CONFLICT" && active.leaseExpiresAt > new Date())) chain = undefined;
+  }
+  return { head, identity: client.identity, site: client.site, chain };
 }
 
 const manifest = z.object({
+  chain: z.object({ install: hash, generation: z.string().min(1).max(128), context: hash }).optional(),
   stage: z.enum(["prepare", "edit", "restore"]),
   path: z.string().max(2048),
-  ids: z.array(z.string().max(128)).min(1).max(16),
-  versions: z.array(z.string().length(64)).min(1).max(16),
+  ids: z.array(z.string().max(128)).min(1).max(128),
+  versions: z.array(z.string().length(64)).min(1).max(128),
   client: z.string().length(64),
   site: z.string().length(64),
-  writes: z.array(z.string()).min(1).max(8),
-  contexts: z.array(z.array(z.string().length(64)).max(2)).max(16),
-  keys: z.array(z.string().regex(/^[a-f0-9]{40}$/)).max(16),
+  writes: z.array(z.string()).min(1).max(128),
+  contexts: z.array(z.array(z.string().length(64)).max(2)).max(128),
+  keys: z.array(z.string().regex(/^[a-f0-9]{40}$/)).max(128),
   intent: z.string().length(64),
-});
+}).refine(m => (m.chain || (m.ids.length <= 16 && m.writes.length <= 8)) &&
+  [m.contexts, m.versions, m.keys].every(list => list.length === m.ids.length));
 type Event = { id: bigint; cacheKey: string; urlPath: string };
 type Reader = Pick<Prisma.TransactionClient, "translation" | "$queryRaw">;
 function pageProof(event: Event) {
@@ -230,6 +297,12 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
   // Key rotation permits replay only after a recorded sync from the same
   // installation. A different installation cannot consume the old block.
   if (!plan || !sameClient(plan, client)) return null;
+  if (plan.chain && !client.retireOnly &&
+      (client.chain?.install !== plan.chain.install || client.chain.generation !== plan.chain.generation)) {
+    if (client.chain && client.chain.generation !== plan.chain.generation &&
+        await removedGeneration(db, projectId, latest, plan.ids)) return "retired" as const;
+    return null;
+  }
   const current = client.retireOnly && !client.pausedGeneration ? null : await snapshot(db, projectId, plan);
   if (current && client.pausedGeneration) return { pausedGeneration: client.pausedGeneration };
   if (!current) {
@@ -248,10 +321,20 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
     `;
     return deleted ? "deleted" as const : null;
   }
+  const receipt = pageProof(event);
+  const parts: string[] = [];
+  if (plan.chain) {
+    for (let i = 0; i < current.members.length; i += 16) {
+      const part = current.members.slice(i, i + 16).map(m => [m.cacheKey, m.useSource ? "source" :
+        createHash("sha256").update(m.value!).digest("hex")]);
+      parts.push(digest([String(event.id), plan.path, receipt, plan.chain.generation, i / 16, part]));
+    }
+  }
   return {
     id: String(event.id), urlPath: plan.path, targetLang: "en",
     cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
-    block: { version: 1, sourceLang: "de", receipt: pageProof(event),
+    block: { version: plan.chain ? 2 : 1, sourceLang: "de", receipt,
+      ...(plan.chain ? { generation: plan.chain.generation, parts } : {}),
       count: current.members.length, members: current.members },
   };
 }
