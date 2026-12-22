@@ -54,15 +54,22 @@ async function registerInstallation(
   });
   const row = await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, requestHash, ...lease },
-    update: { expiresAt: until },
+    // A competing installation must not extend the absent owner's lifetime.
+    update: { updatedAt: now },
   });
   if (row.requestHash !== requestHash) {
     await db.apiIdempotencyRecord.updateMany({
-      where: identity, data: { status: "CONFLICT", leaseExpiresAt: until },
+      where: { ...identity, requestHash: row.requestHash }, data: { status: "CONFLICT", leaseExpiresAt: until },
     });
     return false;
   }
-  return row.status !== "CONFLICT" || row.leaseExpiresAt <= now;
+  const renewed = await db.apiIdempotencyRecord.updateMany({
+    where: { ...identity, requestHash, OR: [{ status: "COMPLETED" }, { leaseExpiresAt: { lte: now } }] },
+    data: lease,
+  });
+  if (renewed.count === 1) return true;
+  await db.apiIdempotencyRecord.updateMany({ where: { ...identity, requestHash }, data: { expiresAt: until } });
+  return false;
 }
 
 export async function acknowledgePage(
@@ -327,7 +334,7 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
     for (let i = 0; i < current.members.length; i += 16) {
       const part = current.members.slice(i, i + 16).map(m => [m.cacheKey, m.useSource ? "source" :
         createHash("sha256").update(m.value!).digest("hex")]);
-      parts.push(digest([String(event.id), plan.path, receipt, plan.chain.generation, i / 16, part]));
+      parts.push(digest([String(event.id), plan.path, receipt, plan.chain.generation, current.members.length, i / 16, part]));
     }
   }
   return {

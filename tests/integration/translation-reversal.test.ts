@@ -698,7 +698,22 @@ test("observed chain commits 117 changes and one control together, with exact no
     assert.deepEqual(await send("observe"), []);
     const probe = (await runtime()).chainProbe;
     assert.deepEqual(probe.keys, keys);
-    assert.equal((await runtime("0", "", { chain_install: digest("other") })).chainProbe, undefined);
+    const presence = { scope: "wordpress-chain-presence-v2", keyHash: digest(projectId) };
+    const registration = () => db.apiIdempotencyRecord.findFirstOrThrow({ where: presence });
+    const expiresAt = new Date(Date.now() + 60_000);
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt } });
+    const competitor = { chain_install: digest("other") };
+    assert.equal((await runtime("0", "", competitor)).chainProbe, undefined);
+    assert.deepEqual((await registration()).expiresAt, expiresAt, "a competitor cannot keep the owner alive");
+    const previous = (await registration()).requestHash;
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt: new Date(0) } });
+    await runtime("0", "", competitor);
+    assert.notEqual((await registration()).requestHash, previous);
+    assert.equal((await registration()).status, "COMPLETED");
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt: new Date(0) } });
+    await runtime();
+    assert.equal((await registration()).requestHash, previous);
+    await runtime("0", "", competitor);
     await runtime("0", "", proof(probe.nonce));
     await denied("prepare");
     await db.apiIdempotencyRecord.updateMany({
@@ -722,6 +737,10 @@ test("observed chain commits 117 changes and one control together, with exact no
     assert.equal(prepared.block.version, 2);
     assert.equal(prepared.block.parts.length, 8);
     assert.equal(prepared.block.count, 118);
+    const first = keys.slice(0, 16).map((key, i) => [key, createHash("sha256").update(old[i]).digest("hex")]);
+    const part = (count: number) => digest([prepared.id, path, prepared.block.receipt, generation, count, 0, first]);
+    assert.notEqual(prepared.block.parts[0], part(16));
+    assert.equal(prepared.block.parts[0], part(118));
     assert.equal(result.chainProbe.after, prepared.id);
     assert.deepEqual(prepared.block.members.map((v: {value:string}) => v.value), old);
     assert.equal((await runtime("0", "", { cache_chains: "" })).cacheInvalidations.blocked, true);
