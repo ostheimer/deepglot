@@ -343,6 +343,7 @@ settingsSyncCheck($legacyOptions->getVisibleTargetLanguages() === ['en']
     'A previously released SaaS runtime without lifecycle keys must retain legacy visible and automatic behavior.');
 
 require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+require_once __DIR__ . '/../includes/Support/TranslationChain.php';
 $activeClient = new Client($legacyOptions);
 $record = ['identity' => Client::configurationIdentityForOptions($legacyOptions), 'cursor' => '91',
     'blockEpoch' => get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0,
@@ -356,9 +357,20 @@ $readQuery = static function (...$overrides) use ($activeClient) {
 $query = $readQuery();
 settingsSyncCheck(($query['cache_ack'] ?? '') === '1' && ($query['block_receipt'] ?? '') === $record['blockReceipt'],
     'An active client must acknowledge its durable snapshot.');
+settingsSyncCheck(!isset($query['cache_chains']), 'A legacy response cannot attest to a language generation.');
+$withGeneration = $legacyOptions->all();
+$withGeneration['target_language_generations'] = ['en' => 'current'];
+update_option(Options::OPTION_KEY, $withGeneration);
+$installation = '00000000-0000-4000-8000-000000000001';
+update_option('deepglot_chain_installation', $installation);
+$query = $readQuery();
+settingsSyncCheck(($query['cache_chains'] ?? '') === '2' && ($query['chain_generation'] ?? '') === 'current'
+    && ($query['chain_install'] ?? '') === hash('sha256', $installation)
+    && !str_contains($GLOBALS['_deepglot_last_request']['url'], $installation)
+    && ($query['block_receipt'] ?? '') === $record['blockReceipt'], 'Normal refresh must bind the active installation without sending its UUID.');
 foreach ([[$legacyOptions->getApiKey()], [null, $legacyOptions->getApiBaseUrl()]] as $overrides) {
     $query = $readQuery(...$overrides);
-    settingsSyncCheck(!isset($query['cache_ack']) && !isset($query['block_receipt']), 'Connection test acknowledged a block.');
+    settingsSyncCheck(!isset($query['cache_ack']) && !isset($query['block_receipt']) && !isset($query['cache_chains']), 'Connection test acknowledged a block.');
 }
 $frenchOnly = $legacyOptions->all();
 $frenchOnly['target_languages'] = ['fr'];
@@ -367,7 +379,7 @@ $frenchOnly['automatic_target_languages'] = ['fr'];
 update_option(Options::OPTION_KEY, $frenchOnly);
 update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => $record['blockEpoch'] + 1]);
 $query = $readQuery();
-settingsSyncCheck($query['cache_after'] === '91' && ($query['cache_retire'] ?? '') === '1' && !isset($query['block_receipt']) && !isset($query['cache_ack']),
+settingsSyncCheck($query['cache_after'] === '91' && ($query['cache_retire'] ?? '') === '1' && !isset($query['block_receipt']) && !isset($query['cache_ack']) && !isset($query['cache_chains']),
     'Removing English must retain French feed progress without acknowledging a retired block.');
 $withEnglish = $frenchOnly;
 $withEnglish['target_languages'] = ['en', 'fr'];

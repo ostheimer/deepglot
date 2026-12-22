@@ -1,6 +1,8 @@
 # Deepglot WordPress Plugin
 
-This directory contains the Deepglot WordPress plugin (**v0.12.21**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+This directory contains the Deepglot WordPress plugin (**v0.12.22**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+
+v0.12.22 supports verification of a single German to English page before grouped changes. Runtime refresh registers a hash of a random installation UUID and the English language generation. The manager must confirm the UUID independently. For a limited time the plugin records hashes of the displayed passages, their full order including duplicates, and their source neighbors. Only normal refresh requests carry these hashes. Check the original page path and all uses independently. A page cache hit without a fresh WordPress render cannot confirm a change. Each delivery contains at most 128 distinct members. Groups use the same local publication mechanism as v0.12.21 after all checksums pass. Avoid downgrading an installation with active groups.
 
 v0.12.21 prepares a complete translation group before switching values. One non-autoloaded option selects the active values and cursor. Large snapshots use bounded, alternating storage pages. The previous version stays readable until the complete next version has been verified. A failed page refresh retries with the old cursor. The client confirms the switch on its next authenticated runtime request. Source-only members use the original local text. Older services ignore the additional request fields. Keep a block-capable plugin installed once a group is prepared. Undo through the manager on the same client. Downgrading to a legacy plugin cannot reproduce grouped values. On re-upgrade, a cursor rewritten by such a plugin triggers a full replay.
 
@@ -379,8 +381,8 @@ a SHA-256 sidecar next to the ZIP:
 wordpress-plugin/build-zip.sh "$(git rev-parse --verify HEAD)" wordpress-plugin/dist
 ```
 
-For the v0.12.21 package this creates `deepglot-0.12.21.zip` and
-`deepglot-0.12.21.zip.sha256`. Build the same commit into two empty output
+For the v0.12.22 package this creates `deepglot-0.12.22.zip` and
+`deepglot-0.12.22.zip.sha256`. Build the same commit into two empty output
 directories and compare the ZIP hashes when validating a release candidate.
 The `WordPress plugin release` GitHub Actions workflow performs this check on
 `wp-plugin-v*` tags, verifies the tag against the plugin header and stable tag,

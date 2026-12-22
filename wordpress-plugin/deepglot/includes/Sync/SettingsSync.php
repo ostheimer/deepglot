@@ -7,6 +7,7 @@ use Deepglot\Config\Options;
 use Deepglot\Support\TranslationWarmer;
 use Deepglot\Support\TranslationCache;
 use Deepglot\Support\TranslationBlocks;
+use Deepglot\Support\TranslationChain;
 use Deepglot\Support\TranslationPageCache;
 
 class SettingsSync
@@ -318,6 +319,7 @@ class SettingsSync
 
         if ($applied) {
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
+            $probe = $apiKeyOverride === null && $baseUrlOverride === null ? ($runtimeConfig['chainProbe'] ?? null) : null;
             if (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
                 // A response in flight during a generation change must not
                 // repopulate the retired overlay. Refetch at the same cursor.
@@ -328,7 +330,7 @@ class SettingsSync
             } elseif (!empty($batch['entries']) && function_exists('doing_action') && doing_action('plugins_loaded')) {
                 // Rocket's helpers may not exist yet. Keep the old page and value
                 // together until init, then reacquire the lock and reject stale work.
-                add_action('init', function () use ($batch, $identity, $cacheAfter) {
+                add_action('init', function () use ($batch, $identity, $cacheAfter, $probe) {
                     if ($identity !== Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl())) return;
                     $token = $this->createRuntimeRefreshLockToken();
                     if (!$this->acquireRuntimeRefreshLock($token)) {
@@ -338,14 +340,14 @@ class SettingsSync
                     try {
                         $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                         $cursor = Client::cacheCursorFor($record, $identity);
-                        if ($cursor === $cacheAfter) $this->applyAndSchedule($batch, $identity, $cacheAfter);
+                        if ($cursor === $cacheAfter) $this->applyAndSchedule($batch, $identity, $cacheAfter, $probe);
                         else $this->scheduleCacheInvalidationDrain($identity);
                     } finally {
                         $this->releaseRuntimeRefreshLock($token);
                     }
                 }, 0, 0);
             } elseif (is_array($batch)) {
-                $this->applyAndSchedule($batch, $identity, $cacheAfter);
+                $this->applyAndSchedule($batch, $identity, $cacheAfter, $probe);
             }
             delete_transient(self::RUNTIME_REFRESH_BACKOFF_TRANSIENT);
 
@@ -370,9 +372,9 @@ class SettingsSync
         return $runtimeConfig;
     }
 
-    private function applyAndSchedule(array $batch, string $identity, string $cursor): void
+    private function applyAndSchedule(array $batch, string $identity, string $cursor, $probe = null): void
     {
-        if (!$this->applyCacheInvalidations(['cacheInvalidations' => $batch], $identity, $cursor)) {
+        if (!$this->applyCacheInvalidations(['cacheInvalidations' => $batch, 'chainProbe' => $probe], $identity, $cursor)) {
             $this->scheduleCacheInvalidationDrain($identity, 60);
         } elseif (!empty($batch['hasMore']) || isset($batch['entries'][0]['block'])) {
             $this->scheduleCacheInvalidationDrain($identity);
@@ -435,8 +437,12 @@ class SettingsSync
         if (!is_array($batch) || !is_array($batch['entries'] ?? null) || count($batch['entries']) > 250) {
             return false;
         }
-        if (!$batch['entries'] && !isset($batch['skippedTo'])) return true;
-        return TranslationBlocks::withWriter(fn() => $this->applyLockedPage($batch, $identity, $cursor));
+        if (($batch['entries'] || isset($batch['skippedTo']))
+            && !TranslationBlocks::withWriter(fn() => $this->applyLockedPage($batch, $identity, $cursor))) return false;
+        if (is_array($runtimeConfig['chainProbe'] ?? null) && empty($batch['blocked'])) {
+            TranslationChain::arm($runtimeConfig['chainProbe'], $identity);
+        }
+        return true;
     }
 
     private function applyLockedPage(array $batch, string $identity, string $cursor): bool

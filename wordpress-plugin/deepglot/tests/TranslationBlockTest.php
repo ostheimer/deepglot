@@ -206,6 +206,36 @@ checkBlock(base64_decode($oldRead[sha1('de|en|16-1')]) === 'new B', 'Stale slot 
 foreach ($opts as $name => $part) {
     if (str_starts_with($name, 'deepglot_group_')) checkBlock(strlen($part) <= 256 * 1024, 'Oversized page');
 }
+// A complete v2 group binds every part to its total, path and cursor.
+$opts[Options::OPTION_KEY]['target_language_generations'] = ['en' => 'current'];
+$opts[Options::OPTION_KEY]['target_languages'] = ['en'];
+$chain = $page($afterId + 1, $after);
+$chain['block']['version'] = 2;
+$chain['block']['generation'] = 'current';
+for ($i = count($source); $i < 118; $i++) {
+    $chain['block']['members'][] = ['cacheKey' => sha1("de|en|Blume $i"), 'value' => "Flower $i"];
+}
+$chain['block']['count'] = 118;
+foreach (array_chunk($chain['block']['members'], 16) as $index => $members) {
+    $part = array_map(fn($m) => [$m['cacheKey'], hash('sha256', $m['value'])], $members);
+    $chain['block']['parts'][] = hash('sha256', json_encode([$chain['id'], $chain['urlPath'],
+        $chain['block']['receipt'], 'current', 118, $index, $part], JSON_UNESCAPED_SLASHES));
+}
+$bad = $chain;
+$bad['block']['count'] = 16;
+$bad['block']['members'] = array_slice($bad['block']['members'], 0, 16);
+$bad['block']['parts'] = [$bad['block']['parts'][0]];
+checkBlock(!$run($bad, $afterId), 'Truncated group published');
+$bad = $chain;
+$bad['block']['generation'] = 'previous';
+checkBlock(!$run($bad, $afterId), 'Stale group published');
+$bad = $chain;
+$bad['block']['members'][88]['value'] = 'unrelated';
+checkBlock(!$run($bad, $afterId), 'Changed group published');
+checkBlock($run($chain, $afterId) && $read() === $after
+    && $cache->get('Blume 117', 'de', 'en') === 'Flower 117', 'Complete chain not published');
+checkBlock(!$run($chain, $afterId), 'Stale group replayed');
+
 $opts = $small;
 $regular['id'] = '6';
 
