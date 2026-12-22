@@ -15,7 +15,7 @@ export async function expireOffer(event: Stripe.Checkout.Session) {
 
 // Checkout can complete before the payment, and invoice.paid can arrive first.
 // Only a settled original session can atomically mint the one-time balance.
-export async function redeemOffer(event: Stripe.Checkout.Session) {
+export async function redeemOffer(event: Stripe.Checkout.Session, retry = true): Promise<void> {
   if (!testOffersEnabled() || event.livemode || event.payment_status !== "paid") return;
   const offer = await db.workspaceOffer.findUnique({ where: { sessionId: event.id } });
   if (
@@ -32,16 +32,24 @@ export async function redeemOffer(event: Stripe.Checkout.Session) {
     stripe.subscriptions.retrieve(session.subscription),
     stripe.invoices.retrieve(session.invoice),
   ]);
+  if (sub.status === "canceled" || sub.status === "incomplete_expired") return;
   if (!matchesPaidOffer(offer, session, sub, invoice) || offer.plan === "PROFESSIONAL") {
     throw Error("Offer payment did not match");
   }
   const plan = offer.plan;
-  await db.$transaction(async (tx) => {
+  const applied = await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${offer.organizationId} FOR UPDATE`;
     const claimed = await tx.workspaceOffer.updateMany({
-      where: { id: offer.id, redeemedAt: null, expiredAt: null, sessionId: event.id },
+      where: {
+        id: offer.id,
+        syncRevision: offer.syncRevision,
+        redeemedAt: null,
+        expiredAt: null,
+        sessionId: event.id,
+      },
       data: { redeemedAt: new Date(), redeemedSubscriptionId: sub.id },
     });
-    if (!claimed.count) return;
+    if (!claimed.count) return false;
     const updated = await tx.subscription.updateMany({
       where: { organizationId: offer.organizationId, stripeSubscriptionId: null, plan: "FREE" },
       data: {
@@ -57,13 +65,32 @@ export async function redeemOffer(event: Stripe.Checkout.Session) {
     });
     if (!updated.count) throw Error("Offer workspace changed");
     await tx.organization.update({ where: { id: offer.organizationId }, data: { plan } });
+    return true;
   });
+  if (!applied) {
+    if (!retry) throw Error("Concurrent offer activation");
+    await redeemOffer(event, false);
+  }
 }
 
 // Read the current object even for failed, delayed and duplicate events. Never
 // replay old status/price snapshots and never mint a second grant on renewal.
-export async function syncOfferSubscription(id: string, retry = true): Promise<boolean> {
+export async function syncOfferSubscription(
+  id: string,
+  customer?: Stripe.Subscription["customer"] | null,
+  retry = true,
+): Promise<boolean> {
   if (!testOffersEnabled()) return false;
+  // Before the initial claim the dedicated customer is already bound. Either
+  // invalidate an in-flight checkout read or follow the committed binding.
+  const stripeCustomerId = typeof customer === "string" ? customer : customer?.id;
+  if (stripeCustomerId) {
+    const pending = await db.workspaceOffer.updateMany({
+      where: { stripeCustomerId, redeemedAt: null, expiredAt: null },
+      data: { syncRevision: { increment: 1 } },
+    });
+    if (pending.count) return true;
+  }
   const offer = await db.workspaceOffer.findUnique({ where: { redeemedSubscriptionId: id } });
   if (!offer || offer.plan === "PROFESSIONAL") return false;
   const sub = await stripe.subscriptions.retrieve(id);
@@ -77,6 +104,7 @@ export async function syncOfferSubscription(id: string, retry = true): Promise<b
   if (!plan) throw Error("Unknown offer price");
   const status = canceled ? "CANCELED" : sub.status === "active" ? "ACTIVE" : "PAST_DUE";
   const applied = await db.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${offer.organizationId} FOR UPDATE`;
     const claimed = await tx.workspaceOffer.updateMany({
       where: { id: offer.id, syncRevision: offer.syncRevision },
       data: { syncRevision: { increment: 1 } },
@@ -100,7 +128,7 @@ export async function syncOfferSubscription(id: string, retry = true): Promise<b
   // writing an older snapshot. A further conflict asks Stripe to retry.
   if (!applied) {
     if (!retry) throw Error("Concurrent offer reconciliation");
-    return syncOfferSubscription(id, false);
+    return syncOfferSubscription(id, customer, false);
   }
   return true;
 }

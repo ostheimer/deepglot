@@ -306,7 +306,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
 
 async function handleInvoicePaid(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId)) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId, invoice.customer)) return;
 
   const autoAttempt = await activeAutoUpgradeAttempt(stripeSubscriptionId);
   if (autoAttempt && autoAttempt.stripeInvoiceId === invoice.id &&
@@ -327,7 +327,7 @@ async function handleInvoicePaid(invoice: Stripe.Invoice) {
 
 async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId)) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId, invoice.customer)) return;
 
   const autoAttempt = await db.autoUpgradeAttempt.findFirst({ where: { stripeSubscriptionId, stripeInvoiceId: invoice.id }, orderBy: { createdAt: "desc" } });
   if (autoAttempt && failedInvoiceIsUpgradeInvoice(autoAttempt, invoice.id)) {
@@ -353,7 +353,7 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
 }
 
 async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
-  if (await syncOfferSubscription(subscription.id)) return;
+  if (await syncOfferSubscription(subscription.id, subscription.customer)) return;
   const dbSubscription = await db.subscription.findUnique({
     where: { stripeSubscriptionId: subscription.id },
   });
@@ -371,7 +371,7 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
 }
 
 async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
-  if (await syncOfferSubscription(subscription.id)) return;
+  if (await syncOfferSubscription(subscription.id, subscription.customer)) return;
   // Untracked subscriptions must be ignored, not updated: an orphaned
   // duplicate is deliberately kept out of the DB (the alert's metadata write
   // triggers exactly this event for it), and subscriptions created directly

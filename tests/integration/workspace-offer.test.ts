@@ -141,6 +141,18 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     await redeemOffer({ ...session, livemode: true });
     await redeemOffer({ ...session, customer: randomUUID() });
     assert.equal((await get()).plan, "FREE");
+    // A status notification during the initial Stripe read must invalidate
+    // that snapshot, even before the subscription id is committed.
+    remote.mock.mockImplementationOnce(async () => {
+      const stale = structuredClone(sub);
+      sub.status = "canceled";
+      assert.equal(await syncOfferSubscription(subId, sub.customer), true);
+      return stale;
+    });
+    await redeemOffer(session);
+    assert.equal((await get()).plan, "FREE");
+    assert.equal((await get()).initialWordsRemaining, null);
+    sub.status = "active";
     await Promise.all([redeemOffer(session), redeemOffer(session)]);
     assert.equal(await authorizeBillingCommand(input), null);
     assert.equal((await get()).plan, "PRO");
