@@ -318,7 +318,14 @@ class SettingsSync
 
         if ($applied) {
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
-            if (!empty($batch['entries']) && function_exists('doing_action') && doing_action('plugins_loaded')) {
+            if (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
+                // A response in flight during a generation change must not
+                // repopulate the retired overlay. Refetch at the same cursor.
+                TranslationBlocks::retirePreviousGeneration($identity);
+                $this->scheduleCacheInvalidationDrain($identity);
+            } elseif (Client::cacheCursorFor($cursorRecord, $identity) !== $cacheAfter) {
+                $this->scheduleCacheInvalidationDrain($identity);
+            } elseif (!empty($batch['entries']) && function_exists('doing_action') && doing_action('plugins_loaded')) {
                 // Rocket's helpers may not exist yet. Keep the old page and value
                 // together until init, then reacquire the lock and reject stale work.
                 add_action('init', function () use ($batch, $identity, $cacheAfter) {
@@ -396,6 +403,10 @@ class SettingsSync
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                 if (!is_array($record)) return;
+                if (isset($record['blockEpoch']) && !TranslationBlocks::retirePreviousGeneration($identity)) {
+                    $this->scheduleCacheInvalidationDrain($identity, 60);
+                    return;
+                }
                 $cursor = Client::cacheCursorFor($record, $identity);
                 if (preg_match('/^\d{1,20}$/D', $cursor) !== 1) return;
                 $runtimeConfig = $this->client->fetchRuntimeConfig();
@@ -480,6 +491,9 @@ class SettingsSync
                 $receipt['editEpoch'] = $nextCursor;
             }
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $receipt['blocks'] = [];
+            if ($cursor !== '0' && isset($prior['resumeGeneration'])) {
+                $receipt['resumeGeneration'] = $prior['resumeGeneration'];
+            }
             $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
@@ -488,6 +502,7 @@ class SettingsSync
                 // the old cursor until purge succeeds so a retry is harmless.
                 $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
+                if (isset($prior['blockGeneration'])) $receipt['blockGeneration'] = $prior['blockGeneration'];
                 $visible = $receipt;
                 $visible['cursor'] = $cursor;
                 return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);

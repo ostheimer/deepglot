@@ -134,10 +134,39 @@ checkBlock(Client::cacheCursorFor($opts[CURSOR], $identity) === '0', 'Old client
 checkBlock($run($page(1, $after), 0) && $read() === $after, 'Re-upgrade failed');
 $opts[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
 checkBlock(!$run($page(2, $before), 1), 'Accepted a stale language generation');
-checkBlock($run($page(1, $before), 0) && $read() === $before, 'Language generation replay failed');
+checkBlock(\Deepglot\Support\TranslationBlocks::retirePreviousGeneration($identity)
+    && $opts[CURSOR]['cursor'] === '1' && empty($opts[CURSOR]['blocks']) && !isset($opts[CURSOR]['blockReceipt']),
+    'Removing English lost project feed progress or kept the old acknowledgement');
+$french = ['id' => '2', 'cacheKey' => sha1('de|fr|Rose'), 'targetLang' => 'fr',
+    'replacement' => ['sourceLang' => 'de', 'value' => 'rose', 'paths' => []]];
+checkBlock($run($french, 1) && $cache->get('Rose','de','fr') === 'rose', 'French edit stalled after removing English');
+checkBlock($run($page(3, $before), 2) && $read() === $before, 'Fresh English generation failed');
+$normal = $opts;
+$opts[Options::OPTION_KEY]['target_language_generations'] = ['en' => 'same-row'];
+$opts[Options::OPTION_KEY]['target_languages'] = ['en', 'fr'];
+checkBlock($run($page(4, $after), 3), 'Failed to prepare before pause');
+$opts[Options::OPTION_KEY]['target_languages'] = ['fr'];
+$opts[TranslationCache::LANGUAGE_EPOCHS_OPTION]['en']++;
+checkBlock(\Deepglot\Support\TranslationBlocks::retirePreviousGeneration($identity)
+    && Client::cacheCursorFor($opts[CURSOR], $identity) === '4' && !isset($opts[CURSOR]['blockReceipt']), 'Pause rewound other targets');
+$french['id'] = '5';
+checkBlock($run($french, 4), 'French edit during pause');
+$opts[Options::OPTION_KEY]['target_languages'] = ['en', 'fr'];
+checkBlock(Client::cacheCursorFor($opts[CURSOR], $identity) === '0' && $run($page(4, $after), 0)
+    && $read() === $after && $opts[CURSOR]['cursor'] === '4', 'Reactivation failed to recover the same generation');
+unset($opts[CURSOR]);
+$opts[Options::OPTION_KEY]['target_languages'] = ['fr'];
+$inactive = ['entries' => [], 'skippedTo' => '4', 'hasMore' => true, 'pausedGeneration' => 'same-row'];
+checkBlock($apply->invoke($sync, ['cacheInvalidations' => $inactive], $identity, '0')
+    && $run($french, 4), 'Paused English blocked a cold French reader');
+$opts[Options::OPTION_KEY]['target_languages'] = ['en', 'fr'];
+checkBlock(Client::cacheCursorFor($opts[CURSOR], $identity) === '0', 'Cold reader lost the paused generation');
+$opts[Options::OPTION_KEY]['target_language_generations'] = ['en' => 'another-row'];
+checkBlock(Client::cacheCursorFor($opts[CURSOR], $identity) === '5', 'Recreated language replayed stale values');
+$opts = $normal;
 // A small preparation must never make the next full edit impossible.
 $small = $opts;
-$afterId = 1;
+$afterId = 3;
 $long = str_repeat('x', 8000);
 foreach (range(1, 16) as $group) {
     $members = [];
@@ -198,9 +227,9 @@ $wpdb->stored['cursor'] = '8';
 $read();
 checkBlock(!$rocketGuard(true), 'Rocket accepted an obsolete page');
 $unchanged = $values;
-checkBlock(!$run($regular, 1) && $values === $unchanged, 'Stale request modified storage before comparison');
+checkBlock(!$run($regular, 3) && $values === $unchanged, 'Stale request modified storage before comparison');
 $wpdb->stored = $opts[CURSOR];
 checkBlock(!$rocketGuard(false) && $rocketGuard(true), 'Rocket guard changed a prior decision or blocked the current page');
-checkBlock(!$run($regular, 1) && $values === $unchanged, 'Writer overlapped the Rocket file write');
+checkBlock(!$run($regular, 3) && $values === $unchanged, 'Writer overlapped the Rocket file write');
 
 echo "TranslationBlockTest: OK\n";

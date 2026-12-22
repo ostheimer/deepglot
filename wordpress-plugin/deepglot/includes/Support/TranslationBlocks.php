@@ -19,6 +19,35 @@ final class TranslationBlocks
         return max(0, (int) (get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0));
     }
 
+    public static function englishGeneration(): ?string
+    {
+        $settings = get_option(Options::OPTION_KEY, []);
+        $generation = $settings['target_language_generations']['en'] ?? null;
+        return is_string($generation) && in_array('en', $settings['target_languages'] ?? [], true)
+            ? $generation : null;
+    }
+
+    public static function retired(array $record): bool
+    {
+        return isset($record['blockEpoch']) && $record['blockEpoch'] !== self::epoch();
+    }
+
+    /** Retire only the old English overlay. The feed position belongs to every target. */
+    public static function retirePreviousGeneration(string $identity): bool
+    {
+        $record = get_option(self::CURSOR, []);
+        if (!is_array($record) || ($record['identity'] ?? '') !== $identity || !self::retired($record)) return true;
+        return self::withWriter(static function () use ($record) {
+            $next = $record;
+            // Language absence can also mean a pause. Only the exact same
+            // generation may replay its groups on reactivation.
+            if (isset($record['blockGeneration'])) $next['resumeGeneration'] = $record['blockGeneration'];
+            unset($next['blockReceipt'], $next['blockEpoch'], $next['blockGeneration']);
+            $next['blocks'] = [];
+            return self::commit($record, $next);
+        });
+    }
+
     public static function values(array $record, ?array $keys = null): array
     {
         if (($record['blockEpoch'] ?? null) !== self::epoch() || empty($record['blocks'])) return [];
@@ -194,13 +223,21 @@ final class TranslationBlocks
             $identity !== Client::configurationIdentityFor($options->getApiKey(), $options->getApiBaseUrl())) return false;
         $same = ($prior['identity'] ?? '') === $identity;
         if (Client::cacheCursorFor($prior, $identity) !== $cursor) return false;
+        if ($same && self::retired($prior)) return false;
         if ($cursor === '0' && ($prior['cursor'] ?? '0') !== '0') $same = false;
         $next = $same ? $prior : ['identity' => $identity, 'cursor' => '0'];
         $id = $batch['skippedTo'] ?? ($batch['entries'][0]['id'] ?? null);
         if (!is_string($id) || !preg_match('/^[1-9][0-9]{0,18}$/D', $id)
             || (string) (int) $id !== $id || (int) $id <= (int) $cursor) return false;
         if (isset($batch['skippedTo'])) {
-            if ($batch['entries'] !== [] || ($batch['hasMore'] ?? false) !== true) return false;
+            $pause = $batch['pausedGeneration'] ?? null;
+            if ($pause !== null) {
+                if (!is_string($pause) || !preg_match('/^[a-zA-Z0-9_-]{1,128}$/D', $pause)
+                    || self::englishGeneration() !== null || isset($batch['retired'])) return false;
+                $next['resumeGeneration'] = $pause;
+            }
+            if ($batch['entries'] !== [] || !is_bool($batch['hasMore'] ?? null)
+                || (!$batch['hasMore'] && ($batch['retired'] ?? null) !== true && !$pause)) return false;
             unset($next['blockReceipt']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
@@ -242,6 +279,8 @@ final class TranslationBlocks
         }
         $next['blocks'] = $changes + self::values($next);
         $next['blockEpoch'] = self::epoch();
+        $next['blockGeneration'] = self::englishGeneration();
+        unset($next['resumeGeneration']);
         unset($next['blockReceipt']);
         $finished = $next;
         $finished['cursor'] = $id;

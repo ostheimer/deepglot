@@ -360,8 +360,20 @@ foreach ([[$legacyOptions->getApiKey()], [null, $legacyOptions->getApiBaseUrl()]
     $query = $readQuery(...$overrides);
     settingsSyncCheck(!isset($query['cache_ack']) && !isset($query['block_receipt']), 'Connection test acknowledged a block.');
 }
+$frenchOnly = $legacyOptions->all();
+$frenchOnly['target_languages'] = ['fr'];
+$frenchOnly['visible_target_languages'] = ['fr'];
+$frenchOnly['automatic_target_languages'] = ['fr'];
+update_option(Options::OPTION_KEY, $frenchOnly);
 update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => $record['blockEpoch'] + 1]);
 $query = $readQuery();
-settingsSyncCheck($query['cache_after'] === '0' && !isset($query['block_receipt']), 'Generation change must replay without old proof.');
+settingsSyncCheck($query['cache_after'] === '91' && ($query['cache_retire'] ?? '') === '1' && !isset($query['block_receipt']) && !isset($query['cache_ack']),
+    'Removing English must retain French feed progress without acknowledging a retired block.');
+$withEnglish = $frenchOnly;
+$withEnglish['target_languages'] = ['en', 'fr'];
+update_option(Options::OPTION_KEY, $withEnglish);
+$query = $readQuery();
+settingsSyncCheck($query['cache_after'] === '91' && !isset($query['block_receipt']),
+    'A recreated target must not rewind the project or attest to a previous generation.');
 
 fwrite(STDOUT, "ClientSettingsSyncTest: OK\n");

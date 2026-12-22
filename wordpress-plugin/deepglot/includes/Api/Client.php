@@ -586,6 +586,8 @@ class Client
         // A pre-block version can rewrite the cursor without preserving any
         // members. Replay from the start on re-upgrade in that case.
         if (!isset($record['blocks']) && get_option(self::BLOCK_OWNER, null) === $identity) return '0';
+        if (isset($record['resumeGeneration']) && $record['resumeGeneration'] === TranslationBlocks::englishGeneration()) return '0';
+        if (isset($record['blockEpoch']) && TranslationBlocks::retired($record)) return (string) $record['cursor'];
         if ((!empty($record['blocks']) || isset($record['blockReceipt'])) && !TranslationBlocks::values($record)) return '0';
         return (string) $record['cursor'];
     }
@@ -607,10 +609,11 @@ class Client
         $capability = '';
         if ($apiKeyOverride === null && $baseUrlOverride === null && function_exists('get_site_url')
             && $this->options->isEnabled() && $this->options->getSourceLanguage() === 'de'
-            && in_array('en', $this->options->getTargetLanguages(), true)
             && self::configurationIdentityForOptions($this->options) === $identity) {
-            $capability = '&cache_blocks=1&cache_ack=1&cache_host=' . rawurlencode(get_site_url());
-            if ($cacheAfter !== '0' && isset($cursorRecord['blockReceipt'])) {
+            $english = in_array('en', $this->options->getTargetLanguages(), true);
+            $capability = '&cache_blocks=1&cache_host=' . rawurlencode(get_site_url())
+                . ($english ? '&cache_ack=1' : '&cache_retire=1');
+            if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {
                 $capability .= '&block_receipt=' . rawurlencode((string) $cursorRecord['blockReceipt']);
             }
         }

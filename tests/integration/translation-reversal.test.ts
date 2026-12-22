@@ -348,6 +348,14 @@ test("manager edits and restores one checked block without splitting the deliver
       assert.equal(result.status, 200);
       return (await result.json()).cacheInvalidations;
     };
+    const readRetired = async (after: string) => {
+      const query = new URLSearchParams({ cache_after: after, cache_values: "1",
+        cache_blocks: "1", cache_retire: "1", cache_host: domain });
+      const result = await GET(new NextRequest("https://example.test/?" + query, {
+        headers: { authorization: "Bearer " + rawKey },
+      }));
+      return (await result.json()).cacheInvalidations;
+    };
     const prepare = (items: unknown[]) => send(items, path, true);
     const read = () => Promise.all(rows.map(({ id }) => db.translation.findUniqueOrThrow({ where: { id } })));
     const revisions = () => db.translationContentRevision.findMany({
@@ -414,6 +422,16 @@ test("manager edits and restores one checked block without splitting the deliver
     await db.projectSettings.create({ data: { projectId, ...newSite } });
     assert.deepEqual((await runtime("0", "", newSite.runtimeSyncSiteHost)).entries, []);
     await db.projectSettings.delete({ where: { projectId } });
+    await runtime(prepared.id, prepared.block.receipt);
+    const en = await db.projectLanguage.findFirstOrThrow({ where: { projectId, langCode: "en" } });
+    await db.projectLanguage.update({ where: { id: en.id }, data: { isActive: false } });
+    const pausePage = { entries: [], skippedTo: prepared.id, pausedGeneration: en.id, hasMore: false };
+    assert.deepEqual(await readRetired("0"), pausePage);
+    assert.deepEqual(await runtime("0"), pausePage);
+    await runtime(prepared.id, prepared.block.receipt);
+    await db.projectLanguage.update({ where: { id: en.id }, data: { isActive: true } });
+    assert.equal((await send(block)).status, 409, "a suspended client must prove readiness again");
+    assert.equal((await runtime()).entries[0].block.receipt, prepared.block.receipt);
     await runtime(prepared.id, prepared.block.receipt);
     assert.equal((await prepare(block)).status, 200);
     assert.equal((await prepare(block.slice(0, 3))).status, 409);
@@ -538,17 +556,61 @@ test("manager edits and restores one checked block without splitting the deliver
     assert.deepEqual((await feed(first)).entries, []);
     await db.translation.update({ where: { id: rows[4].id }, data: { translatedText: "the building." } });
     await db.translationContext.create({ data: foreign });
-    assert.deepEqual((await feed([...first, ...(await events()).slice(-1)])).entries, []);
+    const blockedPage = { entries: [], hasMore: false, blocked: true };
+    assert.deepEqual(await feed([...first, ...(await events()).slice(-1)]), blockedPage);
     await db.translationContext.delete({ where: { translationId_urlPath: foreign } });
     await db.translation.delete({ where: { id: rows[1].id } });
     const unrelated = (await events()).slice(-1);
-    assert.deepEqual((await feed([...first, ...unrelated])).entries, []);
+    assert.deepEqual(await feed([...first, ...unrelated]), blockedPage);
     await db.$transaction(tx => recordTranslationCacheInvalidations(tx, projectId, [rows[1]]));
     const tail = (await events()).slice(-1);
     const recovery = await feed([...first, ...tail]);
     assert.deepEqual(recovery, { entries: [], skippedTo: String(first[0].id), hasMore: true });
     assert.equal(recovery.hasMore, true);
     assert.equal((await feed(tail)).entries[0].id, String(tail[0].id));
+    // Losing the local cursor after removing English must not starve
+    // unrelated French events. Missing members alone are not evidence.
+    const orphan = (await events()).filter(e => String(e.id) === returned.id);
+    assert.equal(orphan.length, 1);
+    const french = await db.translation.create({ data: {
+      ...data("Rose", "rose"), langTo: "fr", originalHash: computeTranslationHash("Rose", "de", "fr"),
+    } });
+    await db.projectLanguage.create({ data: { projectId, langCode: "fr" } });
+    await db.$transaction(tx => recordTranslationCacheInvalidations(tx, projectId, [french]));
+    const following = (await events()).slice(-1);
+    await db.translation.delete({ where: { id: withheld.id } });
+    assert.deepEqual(await feed([...orphan, ...following]), blockedPage);
+    await db.projectLanguage.deleteMany({ where: { projectId, langCode: "en" } });
+    assert.deepEqual(await feed([...orphan, ...following]), blockedPage, "one group member still exists");
+    await db.translation.deleteMany({ where: { projectId, langTo: "en" } });
+    const retired = { entries: [], skippedTo: returned.id, retired: true, hasMore: true };
+    assert.deepEqual(await feed([...orphan, ...following]), retired);
+    assert.deepEqual(await feed(orphan), { ...retired, hasMore: false });
+    assert.deepEqual(await wordpressCacheEvents(db, projectId, [...orphan, ...following], true), blockedPage);
+    assert.deepEqual(await wordpressCacheEvents(db, projectId, orphan, true, { ...client, site: "wrong" }), blockedPage);
+    assert.deepEqual(await readRetired(edit.id), retired);
+    assert.equal((await readRetired(String(tail[0].id))).entries[0].targetLang, "fr");
+    await db.projectLanguage.create({ data: { projectId, langCode: "en" } });
+    assert.deepEqual(await feed([...orphan, ...following]), retired, "re-added target is a new generation");
+    await db.projectLanguage.updateMany({ where: { projectId, langCode: "en" }, data: { createdAt: new Date(0) } });
+    assert.deepEqual(await feed([...orphan, ...following]), blockedPage, "prior generation cannot be skipped");
+    // A cold retirement-only request cannot grant manager readiness.
+    // Once English is recreated, only a fresh acknowledgement at the exact
+    // head may prove readiness without attesting to the deleted values.
+    await db.urlCacheInvalidation.deleteMany({ where: { projectId, id: { gt: BigInt(returned.id) } } });
+    const { acknowledgedHead } = await import("@/lib/wordpress-block");
+    const ready = () => db.$transaction(tx => acknowledgedHead(tx, projectId));
+    await runtime(returned.id);
+    assert.equal(await ready(), null, "same-generation missing content cannot become ready");
+    await db.projectLanguage.updateMany({ where: { projectId, langCode: "en" }, data: { createdAt: new Date() } });
+    await runtime(edit.id);
+    assert.deepEqual(await readRetired(edit.id), { ...retired, hasMore: false });
+    await readRetired(returned.id);
+    assert.equal(await ready(), null);
+    await runtime(returned.id);
+    assert.equal((await ready())?.head?.id, BigInt(returned.id));
+    await readRetired("0");
+    assert.equal((await ready())?.head?.id, BigInt(returned.id), "control read must preserve the real acknowledgement");
   } finally {
     auth.exports = access;
     await close();
