@@ -17,7 +17,7 @@ namespace Deepglot\Support;
  * entity. In text nodes that is harmless (browsers decode entities), but inside
  * <style> and <script> it is corruption — CSS and JS have no HTML entities, so
  * `content: "🇩🇪"` shipped as the literal text `content: "&#127465;&#127466;"`
- * and broke the language-switcher flags on meinhaushalt.at.
+ * and broke the language-switcher flags.
  *
  * The `<?xml encoding="UTF-8">` prefix only steers INPUT parsing; it has no
  * effect on output. Setting $doc->encoding after loadHTML() does not help

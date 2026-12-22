@@ -342,4 +342,38 @@ settingsSyncCheck($legacyOptions->getVisibleTargetLanguages() === ['en']
     && $legacyOptions->shouldAutomaticallyTranslateTarget('en'),
     'A previously released SaaS runtime without lifecycle keys must retain legacy visible and automatic behavior.');
 
+require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+$activeClient = new Client($legacyOptions);
+$record = ['identity' => Client::configurationIdentityForOptions($legacyOptions), 'cursor' => '91',
+    'blockEpoch' => get_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, [])['en'] ?? 0,
+    'blocks' => [sha1('de|en|Rose') => true], 'blockReceipt' => str_repeat('b', 64)];
+update_option('deepglot_url_cache_invalidation_cursor', $record);
+$readQuery = static function (...$overrides) use ($activeClient) {
+    $activeClient->fetchRuntimeConfig(...$overrides);
+    parse_str(parse_url($GLOBALS['_deepglot_last_request']['url'], PHP_URL_QUERY), $query);
+    return $query;
+};
+$query = $readQuery();
+settingsSyncCheck(($query['cache_ack'] ?? '') === '1' && ($query['block_receipt'] ?? '') === $record['blockReceipt'],
+    'An active client must acknowledge its durable snapshot.');
+foreach ([[$legacyOptions->getApiKey()], [null, $legacyOptions->getApiBaseUrl()]] as $overrides) {
+    $query = $readQuery(...$overrides);
+    settingsSyncCheck(!isset($query['cache_ack']) && !isset($query['block_receipt']), 'Connection test acknowledged a block.');
+}
+$frenchOnly = $legacyOptions->all();
+$frenchOnly['target_languages'] = ['fr'];
+$frenchOnly['visible_target_languages'] = ['fr'];
+$frenchOnly['automatic_target_languages'] = ['fr'];
+update_option(Options::OPTION_KEY, $frenchOnly);
+update_option(TranslationCache::LANGUAGE_EPOCHS_OPTION, ['en' => $record['blockEpoch'] + 1]);
+$query = $readQuery();
+settingsSyncCheck($query['cache_after'] === '91' && ($query['cache_retire'] ?? '') === '1' && !isset($query['block_receipt']) && !isset($query['cache_ack']),
+    'Removing English must retain French feed progress without acknowledging a retired block.');
+$withEnglish = $frenchOnly;
+$withEnglish['target_languages'] = ['en', 'fr'];
+update_option(Options::OPTION_KEY, $withEnglish);
+$query = $readQuery();
+settingsSyncCheck($query['cache_after'] === '91' && !isset($query['block_receipt']),
+    'A recreated target must not rewind the project or attest to a previous generation.');
+
 fwrite(STDOUT, "ClientSettingsSyncTest: OK\n");

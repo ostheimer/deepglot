@@ -314,11 +314,9 @@ class HtmlTranslator
         // batch. Single-batch pages keep the simpler translate() path.
         //
         // Only a bounded number of batches is translated inline. Fresh
-        // translations are provider-bound work — measured from the jobspot.at
-        // webserver on 2026-08-03, a batch costs ~9s before the provider
-        // returns anything, plus ~0.9s per segment — so waiting for a whole
-        // cold page means a 25–40s render. Whatever is not translated inline
-        // is queued for background warming instead, which converges the page
+        // translations depend on provider latency. Waiting for all the
+        // batches of a cold page can delay rendering. Other batches are
+        // queued for background warming instead, which converges the page
         // on the next request rather than on this visitor's patience.
         $apiResults = [];
         $cacheOnlyMisses = [];

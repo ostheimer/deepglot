@@ -83,15 +83,14 @@ versionAssert(
     'Repository README must describe the stable release and customer-update boundary'
 );
 versionAssert(
-    str_contains(
-        $rootReadme,
-        'The currently documented live deployment on `meinhaushalt.at` is **v0.12.1** from commit `3b914007`, deployed on 2026-08-10'
-    ),
-    'Repository README must reflect the live-verified meinhaushalt.at deployment from HANDOFF.md'
+    !str_contains($rootReadme, 'The currently documented live deployment on ')
+        && str_contains($rootReadme, 'Historical warm-up verification covered v0.12.1 from commit `3b914007`, deployed on 2026-08-10'),
+    'Keep historical installation records out of the public distribution instructions'
 );
+$example = file_get_contents(__DIR__ . '/../includes/Api/RestApi.php');
 versionAssert(
-    !str_contains($rootReadme, 'The currently documented live deployment on `meinhaushalt.at` remains **v0.10.4**'),
-    'Repository README must not retain the superseded meinhaushalt.at v0.10.4 live state'
+    !preg_match('/curl\s+-u\s+"[^"]+:/', $example),
+    'Do not ship inline credentials in the REST documentation'
 );
 
 versionAssert(

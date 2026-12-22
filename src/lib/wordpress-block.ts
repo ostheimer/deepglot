@@ -14,6 +14,7 @@ export function digest(data: unknown) {
 
 type Site = {
   domain: string;
+  languages?: { id: string; langCode: string; isActive: boolean }[];
   settings?: {
     runtimeSyncApiKeyId: string | null;
     runtimeSyncSiteHost: string | null;
@@ -29,13 +30,14 @@ function clientSite(project: Site, keyId: string) {
 
 // An authenticated, expiring receipt for the last applied page. A version
 // string alone is not an acknowledgement of a successful cache write.
-export type BlockClient = { identity: string; site: string; synced: boolean };
+export type BlockClient = { identity: string; site: string; synced: boolean; retireOnly?: boolean; pausedGeneration?: string };
 export async function acknowledgePage(
   db: Pick<Prisma.TransactionClient, "apiIdempotencyRecord" | "apiKey">,
   key: { id: string; projectId: string; project: Site },
   query: URLSearchParams, cursor: bigint,
 ) {
-  if (query.get("cache_ack") !== "1") return null;
+  const retireOnly = query.get("cache_retire") === "1";
+  if (!retireOnly && query.get("cache_ack") !== "1") return null;
   const identity = { scope, keyHash: digest(key.projectId) };
   const host = clientSite(key.project, key.id);
   const proof = query.get("block_receipt") ?? "";
@@ -44,8 +46,19 @@ export async function acknowledgePage(
   if (!capable || (!key.project.settings?.runtimeSyncApiKeyId && await db.apiKey.count({
     where: { projectId: key.projectId, isActive: true, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
   }) !== 1)) {
-    await db.apiIdempotencyRecord.deleteMany({ where: identity });
+    if (!retireOnly) await db.apiIdempotencyRecord.deleteMany({ where: identity });
     return null;
+  }
+  const client = {
+    identity: digest([key.projectId, key.id, host]), site: digest([key.projectId, host]),
+    synced: key.project.settings?.runtimeSyncApiKeyId === key.id && !!key.project.settings.runtimeSyncSiteHost,
+  };
+  const english = key.project.languages?.find(language => language.langCode === "en");
+  if (retireOnly || (key.project.languages && !english?.isActive)) {
+    // A real sync that sees English disappear revokes the previous receipt.
+    // A read-only recovery probe must not create or change one.
+    if (!retireOnly) await db.apiIdempotencyRecord.deleteMany({ where: identity });
+    return { ...client, retireOnly: true, pausedGeneration: english?.isActive === false ? english.id : undefined };
   }
   const until = new Date(Date.now() + 30 * 60_000);
   const fields = {
@@ -55,10 +68,7 @@ export async function acknowledgePage(
   await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
   });
-  return {
-    identity: digest([key.projectId, key.id, host]), site: digest([key.projectId, host]),
-    synced: key.project.settings?.runtimeSyncApiKeyId === key.id && !!key.project.settings.runtimeSyncSiteHost,
-  };
+  return client;
 }
 
 export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: string) {
@@ -75,14 +85,26 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
     SELECT "requestHash", "expiresAt" FROM "ApiIdempotencyRecord"
     WHERE scope = ${scope} AND "keyHash" = ${digest(projectId)} FOR UPDATE
   `;
-  const proof = head?.cacheKey.startsWith(blockPrefix) ? pageProof(head) : "";
+  const group = head?.cacheKey.startsWith(blockPrefix) ? head : null;
   // Older installations do not always have a recorded sync origin. In
   // that case require a single active key, never choose between clients.
   const keys = project.apiKeys.filter(key => clientSite(project, key.id));
   if (keys.length !== 1 || !receipt || receipt.expiresAt <= new Date()) return null;
   const site = clientSite(project, keys[0].id);
-  if (!site || receipt.requestHash !== digest([keys[0].id, site, String(head?.id ?? 0), proof])) return null;
-  return { head, identity: digest([projectId, keys[0].id, site]), site: digest([projectId, site]) };
+  if (!site) return null;
+  const client = {
+    identity: digest([projectId, keys[0].id, site]), site: digest([projectId, site]),
+    synced: project.settings?.runtimeSyncApiKeyId === keys[0].id && !!project.settings.runtimeSyncSiteHost,
+  };
+  const matches = (proof: string) => receipt.requestHash === digest([keys[0].id, site, String(head?.id ?? 0), proof]);
+  if (!matches(group ? pageProof(group) : "")) {
+    // A client that has already consumed an old generation must not
+    // attest to its discarded values when English is added again.
+    const plan = group && readManifest(group);
+    if (!group || !plan || !sameClient(plan, client) || !matches("") ||
+        !await removedGeneration(tx, projectId, group, plan.ids)) return null;
+  }
+  return { head, identity: client.identity, site: client.site };
 }
 
 const manifest = z.object({
@@ -179,6 +201,25 @@ export async function publishBlock(
   return true;
 }
 
+function sameClient(plan: z.infer<typeof manifest>, client: BlockClient) {
+  return plan.site === client.site && (plan.client === client.identity || client.synced);
+}
+
+// A retained event can outlive a removed language. Require both the end
+// of that generation and the absence of every original member in one read.
+// Ordinary deletions, a paused language or partial loss are insufficient.
+async function removedGeneration(db: Reader, projectId: string, event: Event, ids: string[]) {
+  const [retired] = await db.$queryRaw<{ id: bigint }[]>`
+    SELECT e.id FROM "UrlCacheInvalidation" e
+    WHERE e."projectId" = ${projectId} AND e.id = ${event.id}
+      AND NOT EXISTS (SELECT 1 FROM "ProjectLanguage" l WHERE l."projectId" = e."projectId"
+                      AND l."langCode" = 'en' AND l."createdAt" <= e."createdAt")
+      AND NOT EXISTS (SELECT 1 FROM "Translation" t WHERE t."projectId" = e."projectId"
+                      AND t.id = ANY(${ids}::text[]))
+  `;
+  return !!retired;
+}
+
 export async function blockPage(db: Reader, projectId: string, event: Event, client: BlockClient) {
   const [latest] = await db.$queryRaw<Event[]>`
     SELECT id, "cacheKey", "urlPath" FROM "UrlCacheInvalidation"
@@ -188,9 +229,12 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
   const plan = latest && readManifest(latest);
   // Key rotation permits replay only after a recorded sync from the same
   // installation. A different installation cannot consume the old block.
-  if (!plan || plan.site !== client.site || (plan.client !== client.identity && !client.synced)) return null;
-  const current = await snapshot(db, projectId, plan);
+  if (!plan || !sameClient(plan, client)) return null;
+  const current = client.retireOnly && !client.pausedGeneration ? null : await snapshot(db, projectId, plan);
+  if (current && client.pausedGeneration) return { pausedGeneration: client.pausedGeneration };
   if (!current) {
+    if (await removedGeneration(db, projectId, latest, plan.ids)) return "retired" as const;
+    if (client.retireOnly && !client.pausedGeneration) return null;
     // A changed context, failed proof or oversized value is not a deletion.
     // Only retire a group when an absent member has a subsequent explicit
     // invalidation for its own digest in this project.

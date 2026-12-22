@@ -8,12 +8,8 @@ use Deepglot\Config\Options;
 /**
  * Background cache warming for translatable segments.
  *
- * Fresh translations are provider-bound work: on 2026-08-03 the Deepglot API
- * needed 13.2s for 20 fresh segments and 28.2s for 120. Doing all of that
- * inside the page request means either a visitor waits that long or the client
- * gives up and the page silently renders in the source language — the latter
- * is what happened on jobspot.at, permanently, because an aborted request
- * never reaches the cache and every later visitor repeats it.
+ * Waiting for every provider response can cause a page request to time out.
+ * An aborted request never reaches the cache, forcing a retry on each visit.
  *
  * `HtmlTranslator` therefore keeps only a bounded slice of the work inline and
  * hands the rest here. The queue is drained by a WP-Cron event that runs

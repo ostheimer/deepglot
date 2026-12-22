@@ -3,6 +3,7 @@
 namespace Deepglot\Api;
 
 use Deepglot\Config\Options;
+use Deepglot\Support\TranslationBlocks;
 
 class Client
 {
@@ -575,6 +576,22 @@ class Client
         );
     }
 
+    public const BLOCK_OWNER = 'deepglot_translation_block_owner';
+
+    /** Never acknowledge a snapshot the current language generation cannot read. */
+    public static function cacheCursorFor($record, string $identity): string
+    {
+        if (!is_array($record) || ($record['identity'] ?? '') !== $identity
+            || !preg_match('/^\d{1,20}$/D', (string) ($record['cursor'] ?? ''))) return '0';
+        // A pre-block version can rewrite the cursor without preserving any
+        // members. Replay from the start on re-upgrade in that case.
+        if (!isset($record['blocks']) && get_option(self::BLOCK_OWNER, null) === $identity) return '0';
+        if (isset($record['resumeGeneration']) && $record['resumeGeneration'] === TranslationBlocks::englishGeneration()) return '0';
+        if (isset($record['blockEpoch']) && TranslationBlocks::retired($record)) return (string) $record['cursor'];
+        if ((!empty($record['blocks']) || isset($record['blockReceipt'])) && !TranslationBlocks::values($record)) return '0';
+        return (string) $record['cursor'];
+    }
+
     public function fetchRuntimeConfig(?string $apiKeyOverride = null, ?string $baseUrlOverride = null)
     {
         $apiKey = $apiKeyOverride !== null ? trim($apiKeyOverride) : trim($this->options->getApiKey());
@@ -588,14 +605,21 @@ class Client
 
         $cursorRecord = get_option('deepglot_url_cache_invalidation_cursor', []);
         $identity = self::configurationIdentityFor($apiKey, $baseUrl);
-        $cacheAfter = is_array($cursorRecord)
-            && ($cursorRecord['identity'] ?? '') === $identity
-            && preg_match('/^\d{1,20}$/D', (string) ($cursorRecord['cursor'] ?? '')) === 1
-                ? (string) $cursorRecord['cursor'] : '0';
-
+        $cacheAfter = self::cacheCursorFor($cursorRecord, $identity);
+        $capability = '';
+        if ($apiKeyOverride === null && $baseUrlOverride === null && function_exists('get_site_url')
+            && $this->options->isEnabled() && $this->options->getSourceLanguage() === 'de'
+            && self::configurationIdentityForOptions($this->options) === $identity) {
+            $english = in_array('en', $this->options->getTargetLanguages(), true);
+            $capability = '&cache_blocks=1&cache_host=' . rawurlencode(get_site_url())
+                . ($english ? '&cache_ack=1' : '&cache_retire=1');
+            if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {
+                $capability .= '&block_receipt=' . rawurlencode((string) $cursorRecord['blockReceipt']);
+            }
+        }
         return $this->request(
             'GET',
-            '/plugin/runtime-config?api_key=' . rawurlencode($apiKey) . '&cache_after=' . rawurlencode($cacheAfter) . '&cache_values=1',
+            '/plugin/runtime-config?api_key=' . rawurlencode($apiKey) . '&cache_after=' . rawurlencode($cacheAfter) . '&cache_values=1' . $capability,
             null,
             $baseUrl
         );

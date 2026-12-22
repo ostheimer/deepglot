@@ -28,9 +28,8 @@ use WP_Error;
  * • WordPress Application Passwords are supported out-of-the-box via Basic Auth.
  * • A transient-based rate limiter (60 req / min per user) prevents abuse.
  *
- * Authentication example (curl):
- *   curl -u "Redaktion:N8gb 3NYA dfWe qKug ekFN wZuQ" \
- *        https://www.jobspot.at/wp-json/deepglot/v1/status
+ * Use application passwords over HTTPS on your own site.
+ * The authenticated status route is /wp-json/deepglot/v1/status.
  */
 class RestApi
 {

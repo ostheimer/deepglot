@@ -51,7 +51,7 @@ export async function wordpressCacheEvents(
   }) : [];
   const byId = new Map(current.filter(row => row.isManual || replayableRestoration(row)).map(row => [row.id, row]));
   const entries: Array<typeof page[number]["entry"] & {
-    block?: Exclude<Awaited<ReturnType<typeof blockPage>>, null | "deleted">["block"];
+    block?: Exclude<Awaited<ReturnType<typeof blockPage>>, null | "deleted" | "retired" | { pausedGeneration: string }>["block"];
     replacement?: { sourceLang: string; value: string; paths: string[] };
   }> = [];
   if (rows[0]?.cacheKey.startsWith(blockPrefix)) {
@@ -60,6 +60,12 @@ export async function wordpressCacheEvents(
     // cold restart. Skip only a superseded, unresolvable page, without any
     // content or success receipt. Never skip a pending head or expose a
     // partial replacement to a legacy reader.
+    if (whole && typeof whole === "object" && "pausedGeneration" in whole) {
+      return { entries, skippedTo: String(rows[0].id), pausedGeneration: whole.pausedGeneration, hasMore: rows.length > 1 };
+    }
+    if (whole === "retired") {
+      return { entries, skippedTo: String(rows[0].id), retired: true, hasMore: rows.length > 1 };
+    }
     if (whole === "deleted" && rows.length > 1) {
       return { entries, hasMore: true, skippedTo: String(rows[0].id) };
     }
