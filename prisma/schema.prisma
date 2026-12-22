@@ -107,6 +107,7 @@ model Organization {
   members      OrganizationMember[]
   projects     Project[]
   subscription Subscription?
+  workspaceOffer WorkspaceOffer?
   usageRecords UsageRecord[]
   translationBatchLogs TranslationBatchLog[]
   usageAlerts  UsageAlert[]
@@ -731,6 +732,28 @@ model ApiKey {
 
 // ─── Stripe Subscriptions ─────────────────────────────────────────────────
 
+/// One private checkout per workspace. The public link never contains a Stripe URL or code.
+model WorkspaceOffer {
+  id String @id @default(uuid())
+  organizationId String @unique
+  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  plan Plan
+  firstYearCents Int
+  renewalCents Int
+  extraWords Int
+  expiresAt DateTime
+  stripeCustomerId String? @unique
+  annualPriceId String?
+  setupPriceId String?
+  promotionId String?
+  sessionId String? @unique
+  redeemedSubscriptionId String? @unique
+  redeemedAt DateTime?
+  createdAt DateTime @default(now())
+  expiredAt DateTime?
+  syncRevision Int @default(0)
+}
+
 model Subscription {
   id                   String             @id @default(cuid())
   stripeCustomerId     String             @unique
@@ -740,6 +763,10 @@ model Subscription {
   status               SubscriptionStatus @default(INACTIVE)
   plan                 Plan               @default(FREE)
   wordsLimit           Int                @default(10000) // words per month
+  // Only the unspent balance carries forward. Usage already includes this month's debit.
+  initialWordsRemaining Int?
+  initialWordsDebited Int @default(0)
+  initialWordsMonth Int?
   createdAt            DateTime           @default(now())
   updatedAt            DateTime           @updatedAt
 

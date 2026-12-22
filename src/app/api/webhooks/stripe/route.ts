@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { stripe } from "@/lib/stripe";
+import { expireOffer, redeemOffer, syncOfferSubscription } from "@/lib/workspace-offer-sync";
 import { db } from "@/lib/db";
 import {
   BILLING_PLANS,
@@ -77,9 +78,14 @@ export async function POST(req: NextRequest) {
 
   try {
     switch (event.type) {
+      case "checkout.session.expired":
+        await expireOffer(event.data.object);
+        break;
+      case "checkout.session.async_payment_succeeded":
       case "checkout.session.completed": {
         const session = event.data.object as Stripe.Checkout.Session;
-        await handleCheckoutCompleted(session);
+        if (session.metadata?.workspaceOffer) await redeemOffer(session);
+        else if (event.type === "checkout.session.completed") await handleCheckoutCompleted(session);
         break;
       }
 
@@ -300,7 +306,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
 
 async function handleInvoicePaid(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId)) return;
 
   const autoAttempt = await activeAutoUpgradeAttempt(stripeSubscriptionId);
   if (autoAttempt && autoAttempt.stripeInvoiceId === invoice.id &&
@@ -321,7 +327,7 @@ async function handleInvoicePaid(invoice: Stripe.Invoice) {
 
 async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId)) return;
 
   const autoAttempt = await db.autoUpgradeAttempt.findFirst({ where: { stripeSubscriptionId, stripeInvoiceId: invoice.id }, orderBy: { createdAt: "desc" } });
   if (autoAttempt && failedInvoiceIsUpgradeInvoice(autoAttempt, invoice.id)) {
@@ -347,6 +353,7 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
 }
 
 async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
+  if (await syncOfferSubscription(subscription.id)) return;
   const dbSubscription = await db.subscription.findUnique({
     where: { stripeSubscriptionId: subscription.id },
   });
@@ -364,6 +371,7 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
 }
 
 async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
+  if (await syncOfferSubscription(subscription.id)) return;
   // Untracked subscriptions must be ignored, not updated: an orphaned
   // duplicate is deliberately kept out of the DB (the alert's metadata write
   // triggers exactly this event for it), and subscriptions created directly

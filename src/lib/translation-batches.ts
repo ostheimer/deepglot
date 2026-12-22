@@ -1,5 +1,6 @@
 import { Prisma, type UsageRecord, type TranslationBatchLog } from "@prisma/client";
 
+import { getEffectiveWordsLimit } from "./billing-plans";
 import { db } from "@/lib/db";
 import { assertPostgresTextFields } from "@/lib/postgres-text";
 
@@ -54,6 +55,25 @@ export async function incrementUsageRecord({
 
   await assertCurrentWorkspace(tx, projectId, organizationId);
 
+  // Serialize charges across projects. Debit only the part above the usual
+  // monthly allowance and persist that debit in the usage transaction.
+  const [grant] = await tx.$queryRaw<Array<{
+    status: "ACTIVE" | "PAST_DUE"; wordsLimit: number; initialWordsRemaining: number;
+    initialWordsDebited: number; initialWordsMonth: number | null;
+  }>>`SELECT status, "wordsLimit", "initialWordsRemaining", "initialWordsDebited", "initialWordsMonth"
+      FROM "Subscription" WHERE "organizationId" = ${organizationId}
+      AND "initialWordsRemaining" IS NOT NULL FOR UPDATE`;
+  if (grant) {
+    if (grant.initialWordsMonth && grant.initialWordsMonth > month) throw Error("Stale usage month");
+    const aggregate = await tx.usageRecord.aggregate({ where: { organizationId, month }, _sum: { words: true } });
+    const used = aggregate._sum.words ?? 0;
+    if (used + words > getEffectiveWordsLimit(grant, month)) throw Error("Offer quota exceeded");
+    const prior = grant.initialWordsMonth === month ? grant.initialWordsDebited : 0;
+    const debit = Math.min(words, Math.max(0, used + words - grant.wordsLimit - prior));
+    if (debit) await tx.subscription.update({ where: { organizationId }, data: {
+      initialWordsRemaining: { decrement: debit }, initialWordsMonth: month, initialWordsDebited: prior + debit,
+    } });
+  }
   const client = tx ?? db;
 
   return client.usageRecord.upsert({

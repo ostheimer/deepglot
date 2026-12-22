@@ -1,0 +1,106 @@
+import type Stripe from "stripe";
+import { db } from "./db";
+import { stripe } from "./stripe";
+import { BILLING_PLANS, tryResolvePlanKeyByStripePriceId } from "./billing-plans";
+import { matchesPaidOffer, testOffersEnabled } from "./workspace-offer";
+
+export async function expireOffer(event: Stripe.Checkout.Session) {
+  if (!testOffersEnabled() || event.livemode || event.status !== "expired" || !event.metadata?.workspaceOffer)
+    return;
+  await db.workspaceOffer.updateMany({
+    where: { id: event.metadata.workspaceOffer, sessionId: event.id, redeemedAt: null, expiredAt: null },
+    data: { expiredAt: new Date() },
+  });
+}
+
+// Checkout can complete before the payment, and invoice.paid can arrive first.
+// Only a settled original session can atomically mint the one-time balance.
+export async function redeemOffer(event: Stripe.Checkout.Session) {
+  if (!testOffersEnabled() || event.livemode || event.payment_status !== "paid") return;
+  const offer = await db.workspaceOffer.findUnique({ where: { sessionId: event.id } });
+  if (
+    !offer ||
+    offer.expiredAt ||
+    offer.redeemedAt ||
+    event.metadata?.workspaceOffer !== offer.id ||
+    event.customer !== offer.stripeCustomerId
+  )
+    return;
+  const session = await stripe.checkout.sessions.retrieve(event.id);
+  if (typeof session.subscription !== "string" || typeof session.invoice !== "string") return;
+  const [sub, invoice] = await Promise.all([
+    stripe.subscriptions.retrieve(session.subscription),
+    stripe.invoices.retrieve(session.invoice),
+  ]);
+  if (!matchesPaidOffer(offer, session, sub, invoice) || offer.plan === "PROFESSIONAL") {
+    throw Error("Offer payment did not match");
+  }
+  const plan = offer.plan;
+  await db.$transaction(async (tx) => {
+    const claimed = await tx.workspaceOffer.updateMany({
+      where: { id: offer.id, redeemedAt: null, expiredAt: null, sessionId: event.id },
+      data: { redeemedAt: new Date(), redeemedSubscriptionId: sub.id },
+    });
+    if (!claimed.count) return;
+    const updated = await tx.subscription.updateMany({
+      where: { organizationId: offer.organizationId, stripeSubscriptionId: null, plan: "FREE" },
+      data: {
+        stripeCustomerId: offer.stripeCustomerId!,
+        stripeSubscriptionId: sub.id,
+        stripePriceId: offer.annualPriceId,
+        plan,
+        status: "ACTIVE",
+        stripeCurrentPeriodEnd: new Date(sub.items.data[0].current_period_end * 1000),
+        wordsLimit: BILLING_PLANS[plan].wordsLimit,
+        initialWordsRemaining: offer.extraWords,
+      },
+    });
+    if (!updated.count) throw Error("Offer workspace changed");
+    await tx.organization.update({ where: { id: offer.organizationId }, data: { plan } });
+  });
+}
+
+// Read the current object even for failed, delayed and duplicate events. Never
+// replay old status/price snapshots and never mint a second grant on renewal.
+export async function syncOfferSubscription(id: string, retry = true): Promise<boolean> {
+  if (!testOffersEnabled()) return false;
+  const offer = await db.workspaceOffer.findUnique({ where: { redeemedSubscriptionId: id } });
+  if (!offer || offer.plan === "PROFESSIONAL") return false;
+  const sub = await stripe.subscriptions.retrieve(id);
+  if (sub.livemode || sub.customer !== offer.stripeCustomerId || sub.metadata.workspaceOffer !== offer.id)
+    return true;
+  const item = sub.items.data[0];
+  const canceled = sub.status === "canceled" || sub.status === "incomplete_expired";
+  const pricePlan =
+    item?.price.id === offer.annualPriceId ? offer.plan : tryResolvePlanKeyByStripePriceId(item?.price.id);
+  const plan = canceled ? "FREE" : pricePlan;
+  if (!plan) throw Error("Unknown offer price");
+  const status = canceled ? "CANCELED" : sub.status === "active" ? "ACTIVE" : "PAST_DUE";
+  const applied = await db.$transaction(async (tx) => {
+    const claimed = await tx.workspaceOffer.updateMany({
+      where: { id: offer.id, syncRevision: offer.syncRevision },
+      data: { syncRevision: { increment: 1 } },
+    });
+    if (!claimed.count) return false;
+    const updated = await tx.subscription.updateMany({
+      where: { organizationId: offer.organizationId, stripeSubscriptionId: id, status: { not: "CANCELED" } },
+      data: {
+        plan,
+        status,
+        stripePriceId: item?.price.id,
+        stripeCurrentPeriodEnd: item ? new Date(item.current_period_end * 1000) : null,
+        wordsLimit: BILLING_PLANS[plan].wordsLimit,
+        ...(canceled ? { initialWordsRemaining: null, initialWordsDebited: 0, initialWordsMonth: null } : {}),
+      },
+    });
+    if (updated.count) await tx.organization.update({ where: { id: offer.organizationId }, data: { plan } });
+    return true;
+  });
+  // Another delivery committed during the remote read. Refresh instead of
+  // writing an older snapshot. A further conflict asks Stripe to retry.
+  if (!applied) {
+    if (!retry) throw Error("Concurrent offer reconciliation");
+    return syncOfferSubscription(id, false);
+  }
+  return true;
+}
