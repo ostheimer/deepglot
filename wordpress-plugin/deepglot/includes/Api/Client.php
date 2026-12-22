@@ -4,6 +4,7 @@ namespace Deepglot\Api;
 
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationBlocks;
+use Deepglot\Support\TranslationChain;
 
 class Client
 {
@@ -613,6 +614,7 @@ class Client
             $english = in_array('en', $this->options->getTargetLanguages(), true);
             $capability = '&cache_blocks=1&cache_host=' . rawurlencode(get_site_url())
                 . ($english ? '&cache_ack=1' : '&cache_retire=1');
+            if ($english && class_exists(TranslationChain::class)) $capability .= TranslationChain::query($identity, $cacheAfter);
             if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {
                 $capability .= '&block_receipt=' . rawurlencode((string) $cursorRecord['blockReceipt']);
             }

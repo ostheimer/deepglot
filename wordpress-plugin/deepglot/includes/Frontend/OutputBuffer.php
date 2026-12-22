@@ -112,6 +112,7 @@ class OutputBuffer
 
         $editorMode = $this->isEditorMode();
         $editorSegments = [];
+        $confirm = null;
 
         // Step 1: translate text nodes. Pass the page URL (SaaS URL analytics,
         // issue #147 found it was always empty) and the visitor's bot code —
@@ -126,7 +127,7 @@ class OutputBuffer
             $html = $translated['html'];
             $editorSegments = $translated['segments'];
         } else {
-            $html = $this->translator->translateSourcePage($html, $targetLanguage, $requestUrl, $bot);
+            $html = $this->translator->translateSourcePage($html, $targetLanguage, $requestUrl, $bot, $this->router->getOriginalRequestUri(), $confirm);
         }
 
         $this->emitUrlSyncDiagnostics($targetLanguage);
@@ -227,12 +228,12 @@ class OutputBuffer
                 $requestUrl
             );
         } catch (\Throwable $exception) {
-            return $translatedHtml;
+            $filteredHtml = null;
         }
 
-        return is_string($filteredHtml) && trim($filteredHtml) !== ''
-            ? $filteredHtml
-            : $translatedHtml;
+        $output = is_string($filteredHtml) && trim($filteredHtml) !== '' ? $filteredHtml : $translatedHtml;
+        if ($confirm !== null) $confirm($output, $translatedHtml);
+        return $output;
     }
 
     /**

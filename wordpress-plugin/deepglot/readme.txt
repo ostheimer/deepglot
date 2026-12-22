@@ -4,7 +4,7 @@ Tags: translation, multilingual, language switcher, localization, machine transl
 Requires at least: 6.0
 Tested up to: 7.1
 Requires PHP: 8.0
-Stable tag: 0.12.21
+Stable tag: 0.12.22
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -92,6 +92,8 @@ Settings synchronization sends the configured API key, site URL, WordPress-owned
 
 Runtime refresh sends the configured API key and receives one atomic project snapshot containing its version, source and target languages, automatic redirect, AI disclosure, and automatic-translation policy, plus URL and selector exclusions, regular-expression exclusions, translated URL-slug mappings, and active-language media URL replacements scoped to that API key's project. When a project manager explicitly adopts the switcher in the dashboard, runtime refresh returns a versioned switcher configuration and revision; local WordPress edits are preserved and reported as conflicts. The plugin can also request the public supported-languages list without an API key.
 
+For German to English corrections, the regular runtime request also reports a hashed installation identifier and language generation. When a project manager requests a check of one page, the plugin compares the selected text on a complete public render. It returns two hashes for the displayed values, their order and the surrounding text during the next settings refresh. This check does not send the text or visitor identifiers.
+
 Starting the Visual Editor verifies its token through the project-scoped `editor-sessions/verify` endpoint. Saving a manual translation sends the token, original and translated text, source and target language codes, and the request URL to the project-scoped `manual-translations` endpoint.
 
 Deepglot returns translated text, language and quota status, and the synchronized project configuration described above. Review the service policies before enabling the hosted service:
@@ -100,6 +102,10 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Privacy policy: https://deepglot.ai/privacy
 
 == Changelog ==
+
+= 0.12.22 =
+* Checks repeated passages and their neighbors on a public page before applying larger groups of corrections.
+* Keeps the previous version visible if a group arrives incomplete or out of order.
 
 = 0.12.21 =
 * Keeps related translation corrections and undo together across retries and interrupted cache updates.
@@ -259,6 +265,9 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Added independent switcher instances, templates, visual placement, AMP handling, and a multilingual sitemap.
 
 == Upgrade Notice ==
+
+= 0.12.22 =
+Update the hosted service first. Keep WP-Cron enabled for confirmations. Older clients cannot apply larger groups.
 
 = 0.12.21 =
 Upgrade the hosted service before using grouped corrections. Keep WP-Cron enabled for recovery and acknowledgement.

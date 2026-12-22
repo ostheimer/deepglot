@@ -8,6 +8,7 @@ use Deepglot\Support\BotDetector;
 use Deepglot\Support\HtmlDocument;
 use Deepglot\Support\RequestInput;
 use Deepglot\Support\TranslationCache;
+use Deepglot\Support\TranslationChain;
 use Deepglot\Support\TranslationWarmer;
 
 /**
@@ -192,10 +193,10 @@ class HtmlTranslator
     }
 
     /** Full public HTML response entrypoint; cache hits still report source. */
-    public function translateSourcePage(string $html, string $targetLanguage, string $requestUrl = '', int $bot = 0): string
+    public function translateSourcePage(string $html, string $targetLanguage, string $requestUrl = '', int $bot = 0, ?string $originalUri = null, ?callable &$confirm = null): string
     {
         if ($this->sourceObserver === null) return $this->translate($html, $targetLanguage, $requestUrl, $bot);
-        return $this->translateDocument($html, $targetLanguage, false, $requestUrl, $bot, false, true)['html'];
+        return $this->translateDocument($html, $targetLanguage, false, $requestUrl, $bot, false, true, $originalUri, $confirm)['html'];
     }
 
     /**
@@ -239,7 +240,9 @@ class HtmlTranslator
         string $requestUrl = '',
         int $bot = 0,
         bool $forceSynchronous = false,
-        bool $observeSource = false
+        bool $observeSource = false,
+        ?string $originalUri = null,
+        ?callable &$confirm = null
     ): array
     {
         $this->lastPendingSegmentCount = 0;
@@ -282,6 +285,11 @@ class HtmlTranslator
         $jsonLdMutations = $this->jsonLd->collect($doc, $targetLanguage, $sourceLang);
 
         if (empty($nodes) && empty($attrs) && empty($jsonLdMutations)) {
+            if ($observeSource && $originalUri && $sourceLang === 'de' && $targetLanguage === 'en'
+                && class_exists(TranslationChain::class)) {
+                $confirm = TranslationChain::prepare(Client::configurationIdentityForOptions($this->options), $originalUri,
+                    $requestUrl, $html, [], [], [], [], 'strval');
+            }
             if ($observeSource) $this->reportSourceInventory([], $sourceLang, $targetLanguage, $requestUrl, $html, $sourceCaptureMicros);
             return ['html' => $html, 'segments' => []];
         }
@@ -413,6 +421,13 @@ class HtmlTranslator
         }
 
         $all = array_merge($cached, $apiResults);
+
+        if ($observeSource && $originalUri && $sourceLang === 'de' && $targetLanguage === 'en'
+            && class_exists(TranslationChain::class)) {
+            $confirm = TranslationChain::prepare(Client::configurationIdentityForOptions($this->options), $originalUri,
+                $requestUrl, $html, $nodes, $attrs, $jsonLdStrings, $all,
+                static fn($original, $value) => self::withSourceSpacing($original, $value));
+        }
 
         if (empty($all) && empty($jsonLdMutations)) {
             return ['html' => $html, 'segments' => []];

@@ -138,6 +138,11 @@ final class TranslationBlocks
         return $wpdb->last_error ? false : maybe_unserialize($raw);
     }
 
+    public static function currentProbe()
+    {
+        return self::stored(TranslationChain::PROBE);
+    }
+
     private static function matchesStorage(array $record): bool
     {
         return (self::stored(self::CURSOR) ?? []) === $record;
@@ -216,6 +221,26 @@ final class TranslationBlocks
         return get_option(self::CURSOR, []) === $next;
     }
 
+    private static function completeChain(array $block, string $id, string $path): bool
+    {
+        $generation = self::englishGeneration();
+        if (!$generation || ($block['generation'] ?? null) !== $generation
+            || !is_array($block['parts'] ?? null)
+            || count($block['parts']) !== (int) ceil($block['count'] / 16)) return false;
+        $bytes = 0;
+        foreach (array_chunk($block['members'], 16) as $index => $members) {
+            $part = [];
+            foreach ($members as $member) {
+                $bytes += strlen($member['value'] ?? '');
+                if ($bytes > 256 * 1024) return false;
+                $part[] = [$member['cacheKey'], isset($member['value']) ? hash('sha256', $member['value']) : 'source'];
+            }
+            $data = [$id, $path, $block['receipt'], $generation, $block['count'], $index, $part];
+            if (($block['parts'][$index] ?? null) !== hash('sha256', json_encode($data, JSON_UNESCAPED_SLASHES))) return false;
+        }
+        return true;
+    }
+
     public static function apply(array $batch, Options $options, string $identity, string $cursor): bool
     {
         $prior = get_option(self::CURSOR, []);
@@ -247,13 +272,15 @@ final class TranslationBlocks
         $entry = $batch['entries'][0];
         $block = $entry['block'] ?? null;
         $path = $entry['urlPath'] ?? null;
-        if (!is_array($block) || ($block['version'] ?? null) !== 1 || isset($entry['replacement'])
+        $chain = ($block['version'] ?? null) === 2;
+        if (!is_array($block) || (!$chain && ($block['version'] ?? null) !== 1) || isset($entry['replacement'])
+            || (!$chain && (isset($block['parts']) || isset($block['generation'])))
             || ($block['sourceLang'] ?? '') !== 'de' || ($entry['targetLang'] ?? '') !== 'en'
             || $options->getSourceLanguage() !== 'de' || !in_array('en', $options->getTargetLanguages(), true)
             || !is_string($path) || strlen($path) > 2048 || !preg_match('~^/en/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*$~D', $path)
             || preg_match('~^/en/wp-(admin|includes|json|content)(/|$)~i', $path)
             || !is_string($block['receipt'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $block['receipt'])
-            || !is_array($block['members'] ?? null) || !$block['members'] || count($block['members']) > 16
+            || !is_array($block['members'] ?? null) || !$block['members'] || count($block['members']) > ($chain ? 128 : 16)
             || ($block['count'] ?? 0) !== count($block['members'])) return false;
 
         $changes = [];
@@ -271,13 +298,16 @@ final class TranslationBlocks
                 $changes[$key] = base64_encode($value);
             }
         }
+        if ($chain && !self::completeChain($block, $id, $path)) return false;
+        $existing = self::values($next);
+        if (!empty($next['blocks']) && !$existing) return false;
         // Keep the old cursor until the exact page has been invalidated. An
         // interruption between the two commits replays the full page safely.
         if (get_option(Client::BLOCK_OWNER, null) !== $identity) {
             update_option(Client::BLOCK_OWNER, $identity, false);
             if (get_option(Client::BLOCK_OWNER, null) !== $identity) return false;
         }
-        $next['blocks'] = $changes + self::values($next);
+        $next['blocks'] = $changes + $existing;
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
         unset($next['resumeGeneration']);
