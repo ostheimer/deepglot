@@ -621,3 +621,199 @@ test("manager edits and restores one checked block without splitting the deliver
     await close();
   }
 });
+
+test("observed chain commits 117 changes and one control together, with exact non-source restore", options, async () => {
+  const { db, projectId, user, data, events, close } = await fixture();
+  try {
+    const { blockPatchSchema, updateTranslationBlock } = await import("@/lib/translation-block");
+    const { digest, probeScope } = await import("@/lib/wordpress-block");
+    const { generateApiKey } = await import("@/lib/api-keys");
+    const { GET } = await import("@/app/api/plugin/runtime-config/route");
+    const { NextRequest } = await import("next/server");
+    const { createHash } = await import("node:crypto");
+    const issued = await generateApiKey({ projectId, name: "Fixture" });
+    let rawKey = issued.rawKey;
+    const { domain } = await db.project.findUniqueOrThrow({ where: { id: projectId } });
+    const { id: generation } = await db.projectLanguage.findFirstOrThrow({ where: { projectId } });
+    const path = "/en/flowers/";
+    const installation = crypto.randomUUID();
+    const install = createHash("sha256").update(installation).digest("hex");
+    const runtime = async (after = "0", receipt = "", extra: Record<string, string> = {}) => {
+      const query = new URLSearchParams({ cache_after: after, cache_values: "1", cache_host: domain,
+        cache_blocks: "1", cache_ack: "1", cache_chains: "2", chain_install: install,
+        chain_generation: generation, block_receipt: receipt, ...extra });
+      const result = await GET(new NextRequest("https://example.test/?" + query, {
+        headers: { authorization: "Bearer " + rawKey },
+      }));
+      assert.equal(result.status, 200);
+      return result.json();
+    };
+    const source = Array.from({ length: 118 }, (_, i) => "Blume Nummer " + i);
+    const old = source.map((_, i) => "Flower number " + (i + 1));
+    const target = old.map((v, i) => i === 117 ? v : "Flower number " + i);
+    const inserted = await db.translation.createManyAndReturn({ data: source.map((s, i) => data(s, old[i])) });
+    const rows = source.map(s => inserted.find(row => row.originalText === s)!);
+    const neighbor = await db.translation.create({ data: data("Am Rand", "At the edge") });
+    const block = rows.map((row, i) => ({
+      translationId: row.id, originalHash: row.originalHash, expectedUpdatedAt: row.updatedAt.toISOString(),
+      expectedText: old[i], ...(i === 117 ? { control: true, paths: [] } : { translatedText: target[i] }),
+    }));
+    const order = [...rows.map((_, i) => i), 8, 23, 12, 8];
+    const send = (step: string, items: unknown[] = block, sequence = order) =>
+      updateTranslationBlock(projectId, rows[0].id, user.id,
+        blockPatchSchema.parse({ path, block: items, chain: { step, order: sequence, context, installation } }));
+    const denied = (step: string, items: unknown[] = block, sequence = order) =>
+      assert.rejects(send(step, items, sequence), { code: "INVALID_TRANSITION" });
+    const context = digest("neighbors");
+    const keys = source.map(s => createHash("sha1").update("de|en|" + s).digest("hex"));
+    const proof = (nonce: string, values = old, indices = order) => ({
+      chain_view: digest([nonce, indices.map(i => [keys[i], createHash("sha256").update(values[i]).digest("hex")])]),
+      chain_context: context,
+    });
+    const where = { scope: probeScope, keyHash: digest(projectId) };
+    await runtime();
+    const mismatch = blockPatchSchema.parse({ path, block, chain: {
+      step: "observe", order, installation: crypto.randomUUID(), context,
+    } });
+    await assert.rejects(updateTranslationBlock(projectId, rows[0].id, user.id, mismatch), { code: "INVALID_TRANSITION" });
+    await db.translationContext.create({ data: { translationId: rows[0].id, urlPath: path } });
+    await runtime("0", "", { cache_chains: "" });
+    await denied("observe");
+    await runtime("0", "", { chain_generation: "previous" });
+    await denied("observe");
+    await runtime();
+    await denied("prepare");
+    await db.translation.update({ where: { id: rows[0].id }, data: { workflowStatus: "APPROVED" } });
+    await denied("observe");
+    await db.translation.update({ where: { id: rows[0].id }, data: {
+      workflowStatus: "MACHINE", updatedAt: rows[0].updatedAt,
+    } });
+    await db.translation.update({ where: { id: rows[1].id }, data: {
+      translatedText: "__DEEPGLOT_GLOSSARY_0__", updatedAt: rows[1].updatedAt,
+    } });
+    await denied("observe", block.map((v, i) => i === 1 ? { ...v, expectedText: "__DEEPGLOT_GLOSSARY_0__" } : v));
+    await db.translation.update({ where: { id: rows[1].id }, data: {
+      translatedText: old[1], updatedAt: rows[1].updatedAt,
+    } });
+    assert.deepEqual(await send("observe"), []);
+    const probe = (await runtime()).chainProbe;
+    assert.deepEqual(probe.keys, keys);
+    const presence = { scope: "wordpress-chain-presence-v2", keyHash: digest(projectId) };
+    const registration = () => db.apiIdempotencyRecord.findFirstOrThrow({ where: presence });
+    const expiresAt = new Date(Date.now() + 60_000);
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt } });
+    const competitor = { chain_install: digest("other") };
+    assert.equal((await runtime("0", "", competitor)).chainProbe, undefined);
+    assert.deepEqual((await registration()).expiresAt, expiresAt, "a competitor cannot keep the owner alive");
+    const previous = (await registration()).requestHash;
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt: new Date(0) } });
+    await runtime("0", "", competitor);
+    assert.notEqual((await registration()).requestHash, previous);
+    assert.equal((await registration()).status, "COMPLETED");
+    await db.apiIdempotencyRecord.updateMany({ where: presence, data: { expiresAt: new Date(0) } });
+    await runtime();
+    assert.equal((await registration()).requestHash, previous);
+    await runtime("0", "", competitor);
+    await runtime("0", "", proof(probe.nonce));
+    await denied("prepare");
+    await db.apiIdempotencyRecord.updateMany({
+      where: { scope: "wordpress-chain-presence-v2", keyHash: digest(projectId) },
+      data: { leaseExpiresAt: new Date(0) },
+    });
+    await runtime("0", "", proof(probe.nonce, old, order.slice(1)));
+    await denied("prepare");
+    await runtime("0", "", proof(probe.nonce, old, [...order].reverse()));
+    await denied("prepare");
+    await runtime("0", "", proof(probe.nonce));
+    await db.apiIdempotencyRecord.updateMany({ where, data: { expiresAt: new Date(0) } });
+    await denied("prepare");
+    await send("observe");
+    const fresh = (await runtime()).chainProbe;
+    await runtime("0", "", proof(fresh.nonce));
+    await denied("prepare", block.map((v, i) => i === 2 ? { ...v, translatedText: "Other" } : v));
+    assert.deepEqual(await send("prepare"), []);
+    const result = await runtime();
+    const prepared = result.cacheInvalidations.entries[0];
+    assert.equal(prepared.block.version, 2);
+    assert.equal(prepared.block.parts.length, 8);
+    assert.equal(prepared.block.count, 118);
+    const first = keys.slice(0, 16).map((key, i) => [key, createHash("sha256").update(old[i]).digest("hex")]);
+    const part = (count: number) => digest([prepared.id, path, prepared.block.receipt, generation, count, 0, first]);
+    assert.notEqual(prepared.block.parts[0], part(16));
+    assert.equal(prepared.block.parts[0], part(118));
+    assert.equal(result.chainProbe.after, prepared.id);
+    assert.deepEqual(prepared.block.members.map((v: {value:string}) => v.value), old);
+    assert.equal((await runtime("0", "", { cache_chains: "" })).cacheInvalidations.blocked, true);
+    await denied("edit");
+    const valid = proof(result.chainProbe.nonce);
+    await runtime(prepared.id, prepared.block.receipt, { ...valid, chain_context: digest("changed") });
+    await denied("edit");
+    await runtime(prepared.id, prepared.block.receipt, valid);
+    const existing = { translationId: rows[0].id, urlPath: path };
+    await db.translationContext.deleteMany({ where: existing });
+    await denied("edit");
+    await db.translationContext.create({ data: existing });
+    const other = { translationId: rows[70].id, urlPath: "/en/other/" };
+    await db.translationContext.create({ data: other });
+    await denied("edit");
+    await db.translationContext.deleteMany({ where: other });
+    assert.equal(await db.translationContentRevision.count({ where: { translationId: { in: rows.map(r => r.id) } } }), 0);
+    // An unrelated cursor movement requires a new preparation and receipt.
+    const extra = await db.urlCacheInvalidation.create({ data: {
+      projectId, urlPath: "/en/other/", cacheKey: encodeWordpressCacheInvalidationKey("de", "en", neighbor.originalText),
+    } });
+    await runtime(String(extra.id));
+    await denied("edit");
+    await send("observe");
+    const resume = (await runtime(String(extra.id))).chainProbe;
+    await runtime(String(extra.id), "", proof(resume.nonce));
+    await send("prepare");
+    const resumed = await runtime(String(extra.id));
+    const replacement = resumed.cacheInvalidations.entries[0];
+    await runtime(replacement.id, replacement.block.receipt, proof(resumed.chainProbe.nonce));
+    const both = await Promise.allSettled([send("edit"), send("edit")]);
+    assert.equal(both.filter(v => v.status === "fulfilled").length, 1, JSON.stringify(both).slice(0, 250));
+    const saved = await db.translation.findMany({ where: { projectId }, include: { contentRevisions: true, contexts: true } });
+    const undo = block.map((b, i) => {
+      const r = saved.find(s => s.id === b.translationId)!;
+      assert.equal(r.translatedText, target[i]);
+      assert.equal(r.contentRevisions.length, i === 117 ? 0 : 1);
+      if (i === 117) return b;
+      assert.deepEqual(r.contexts.map(c => c.urlPath), [path]);
+      return { ...b, expectedUpdatedAt: r.updatedAt.toISOString(), translatedText: old[i],
+        expectedText: target[i], undoRevisionId: r.contentRevisions[0].id };
+    });
+    await denied("edit");
+    const edited = (await runtime(replacement.id, replacement.block.receipt)).cacheInvalidations.entries[0];
+    assert.deepEqual(edited.block.members.map((v: {value:string}) => v.value), target);
+    const rotated = await generateApiKey({ projectId, name: "Rotated fixture" });
+    await db.apiKey.update({ where: { id: issued.apiKey.id }, data: { isActive: false } });
+    rawKey = rotated.rawKey;
+    assert.equal((await runtime()).cacheInvalidations.blocked, true);
+    await db.projectSettings.create({ data: {
+      projectId, runtimeSyncApiKeyId: rotated.apiKey.id, runtimeSyncSiteHost: domain,
+    } });
+    assert.equal((await runtime()).cacheInvalidations.entries[0].block.version, 2);
+    await runtime(edited.id, edited.block.receipt);
+    await denied("restore", undo);
+    await denied("observe", undo.slice(0, -1), order.filter(i => i !== 117));
+    await send("observe", undo);
+    const back = (await runtime(edited.id, edited.block.receipt)).chainProbe;
+    await runtime(edited.id, edited.block.receipt, proof(back.nonce, target));
+    assert.equal((await send("restore", undo)).length, 117);
+    const restored = await db.translation.findMany({ where: { projectId } });
+    for (const [i, row] of rows.entries()) {
+      const r = restored.find(v => v.id === row.id)!;
+      assert.equal(r.translatedText, old[i]);
+      assert.equal(r.isManual, false);
+      assert.equal(r.source, row.source);
+      assert.equal(r.workflowStatus, row.workflowStatus);
+    }
+    assert.deepEqual(restored.find(r => r.id === neighbor.id), neighbor);
+    assert.equal((await events()).length, 5);
+    const replay = (await runtime()).cacheInvalidations.entries[0];
+    assert.deepEqual(replay.block.members.map((v: {value:string}) => v.value), old);
+    assert.equal(await db.auditEvent.count({ where: { projectId, action: "translation.content_updated" } }), 234);
+    assert.equal(await db.usageRecord.count({ where: { projectId } }), 0);
+  } finally { await close(); }
+});

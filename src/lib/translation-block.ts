@@ -23,10 +23,24 @@ const control = segment.extend({ control: z.literal(true), paths: z.array(path).
 export const blockPatchSchema = z.object({
   path,
   prepare: z.literal(true).optional(),
-  block: z.array(z.union([change, control])).min(1).max(16),
-}).strict().refine(({ block, prepare }) => {
+  chain: z.object({
+    installation: z.string().uuid(),
+    context: z.string().regex(/^[a-f0-9]{64}$/),
+    step: z.enum(["observe", "prepare", "edit", "restore"]),
+    order: z.array(z.number().int().min(0).max(127)).min(1).max(256),
+  }).strict().optional(),
+  block: z.array(z.union([change, control])).min(1).max(128),
+}).strict().refine(({ block, prepare, chain, path }) => {
   const writes = block.filter((item): item is z.infer<typeof change> => "translatedText" in item);
-  return writes.length >= 1 && !(prepare && writes[0].undoRevisionId) && writes.length <= 8 && writes[0] === block[0] &&
+  if (chain) {
+    if (prepare || !/^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/.test(path) ||
+        /^\/en\/wp-(?:admin|includes|json|content)(?:\/|$)/i.test(path) ||
+        chain.order.some(i => i >= block.length) || new Set(chain.order).size !== block.length ||
+        (chain.step !== "observe" && (chain.step === "restore") !== !!writes[0]?.undoRevisionId) ||
+        // Reserve room for every revision ID and a canonical timestamp on undo.
+        Buffer.byteLength(JSON.stringify(block)) > (writes[0]?.undoRevisionId ? 216 : 192) * 1024) return false;
+  } else if (block.length > 16 || writes.length > 8) return false;
+  return writes.length >= 1 && !(prepare && writes[0].undoRevisionId) && writes[0] === block[0] &&
     new Set(block.map(item => item.translationId)).size === block.length &&
     writes.every(item => !!item.undoRevisionId === !!writes[0].undoRevisionId) &&
     block.every(item => !("control" in item) || new Set(item.paths).size === item.paths.length);
@@ -39,6 +53,10 @@ function conflict(): never {
 export async function updateTranslationBlock(
   projectId: string, anchor: string, actorUserId: string, input: z.infer<typeof blockPatchSchema>,
 ) {
+  if (input.chain) {
+    const { updateChain } = await import("./translation-chain");
+    return updateChain(projectId, anchor, actorUserId, { ...input, chain: input.chain });
+  }
   const { db } = await import("./db");
   const { block, path } = input;
   if (block[0].translationId !== anchor) conflict();
