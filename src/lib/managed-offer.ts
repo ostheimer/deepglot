@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { OrganizationMember, Prisma, WorkspaceOffer } from "@prisma/client";
+import type { OrganizationMember, Prisma, Subscription, WorkspaceOffer } from "@prisma/client";
 
 type Owner = Pick<OrganizationMember, "id" | "userId" | "organizationId">;
 type Offer = Pick<WorkspaceOffer, "id" | "organizationId">;
@@ -21,6 +21,14 @@ export function managedOfferId(owner: Owner) {
 
 export function isManagedOffer(id: string) {
   return id.startsWith(prefix);
+}
+
+export function hasActiveManagedSubscription(
+  sub: Pick<Subscription, "status" | "stripeSubscriptionId" | "initialWordsRemaining"> | null | undefined,
+  offer: Pick<WorkspaceOffer, "id" | "redeemedAt" | "redeemedSubscriptionId"> | null | undefined,
+) {
+  return sub?.status === "ACTIVE" && sub.initialWordsRemaining != null && !!sub.stripeSubscriptionId &&
+    !!offer?.redeemedAt && offer.redeemedSubscriptionId === sub.stripeSubscriptionId && isManagedOffer(offer.id);
 }
 
 // Only internal preparation and settlement may check the original owner
