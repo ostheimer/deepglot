@@ -1,3 +1,4 @@
+import { offerEnabledFor } from "@/lib/workspace-offer";
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 import type { LocaleSearchParams } from "@/lib/request-locale";
@@ -33,6 +34,7 @@ export async function authorizeBillingCommand(input: {
   workspaceId: string;
   action: "CHECKOUT" | "CANCEL" | "ADDRESS" | "PORTAL";
   priceId?: string;
+  offerId?: string;
 }) {
   return db.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${input.workspaceId} FOR UPDATE`;
@@ -41,6 +43,17 @@ export async function authorizeBillingCommand(input: {
       include: { organization: { include: { subscription: true } } },
     });
     if (membership?.role !== "OWNER" && membership?.role !== "ADMIN") return null;
+    if (input.action === "CHECKOUT") {
+      const offer = await tx.workspaceOffer.findUnique({ where: { organizationId: input.workspaceId } });
+      if (input.offerId) {
+        if (!offer || !offerEnabledFor(offer) || offer.id !== input.offerId || offer.redeemedAt || offer.expiredAt || offer.expiresAt <= new Date() ||
+            offer.annualPriceId !== input.priceId) return null;
+      } else if (offer && !offer.redeemedAt && !offer.expiredAt &&
+          (offer.sessionId || offer.expiresAt > new Date())) {
+        // Link expiry alone does not rule out an asynchronous payment.
+        return null;
+      }
+    }
     const subscription = membership.organization.subscription;
     const targetRef = input.action === "CHECKOUT" ? input.priceId ?? null
       : input.action === "CANCEL" ? subscription?.stripeSubscriptionId ?? null
@@ -53,5 +66,8 @@ export async function authorizeBillingCommand(input: {
       targetRef,
     } });
     return { commandId: command.id, organization: membership.organization, targetRef };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  // Take a fresh snapshot after the organization lock. Serializable can
+  // otherwise retain a pre-lock snapshot while an offer is being provisioned.
+  }, { isolationLevel: input.action === "CHECKOUT"
+    ? Prisma.TransactionIsolationLevel.ReadCommitted : Prisma.TransactionIsolationLevel.Serializable });
 }

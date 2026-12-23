@@ -39,6 +39,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import dotenv from "dotenv";
 import type Stripe from "stripe";
+import { REQUIRED_STRIPE_WEBHOOK_EVENTS } from "../src/lib/stripe-acceptance";
 
 import {
   BILLING_PLANS,
@@ -125,13 +126,7 @@ const PAID_PLAN_INPUT: Array<{
   };
 });
 
-const WEBHOOK_EVENTS = [
-  "checkout.session.completed",
-  "invoice.paid",
-  "invoice.payment_failed",
-  "customer.subscription.deleted",
-  "customer.subscription.updated",
-];
+const WEBHOOK_EVENTS = [...REQUIRED_STRIPE_WEBHOOK_EVENTS];
 
 async function main() {
   const apiKey = secretKey as string;

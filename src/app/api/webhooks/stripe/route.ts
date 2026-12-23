@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { stripe } from "@/lib/stripe";
+import { closeFailedOffer, expireOffer, redeemOffer, syncOfferSubscription } from "@/lib/workspace-offer-sync";
 import { db } from "@/lib/db";
 import {
   BILLING_PLANS,
@@ -75,11 +76,25 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Ungültige Webhook-Signatur" }, { status: 400 });
   }
 
+  // Test events must never be resolved using live credentials, or vice versa.
+  const keyMode = /^(?:sk|rk)_(live|test)_/.exec(process.env.STRIPE_SECRET_KEY ?? "")?.[1];
+  if (keyMode && event.livemode !== (keyMode === "live")) {
+    return NextResponse.json({ error: "Falscher Zahlungsmodus" }, { status: 400 });
+  }
+
   try {
     switch (event.type) {
+      case "checkout.session.async_payment_failed":
+        await closeFailedOffer(event.data.object);
+        break;
+      case "checkout.session.expired":
+        await expireOffer(event.data.object);
+        break;
+      case "checkout.session.async_payment_succeeded":
       case "checkout.session.completed": {
         const session = event.data.object as Stripe.Checkout.Session;
-        await handleCheckoutCompleted(session);
+        if (session.metadata?.workspaceOffer) await redeemOffer(session);
+        else if (event.type === "checkout.session.completed") await handleCheckoutCompleted(session);
         break;
       }
 
@@ -97,12 +112,15 @@ export async function POST(req: NextRequest) {
 
       case "customer.subscription.deleted": {
         const subscription = event.data.object as Stripe.Subscription;
+        await closeFailedOffer(subscription);
         await handleSubscriptionDeleted(subscription);
         break;
       }
 
       case "customer.subscription.updated": {
         const subscription = event.data.object as Stripe.Subscription;
+        if (subscription.status === "incomplete_expired" || subscription.status === "canceled")
+          await closeFailedOffer(subscription);
         await handleSubscriptionUpdated(subscription);
         break;
       }
@@ -123,8 +141,8 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ received: true });
-  } catch (error) {
-    console.error("[Stripe Webhook] Verarbeitungsfehler:", error);
+  } catch {
+    console.error("[Stripe Webhook] Verarbeitungsfehler", event.type);
     return NextResponse.json({ error: "Webhook-Verarbeitungsfehler" }, { status: 500 });
   }
 }
@@ -300,7 +318,7 @@ async function handleCheckoutCompleted(session: Stripe.Checkout.Session) {
 
 async function handleInvoicePaid(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId, invoice.customer)) return;
 
   const autoAttempt = await activeAutoUpgradeAttempt(stripeSubscriptionId);
   if (autoAttempt && autoAttempt.stripeInvoiceId === invoice.id &&
@@ -321,7 +339,7 @@ async function handleInvoicePaid(invoice: Stripe.Invoice) {
 
 async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
   const stripeSubscriptionId = getSubscriptionIdFromInvoice(invoice);
-  if (!stripeSubscriptionId) return;
+  if (!stripeSubscriptionId || await syncOfferSubscription(stripeSubscriptionId, invoice.customer)) return;
 
   const autoAttempt = await db.autoUpgradeAttempt.findFirst({ where: { stripeSubscriptionId, stripeInvoiceId: invoice.id }, orderBy: { createdAt: "desc" } });
   if (autoAttempt && failedInvoiceIsUpgradeInvoice(autoAttempt, invoice.id)) {
@@ -347,6 +365,7 @@ async function handleInvoicePaymentFailed(invoice: Stripe.Invoice) {
 }
 
 async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
+  if (await syncOfferSubscription(subscription.id, subscription.customer)) return;
   const dbSubscription = await db.subscription.findUnique({
     where: { stripeSubscriptionId: subscription.id },
   });
@@ -364,6 +383,7 @@ async function handleSubscriptionDeleted(subscription: Stripe.Subscription) {
 }
 
 async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
+  if (await syncOfferSubscription(subscription.id, subscription.customer)) return;
   // Untracked subscriptions must be ignored, not updated: an orphaned
   // duplicate is deliberately kept out of the DB (the alert's metadata write
   // triggers exactly this event for it), and subscriptions created directly
@@ -374,10 +394,7 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
     select: { organizationId: true },
   });
   if (!tracked) {
-    console.warn(
-      "[Stripe Webhook] customer.subscription.updated for untracked subscription, ignoring:",
-      subscription.id
-    );
+    console.warn("[Stripe Webhook] Ignoring untracked subscription update");
     return;
   }
 

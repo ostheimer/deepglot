@@ -13,7 +13,7 @@ import { buildTranslationContext } from "./translation-context-settings";
 import { needsRecovery, resolveTranslationProviderConfig, validateTranslationProviderConfig } from "./translation-config";
 import { countWords } from "./translation-types";
 import type { TranslateTextsInput } from "./translation-types";
-import { getUsageMonthKey, incrementUsageRecord } from "./translation-batches";
+import { OfferQuotaExceeded, getUsageMonthKey, incrementUsageRecord } from "./translation-batches";
 import { consumeTranslateWordVelocity, getTranslateWordVelocityPolicy, releaseTranslateWordVelocity } from "./rate-limit";
 import { translateWorkspaceSuggestionOnce } from "./translation";
 import { REPORTED_TYPE_GROUPS } from "./translation-reported-types";
@@ -134,8 +134,14 @@ async function readAiScope(input: { projectId: string; userId: string; translati
         expectedSettingsUpdatedAt: project.settings?.updatedAt.toISOString() ?? null,
         provider: config.provider, model: config.model || config.provider, input: dispatchInput,
       }, true);
-      await incrementUsageRecord({ organizationId: project.organizationId, projectId: input.projectId,
-        words, month, tx });
+      try {
+        await incrementUsageRecord({ organizationId: project.organizationId, projectId: input.projectId,
+          words, month, tx });
+      } catch (error) {
+        if (error instanceof OfferQuotaExceeded)
+          throw new TranslationWorkflowError("INVALID_TRANSITION", "Monthly translation quota is exhausted.");
+        throw error;
+      }
       // Commit quota and the irreversible spend marker together. A crash after
       // this transaction can never reclaim the same preview for another call.
       const marked = await tx.$executeRaw`

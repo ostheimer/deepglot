@@ -34,6 +34,13 @@ export async function deleteProjectWithAiSpendGuard(projectId: string, userId: s
     }
     await appendProjectAuditEvent(tx, { projectId, actorUserId: userId,
       action: "project.deleted", category: "project" });
+    // The cascading deletion removes usage rows. Remove their contribution
+    // to the current ceiling too, without refunding any spent initial words.
+    await tx.$executeRaw`UPDATE "Subscription" s SET "initialWordsDebited" =
+      GREATEST(0, s."initialWordsDebited" - u.words)
+      FROM "UsageRecord" u WHERE u."projectId" = ${projectId}
+        AND u."organizationId" = s."organizationId" AND u.month = s."initialWordsMonth"
+        AND s."initialWordsDebited" > 0`;
     await tx.project.delete({ where: { id: projectId } });
     // AiSpendReservation.projectId is immutable historical text, without a
     // live Project FK; settled organization spend survives this deletion.

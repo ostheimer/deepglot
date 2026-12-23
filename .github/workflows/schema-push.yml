@@ -38,7 +38,6 @@ on:
         default: "current"
         options:
           - current
-          - predeploy-offer
       plan_digest:
         description: "For apply=true: the reviewed target/schema/SQL digest printed by the plan run."
         type: string
@@ -89,7 +88,6 @@ jobs:
       - name: Resolve schema commit
         run: |
           head="$(git rev-parse HEAD)"
-          echo "MAIN_REVISION=$head" >> "$GITHUB_ENV"
           echo "Workflow code and dependencies: main commit $head"
           echo "::notice title=Main workflow commit::$head"
           if [ "$APPLY" = "true" ] && [ "$SCHEMA_SHA" != "$head" ]; then
@@ -98,7 +96,6 @@ jobs:
           fi
           case "$TARGET_SCHEMA_CHOICE" in
             current) target_schema="$GITHUB_WORKSPACE/prisma/schema.prisma" ;;
-            predeploy-offer) target_schema="$GITHUB_WORKSPACE/prisma/predeploy-offer.prisma" ;;
             *) echo "::error::Unknown target schema choice."; exit 1 ;;
           esac
           echo "::notice title=Schema source::$target_schema from reviewed main commit $head"
@@ -187,10 +184,6 @@ jobs:
             })().catch((error) => { console.error(error.message); process.exit(1); });
           '
 
-      - name: Require the public schema before planning the production offer change
-        if: inputs.target == 'production' && inputs.target_schema == 'predeploy-offer'
-        run: node --import tsx -e 'try { require("./src/lib/offer-schema-stage.ts").productionOfferUrl(process.env.DEEPGLOT_DATABASE_URL) } catch { process.exit(1) }'
-
       - name: Plan (SQL diff, live database → schema.prisma)
         id: plan
         run: |
@@ -228,14 +221,8 @@ jobs:
       - name: Guard against destructive SQL
         run: node --import tsx scripts/check-schema-plan-safety.ts
 
-      - name: Apply reviewed staged offer schema
-        if: inputs.apply && inputs.target_schema == 'predeploy-offer'
-        env:
-          PREVIEW_TARGET_SHA256: ${{ vars.PREVIEW_TARGET_SHA256 }}
-        run: node --import tsx scripts/apply-offer-schema.ts
-
       - name: Apply schema
-        if: inputs.apply && inputs.target_schema == 'current'
+        if: ${{ inputs.apply }}
         run: |
           if [ "${{ steps.plan.outputs.plan_empty }}" = "true" ]; then
             echo "nothing to apply"

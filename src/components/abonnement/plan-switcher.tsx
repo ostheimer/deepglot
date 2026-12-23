@@ -24,12 +24,13 @@ function euros(cents: number | null | undefined): number | null {
 
 interface Props {
   currentPlan: BillingPlanKey;
+  individual?: boolean;
   /** Whether the org already has a Stripe customer (enables the portal). */
   hasStripeCustomer: boolean;
   workspaceId?: string;
 }
 
-export function PlanSwitcher({ currentPlan, hasStripeCustomer, workspaceId }: Props) {
+export function PlanSwitcher({ currentPlan, hasStripeCustomer, workspaceId, individual }: Props) {
   const locale = useLocale();
   const [yearly, setYearly] = useState(false);
   const [pending, setPending] = useState<string | null>(null);
@@ -141,7 +142,7 @@ export function PlanSwitcher({ currentPlan, hasStripeCustomer, workspaceId }: Pr
                 <p className="text-sm font-semibold text-gray-900">
                   {plan.name}
                 </p>
-                <p className="text-xs text-gray-500 mt-0.5">
+                {!(individual && isCurrent) && <p className="text-xs text-gray-500 mt-0.5">
                   {price === null ? null : <>€{price}</>}
                   {yearly && yearlyTotal !== null ? (
                     <span className="text-gray-400">
@@ -156,7 +157,7 @@ export function PlanSwitcher({ currentPlan, hasStripeCustomer, workspaceId }: Pr
                       {locale === "de" ? "/Mo." : "/mo."}
                     </span>
                   )}
-                </p>
+                </p>}
               </div>
 
               {isCurrent ? (

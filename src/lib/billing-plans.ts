@@ -313,15 +313,18 @@ export function getStripePriceIdFromEnv(
  */
 export function getEffectiveWordsLimit(
   subscription:
-    | { status: SubscriptionStatus; wordsLimit: number }
+    | { status: SubscriptionStatus; wordsLimit: number; initialWordsRemaining?: number | null;
+        initialWordsMonth?: number | null; initialWordsDebited?: number | null }
     | null
-    | undefined
+    | undefined,
+  month = Number(new Date().toISOString().slice(0, 7).replace("-", ""))
 ): number {
   const freeLimit = BILLING_PLANS.FREE.wordsLimit;
   if (!subscription) return freeLimit;
 
   if (subscription.status === "ACTIVE" || subscription.status === "TRIALING") {
-    return subscription.wordsLimit;
+    return subscription.wordsLimit + (subscription.initialWordsRemaining ?? 0) +
+      (subscription.initialWordsMonth === month ? subscription.initialWordsDebited ?? 0 : 0);
   }
 
   return Math.min(subscription.wordsLimit, freeLimit);

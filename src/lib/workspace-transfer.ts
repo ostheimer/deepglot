@@ -43,7 +43,7 @@ async function transferState(client: Client, actorUserId: string, projectId: str
       id: true, name: true, members: { where: { userId: actorUserId }, select: { role: true } },
     } });
   const destination = await client.organization.findUnique({ where: { id: destinationId }, select: {
-      id: true, name: true, plan: true, subscription: { select: { status: true, wordsLimit: true } },
+      id: true, name: true, plan: true, subscription: { select: { status: true, wordsLimit: true, initialWordsRemaining: true, initialWordsMonth: true, initialWordsDebited: true } },
       members: { select: { userId: true, role: true } },
       _count: { select: { projects: true } },
     } });

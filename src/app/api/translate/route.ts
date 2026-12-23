@@ -33,6 +33,7 @@ import { germanToEnglish, prepareTranslationBatch, usableSavedText } from "@/lib
 import {
   getUsageMonthKey,
   incrementUsageRecord,
+  OfferQuotaExceeded,
   recordTranslationBatch,
   upsertTranslatedUrlHit,
 } from "@/lib/translation-batches";
@@ -1237,6 +1238,15 @@ export async function executeAuthenticatedTranslateRequest(
           return apiProblem({ status: 409, title: "URL preview expired", detail: "Translation or URL context changed during provider work. No result was stored; provider cost may have occurred.", code: "stale_url_preview", instance: "/api/translate" });
         }
       } catch (error) {
+        if (error instanceof OfferQuotaExceeded) {
+          await maybeSendQuotaAlerts({
+            organizationId: project.organizationId, organizationName: project.organization.name,
+            month: currentMonth, thresholds: [100], wordsUsed: error.used, wordsLimit: error.limit,
+            signal: AbortSignal.timeout(5_000),
+          });
+          return apiProblem({ status: 402, title: "Quota exhausted", detail: "Monatliches Wortlimit erreicht",
+            code: "quota_exhausted", instance: "/api/translate", extensions: { used: error.used, limit: error.limit } });
+        }
         // The provider completed successfully before persistence began. Keep
         // the velocity charge even when persistence fails: the paid upstream
         // work is real, and refunding it would make retry loops bypass the

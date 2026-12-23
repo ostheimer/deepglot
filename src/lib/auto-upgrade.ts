@@ -102,7 +102,7 @@ export async function maybeAutoUpgradeAfterUsage(organizationId: string, month: 
     interval, maxPriceCents: preference.maxPriceCents, usedWords: usage._sum.words ?? 0,
     status: subscription.status, customerId: subscription.stripeCustomerId,
     subscriptionId: subscription.stripeSubscriptionId, cancelAtPeriodEnd: false, hasPendingUpdate: false });
-  if (!decision || !subscription.stripeSubscriptionId || !subscription.stripePriceId) return "ineligible" as const;
+  if (!decision || subscription.initialWordsRemaining != null || !subscription.stripeSubscriptionId || !subscription.stripePriceId) return "ineligible" as const;
   const fromPriceId = getStripePriceIdFromEnv(decision.from, interval, env);
   const toPriceId = getStripePriceIdFromEnv(decision.to, interval, env);
   if (!fromPriceId || !toPriceId || subscription.stripePriceId !== fromPriceId) return "configuration_changed" as const;

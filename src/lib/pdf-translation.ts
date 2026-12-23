@@ -477,7 +477,7 @@ export async function translateProjectPdf(
   const prepared = await prepareProjectPdf(input);
   const { db, project, parsed, dispatchInput, langTo } = prepared;
 
-  const { getUsageMonthKey, incrementUsageRecord, recordTranslationBatch } =
+  const { getUsageMonthKey, incrementUsageRecord, recordTranslationBatch, OfferQuotaExceeded } =
     await import("@/lib/translation-batches");
   const enforcement = currentAiBudgetEnforcementState();
   if (enforcement === "active") {
@@ -679,6 +679,9 @@ export async function translateProjectPdf(
       );
     });
   } catch (error) {
+    if (error instanceof OfferQuotaExceeded) {
+      throw new PdfTranslationError("The PDF would exceed the organization's monthly word quota.", "quota_exhausted", 402);
+    }
     console.error("[pdf-translation] Usage persistence failed:", error);
     throw new PdfTranslationError(
       "The translated PDF could not be finalized.",
