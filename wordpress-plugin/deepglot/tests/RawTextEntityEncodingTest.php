@@ -600,9 +600,15 @@ $widget = '<html><body><div class="cc-window" data-nosnippet="true"><script>x="<
 $protectedWidget = $guarded->translate($widget, 'en');
 rawAssert(str_contains($protectedWidget, 'data-deepglot-stock-only=') && str_contains($protectedWidget, 'Folgetext')
     && $guarded->getLastPendingSegmentCount() === 1 && defined('DONOTCACHEPAGE'), 'Dynamic and full-page caches respect visible misses');
-$client->sentTexts = [];
-$once = $pipeline->process($inline, 'en');
-$twice = $pipeline->process($once, 'en');
-rawAssert($articleFrom($twice) === $articleFrom($once) && str_contains($twice, $tabs), 'A second page pass must not submit re-encoded JSON-LD');
+foreach (['', ' translate="yes"', ' translate=""'] as $setting) {
+    $once = $pipeline->process(str_replace('<html>', '<html' . $setting . '>', $inline), 'en');
+    $twice = $pipeline->process($once, 'en');
+    rawAssert($articleFrom($twice) === $articleFrom($once) && str_contains($twice, $tabs), 'A second page pass must not submit re-encoded JSON-LD');
+}
+$legacyUtf8 = str_replace("\xf6", "Ö", $latinScript);
+rawAssert(str_contains($pipeline->processSource($legacyUtf8), "<script>x='<i>Ö</i>'</script>"), 'Preserve valid UTF-8 bytes under a conflicting declaration');
+
+$legacySchema = str_replace('</head>', '<script type="application/ld+json">{"@type":"Article","headline":"Titel"}</script></head>', $latinScript);
+rawAssert($articleFrom($pipeline->process($legacySchema, 'en'))['headline'] === '[en] Titel', 'Legacy charset still allows structured text translation');
 
 fwrite(STDOUT, "RawTextEntityEncodingTest: OK\n");

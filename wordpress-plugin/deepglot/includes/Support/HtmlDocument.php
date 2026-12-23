@@ -89,6 +89,7 @@ class HtmlDocument
         // Restore before collecting translations: JSON-LD needs its real text
         // node. Assigning data avoids a second parse (including entity decoding).
         if ($bodies) {
+            $legacyEncoding = !in_array(strtolower((string) $doc->encoding), ['', 'utf-8', 'utf8'], true);
             foreach (['script', 'style'] as $name) {
                 foreach ($doc->getElementsByTagName($name) as $element) {
                     $node = $element->firstChild;
@@ -96,7 +97,20 @@ class HtmlDocument
                         $body = $bodies[$node->data];
                         // Invalid UTF-8 or an embedded NUL can truncate the
                         // serializer. Keep these bytes out of libxml entirely.
-                        if (str_contains($body, "\0") || preg_match('//u', $body) !== 1) {
+                        // A legacy serializer would also transcode a valid
+                        // UTF-8 byte sequence a second time.
+                        if ($legacyEncoding && function_exists('mb_convert_encoding') && !str_contains($body, "\0")
+                            && strtolower(trim($element->getAttribute('type'))) === 'application/ld+json') {
+                            // Structured data must still be readable by the
+                            // translator. Mirror the document's input codec.
+                            try {
+                                $node->data = mb_convert_encoding($body, 'UTF-8', $doc->encoding);
+                                continue;
+                            } catch (\ValueError $unsupportedEncoding) {
+                                // Preserve opaque bytes if mbstring cannot decode the declaration.
+                            }
+                        }
+                        if ($legacyEncoding || str_contains($body, "\0") || preg_match('//u', $body) !== 1) {
                             self::$opaque ??= new \WeakMap();
                             self::$opaque[$doc] ??= [];
                             self::$opaque[$doc][$node->data] = $body;
