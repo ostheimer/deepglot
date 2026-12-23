@@ -736,3 +736,11 @@ Active plan limits and prices are configured in `src/lib/billing-plans.ts`. Stri
 
 - Run `npm run check:docs-language` to verify that Markdown documentation stays in English.
 - The CI / CD workflow also runs the same check automatically on pushes and pull requests.
+
+### Staged offer schema
+
+The temporary `predeploy-offer` selection is independent of the runtime schema. Compare it with the feature branch before rollout. Only a byte-identical match to the reviewed additive SQL or an empty plan is accepted. Use separate protected plan and apply runs on the same main revision. The execution copy explicitly qualifies application objects in the public schema. Check the target fingerprint, revision, both SQL forms and digest independently before each apply. Never reuse a Preview digest for Production.
+
+Preview requires temporary structure visibility. After review, the Preview owner can render the fixed, no-SQL-input routine privately with `node --import tsx scripts/offer-preview-owner.ts <verified-preview-branch> <reviewed-digest>`. Inspect it before installation. Use the protected workflow for the actual apply. Remove the newly installed function and its empty schema immediately after use. On success require an empty control plan while structure visibility still includes the new table. Immediately afterwards (or on any failure) revoke the temporary REFERENCES grant on the new table and restore all previous grants. Verify effective permissions before a fresh feature Preview build. Stop if target identity, privileges, or the SQL differ.
+
+Production needs separate authorization, an exclusive release window and a tested rollback to the previous compatible deployment. Keep additive columns and the new table during application rollback. Do not remove data. Confirm an empty control plan and check the existing application before releasing the feature. Remove the staged files and selector when adopting the identical runtime schema.
