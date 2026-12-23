@@ -119,6 +119,8 @@ export async function POST(req: NextRequest) {
 
       case "customer.subscription.updated": {
         const subscription = event.data.object as Stripe.Subscription;
+        if (subscription.status === "incomplete_expired" || subscription.status === "canceled")
+          await closeFailedOffer(subscription);
         await handleSubscriptionUpdated(subscription);
         break;
       }
@@ -392,10 +394,7 @@ async function handleSubscriptionUpdated(subscription: Stripe.Subscription) {
     select: { organizationId: true },
   });
   if (!tracked) {
-    console.warn(
-      "[Stripe Webhook] customer.subscription.updated for untracked subscription, ignoring:",
-      subscription.id
-    );
+    console.warn("[Stripe Webhook] Ignoring untracked subscription update");
     return;
   }
 

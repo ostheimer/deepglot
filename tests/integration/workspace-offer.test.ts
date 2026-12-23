@@ -163,10 +163,20 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     t.mock.method(stripe.invoices, "retrieve", async () => invoice);
     await redeemOffer({ ...session, payment_status: "unpaid" });
     session.payment_status = "unpaid";
-    await assert.rejects(closeFailedOffer(session), /settlement pending/);
+    const { POST } = await import("@/app/api/webhooks/stripe/route");
+    process.env.STRIPE_WEBHOOK_SECRET = randomUUID();
+    const deliver = async (type: string, object: unknown) => {
+      const body = JSON.stringify({ type, livemode: false, data: { object } });
+      const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: process.env.STRIPE_WEBHOOK_SECRET! });
+      return POST(new Request("https://example.invalid/api/webhooks/stripe", {
+        method: "POST", headers: { "stripe-signature": signature }, body,
+      }) as import("next/server").NextRequest);
+    };
+    sub.status = "incomplete";
+    assert.equal((await deliver("checkout.session.async_payment_failed", session)).status, 500);
     assert.equal(await authorizeBillingCommand({ ...input, offerId: undefined }), null);
     sub.status = "incomplete_expired";
-    await closeFailedOffer(session);
+    assert.equal((await deliver("customer.subscription.updated", { ...sub, object: "subscription" })).status, 200);
     assert.ok(await authorizeBillingCommand({ ...input, offerId: undefined }));
     await db.workspaceOffer.update({ where: { organizationId }, data: { expiredAt: null } });
     sub.status = "active";
