@@ -1,3 +1,7 @@
+export function stripeWebhookUrl(webhookBaseUrl: string) {
+  return new URL("/api/webhooks/stripe", webhookBaseUrl).toString();
+}
+
 export type StripeAcceptanceMode = "test" | "live";
 
 export type StripeAcceptanceEnv = {
@@ -43,7 +47,7 @@ const PRICE_KEYS = [
  * Maps each price-id env key to the Stripe billing interval the product is
  * supposed to advertise. Matches the script that creates the prices.
  */
-const PRICE_INTERVAL: Record<(typeof PRICE_KEYS)[number], "month" | "year"> = {
+export const PRICE_INTERVAL: Record<(typeof PRICE_KEYS)[number], "month" | "year"> = {
   STRIPE_PRICE_STARTER_MONTHLY: "month",
   STRIPE_PRICE_STARTER_YEARLY: "year",
   STRIPE_PRICE_BUSINESS_MONTHLY: "month",

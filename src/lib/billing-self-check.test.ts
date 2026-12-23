@@ -1,0 +1,157 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { BILLING_PLAN_KEYS, BILLING_PLANS } from "./billing-plans";
+import { CANONICAL_APP_HOST } from "./canonical-host";
+import { REQUIRED_STRIPE_WEBHOOK_EVENTS, stripeWebhookUrl } from "./stripe-acceptance";
+import {
+  checkBilling, checkWindow, publishCheck, fingerprint, type Reader,
+} from "./billing-self-check";
+
+const make = () => {
+  const account = randomUUID();
+  const origin = "https://" + CANONICAL_APP_HOST;
+  const destination = stripeWebhookUrl(origin);
+  const secret = randomUUID();
+  const expected = fingerprint(account);
+  const env: Record<string, string> = {
+    NODE_ENV: "production", VERCEL_ENV: "production", VERCEL_GIT_COMMIT_REF: "main",
+    VERCEL_GIT_COMMIT_MESSAGE: "Abrechnungsprüfung im Betriebsfenster 2026-12-23T19:00Z (#123)",
+    AUTH_URL: origin, CRON_SECRET: secret,
+    STRIPE_SECRET_KEY: ["rk", "live", randomUUID()].join("_"),
+    NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ["pk", "live", randomUUID()].join("_"),
+    STRIPE_WEBHOOK_SECRET: ["whsec", randomUUID()].join("_"),
+  };
+  const periods = new Map<string, string>();
+  const plans = new Map<string, string>();
+  for (const plan of BILLING_PLAN_KEYS) {
+    for (const interval of ["monthly", "yearly"] as const) {
+      const key = BILLING_PLANS[plan].stripePriceIdEnvKeys[interval];
+      if (!key) continue;
+      const id = ["price", randomUUID().replaceAll("-", "")].join("_");
+      env[key] = id;
+      plans.set(id, plan);
+      periods.set(id, interval === "monthly" ? "month" : "year");
+    }
+  }
+  const endpoint = { url: destination, status: "enabled", livemode: true, enabled_events: [...REQUIRED_STRIPE_WEBHOOK_EVENTS] };
+  const reader: Reader = {
+    account: async () => ({ id: account }),
+    price: async id => ({
+      id, active: true, livemode: true, recurring: { interval: periods.get(id)!, interval_count: 1 },
+      metadata: { deepglot_plan_key: plans.get(id)!, deepglot_interval: periods.get(id) + "ly" },
+    }),
+    destinations: async () => ({ has_more: false, data: [endpoint] }),
+  };
+  return { env, reader, expected, endpoint, secret, periods };
+};
+
+test("only the approved production cron slot can run, never an app session or a legacy transport", () => {
+  const { env, secret } = make();
+  const now = Date.parse("2026-12-23T19:00Z");
+  const bearer = "Bearer " + secret;
+  assert.ok(checkWindow(env, bearer, now));
+  const title = env.VERCEL_GIT_COMMIT_MESSAGE;
+  for (const suffix of ["\n\nBeschreibung", "\r\n\r\nBeschreibung"]) {
+    assert.ok(checkWindow({ ...env, VERCEL_GIT_COMMIT_MESSAGE: title + suffix }, bearer, now));
+  }
+  for (const message of [title + " Entwurf", "Revert " + title, "\n" + title, title + "\n\n" + title,
+      title.replace("19:00", "18:59"), title.replace("23T", "24T"), title.split(" (#")[0]]) {
+    assert.equal(checkWindow({ ...env, VERCEL_GIT_COMMIT_MESSAGE: message }, bearer, now), false);
+  }
+  for (const time of [now - 1, now + 5 * 60_000, now + 86400_000]) {
+    assert.equal(checkWindow(env, bearer, time), false);
+  }
+  for (const header of [null, "", secret, "Bearer " + randomUUID()]) {
+    assert.equal(checkWindow(env, header, now), false);
+  }
+  for (const key of ["VERCEL_ENV", "NODE_ENV", "VERCEL_GIT_COMMIT_REF", "VERCEL_GIT_COMMIT_MESSAGE", "AUTH_URL", "CRON_SECRET"]) {
+    assert.equal(checkWindow({ ...env, [key]: "" }, bearer, now), false);
+  }
+  assert.equal(checkWindow({ ...env, AUTH_URL: env.AUTH_URL + ".invalid" }, bearer, now), false);
+  assert.equal(checkWindow({ ...env, VERCEL_ENV: "preview" }, bearer, now), false);
+});
+
+test("complete positive evidence requires every configured month and year on the independently pinned account", async () => {
+  const { env, reader, expected, periods } = make();
+  const seen: string[] = [];
+  const ok = await checkBilling(env, { ...reader, price: id => { seen.push(id); return reader.price(id); } }, expected);
+  assert.deepEqual(ok, { account: true, live: true, publicLive: true, prices: true, mapped: true, configured: true, secret: true, receiver: true, events: true });
+  assert.equal(seen.length, periods.size);
+  assert.deepEqual(new Set(seen), new Set(periods.keys()));
+  const key = BILLING_PLANS.PRO.stripePriceIdEnvKeys.yearly!;
+  const other = BILLING_PLANS.BUSINESS.stripePriceIdEnvKeys.yearly!;
+  const swapped = await checkBilling({ ...env, [key]: env[other], [other]: env[key] }, reader, expected);
+  assert.ok(swapped.prices && !swapped.mapped);
+  const partial = { ...env };
+  delete partial[key];
+  const missing = await checkBilling(partial, reader, expected);
+  assert.ok(missing.prices && !missing.configured);
+  for (const key of Object.keys(partial)) if (key.startsWith("STRIPE_PRICE_")) delete partial[key];
+  const empty = await checkBilling(partial, reader, expected);
+  assert.ok(!empty.prices && !empty.configured);
+  for (const change of [{ [key]: env[BILLING_PLANS.PRO.stripePriceIdEnvKeys.monthly!] },
+    { [key]: "../" }, { STRIPE_PRICE_UNKNOWN: randomUUID() }]) {
+    const rejected = await checkBilling({ ...env, ...change }, reader, expected);
+    assert.ok(!rejected.prices && !rejected.configured);
+  }
+  for (const change of [{ id: randomUUID() }, { active: false }, { livemode: false }]) {
+    const price = async (id: string) => ({ ...await reader.price(id), ...change });
+    const check = await checkBilling(env, { ...reader, price }, expected);
+    assert.ok(!check.prices && !check.mapped);
+  }
+  for (const change of [{ metadata: {} }, { recurring: null },
+    { recurring: { interval: "year", interval_count: 1 } }, { recurring: { interval: "month", interval_count: 2 } }]) {
+    const price = async (id: string) => ({ ...await reader.price(id), ...change });
+    const check = await checkBilling(env, { ...reader, price }, expected);
+    assert.ok(check.prices && !check.mapped);
+  }
+});
+
+test("wrong account stops lookups, test credentials stop all network access", async () => {
+  const { env, reader, expected } = make();
+  let calls = 0;
+  const fail = async () => { calls++; throw Error(randomUUID()); };
+  const none = { account: fail, destinations: fail, price: fail };
+  const blocked = await checkBilling({ ...env, STRIPE_SECRET_KEY: ["sk", "test", randomUUID()].join("_") }, none, expected);
+  assert.ok(!blocked.live && !blocked.account && !blocked.prices);
+  const missing = await checkBilling({ ...env, STRIPE_SECRET_KEY: undefined }, undefined, expected);
+  assert.ok(!missing.live && !missing.account && !missing.prices && missing.secret && missing.configured);
+  const unapproved = await checkBilling(env, none, "");
+  assert.ok(!unapproved.account && !unapproved.live);
+  const mismatch = await checkBilling(env, { ...none, account: async () => ({ id: randomUUID() }) }, expected);
+  assert.ok(!mismatch.account && !mismatch.prices && !mismatch.receiver && !mismatch.events);
+  assert.equal(calls, 0);
+  const absent = await checkBilling({ ...env, STRIPE_WEBHOOK_SECRET: "", NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: "" }, reader, expected);
+  assert.ok(!absent.secret && !absent.publicLive && absent.prices);
+});
+
+test("target must be unambiguous and active, events must match exactly", async () => {
+  const { env, reader, expected, endpoint } = make();
+  for (const list of [{ has_more: true, data: [endpoint] }, { has_more: false, data: [] },
+    { has_more: false, data: [endpoint, endpoint] }, ...[{ url: randomUUID() }, { livemode: false }, { status: "disabled" }]
+      .map(change => ({ has_more: false, data: [{ ...endpoint, ...change }] }))]) {
+    const result = await checkBilling(env, { ...reader, destinations: async () => list }, expected);
+    assert.ok(!result.receiver && !result.events);
+  }
+  for (const enabled_events of [endpoint.enabled_events.slice(1), ["*"], [...endpoint.enabled_events, randomUUID()]]) {
+    const destinations = async () => ({ has_more: false, data: [{ ...endpoint, enabled_events }] });
+    const check = await checkBilling(env, { ...reader, destinations }, expected);
+    assert.ok(check.receiver && !check.events);
+  }
+});
+
+test("even failures can only produce a fixed complete boolean report, never a remote error", async () => {
+  const { env, reader, expected } = make();
+  const fail = async () => { throw Error(JSON.stringify(env)); };
+  const result = await checkBilling(env, { ...reader, price: fail, destinations: fail }, expected);
+  assert.ok(!result.prices && !result.receiver && !result.events);
+  const reports: string[] = [];
+  await publishCheck(async () => ({ ...result, debug: env }), line => reports.push(line));
+  await publishCheck(fail, line => reports.push(line));
+  await publishCheck(async () => ({ ...result, secret: undefined! }), line => reports.push(line));
+  assert.equal(reports.length, 3);
+  assert.match(reports[0], /^dgprobeaccountja dgprobeliveja dgprobepublicliveja dgprobepricesnein dgprobemappednein dgprobeconfiguredja dgprobesecretja dgprobereceivernein dgprobeeventsnein dgprobecompleteja$/);
+  assert.equal(reports[1], "dgprobecompletenein");
+  assert.equal(reports[2], "dgprobecompletenein");
+});

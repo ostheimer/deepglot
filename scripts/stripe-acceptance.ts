@@ -12,6 +12,7 @@ import {
 } from "@/lib/acceptance-report";
 import {
   REQUIRED_STRIPE_WEBHOOK_EVENTS,
+  stripeWebhookUrl,
   validateStripeAcceptanceConfig,
   validateStripePriceResource,
   type StripeAcceptanceEnv,
@@ -203,7 +204,7 @@ async function main() {
     process.exit(1);
   }
 
-  const expectedWebhookUrl = new URL("/api/webhooks/stripe", webhookBaseUrl).toString();
+  const expectedWebhookUrl = stripeWebhookUrl(webhookBaseUrl);
   const endpoints = await stripe.webhookEndpoints.list({ limit: 100 });
   const endpoint = endpoints.data.find((item) => {
     return item.url === expectedWebhookUrl && item.livemode === validation.expectedLivemode;
