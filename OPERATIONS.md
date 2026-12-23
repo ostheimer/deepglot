@@ -617,3 +617,23 @@ PostgreSQL database with the project schema. Set
 `DEEPGLOT_ALLOCATION_TEST_DATABASE_URL` to that same test database URL.
 The test refuses existing translation counters and leaves its test rows in place.
 It uses simulated provider and notification responses.
+
+## Individually managed subscriptions
+
+For a managed site, the buyer registers first. Confirm the signed-in account
+and its empty free workspace with the intended buyer over an independently
+trusted channel. Never rely on a typed email address or possession of a link.
+Use the private operator input field `confirmedOwnerId` and the explicit
+`--confirm-managed-owner` acknowledgement only after that check. The site,
+keys, translations and usage stay in the operator workspace. Keep the buyer
+workspace empty with the original sole owner until activation. Only share the
+private application link, never an already opened payment page.
+
+A failed delivery marked `paid_offer_review_required` means a confirmed
+payment could not safely be assigned. Review the original payment and
+subscription promptly in the authorized billing console, before renewal.
+Do not issue another checkout or move the subscription to another account.
+If the original binding is intact again, verify the next delivery and the
+single grant. Otherwise escalate for a separately approved resolution of the
+payment and recurring subscription. Never recreate permissions to force a
+match. Keep identifying details out of public reports.

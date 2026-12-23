@@ -35,7 +35,7 @@ export async function GET(request: Request) {
   });
   if (!command || command.organization.subscription?.stripeSubscriptionId) return unavailable();
   try {
-    const url = await resolveOfferSession(id);
+    const url = await resolveOfferSession(id, user.id);
     return url ? NextResponse.redirect(url, { headers }) : unavailable();
   } catch {
     return new Response(null, { status: 502, headers });

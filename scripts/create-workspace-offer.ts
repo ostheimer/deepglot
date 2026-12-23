@@ -20,7 +20,10 @@ async function create() {
     (livemode ? process.argv[3] !== "--confirm-live-offer" : !["localhost", "127.0.0.1"].includes(base.hostname))
   )
     throw Error();
-  const { footer, replaceExpiredId, ...input } = JSON.parse(readFileSync(0, "utf8"));
+  const { footer, replaceExpiredId, confirmedOwnerId, ...input } = JSON.parse(readFileSync(0, "utf8"));
+  // Attest independent confirmation of the signed-in account and workspace.
+  // An email entered during registration is not proof of identity.
+  if ((confirmedOwnerId !== undefined) !== process.argv.includes("--confirm-managed-owner")) throw Error();
   const terms = offerTerms.parse(input);
   if (!offerEnabledFor({ organizationId: terms.organizationId, livemode })) throw Error();
   const validity = terms.expiresAt.getTime() - Date.now();
@@ -43,7 +46,7 @@ async function create() {
     throw Error();
 
   if (replaceExpiredId) await reconcileEndedOffer(terms.organizationId);
-  const offer = await reserveOffer(terms, livemode, replaceExpiredId);
+  const offer = await reserveOffer(terms, livemode, replaceExpiredId, confirmedOwnerId);
   const writeLink = (code: string) => {
     const url = new URL("/api/billing/offer", base);
     url.searchParams.set("id", offer.id);

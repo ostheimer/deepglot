@@ -1,10 +1,16 @@
 import { createHash, randomUUID } from "node:crypto";
+import { isManagedOffer, managedOfferId, offerOwnerMatches } from "./managed-offer";
 import { db } from "./db";
 import { appendWorkspaceAuditEvent } from "./audit-events";
 import { isRealStripeCustomerId } from "./billing";
 import { offerEnabledFor, type offerTerms } from "./workspace-offer";
 
-export async function reserveOffer(terms: ReturnType<typeof offerTerms.parse>, livemode: boolean, replaceExpiredId?: unknown) {
+export async function reserveOffer(
+  terms: ReturnType<typeof offerTerms.parse>,
+  livemode: boolean,
+  replaceExpiredId?: unknown,
+  confirmedOwnerId?: unknown,
+) {
   if (!offerEnabledFor({ organizationId: terms.organizationId, livemode })) throw Error("Disabled");
   return db.$transaction(async (tx) => {
     const { organizationId } = terms;
@@ -17,8 +23,14 @@ export async function reserveOffer(terms: ReturnType<typeof offerTerms.parse>, l
         members: { include: { user: { select: { email: true } } } },
       },
     });
+    const managed = confirmedOwnerId !== undefined;
+    const owner = workspace.members[0];
+    if (managed && (workspace.projects.length || workspace.members.length !== 1 ||
+        owner.userId !== confirmedOwnerId || owner.role !== "OWNER" ||
+        workspace.plan !== "FREE" || local.status !== "ACTIVE" || local.initialWordsRemaining !== null))
+      throw Error("Expected the confirmed owner of an empty free workspace");
     if (
-      !workspace.projects.length || !workspace.members.length ||
+      (!managed && !workspace.projects.length) ||
       !workspace.members.some((m) => m.role === "OWNER") ||
       !workspace.projects.every((p) => p.domain.endsWith(".invalid") === !livemode) ||
       !workspace.members.every((m) => !!m.user.email && m.user.email.endsWith(".invalid") === !livemode)
@@ -32,11 +44,13 @@ export async function reserveOffer(terms: ReturnType<typeof offerTerms.parse>, l
     )
       throw Error();
     const existing = await tx.workspaceOffer.findUnique({ where: { organizationId } });
+    if (existing && (isManagedOffer(existing.id) !== managed ||
+        !(await offerOwnerMatches(tx, existing, owner.userId)))) throw Error("Offer recipient changed");
+    const id = managed ? managedOfferId(owner) : randomUUID();
     if (replaceExpiredId !== undefined) {
       if (!existing || existing.id !== replaceExpiredId || existing.livemode !== livemode ||
           existing.redeemedAt || existing.redeemedSubscriptionId || existing.expiresAt > new Date() ||
           (existing.sessionId && !existing.expiredAt)) throw Error("Offer has not safely ended");
-      const id = randomUUID();
       // Keep the link identifiers out of the activity feed.
       const ref = (value: string) => createHash("sha256").update(value).digest("hex");
       await appendWorkspaceAuditEvent(tx, { organizationId, actorUserId: null, category: "billing",
@@ -48,7 +62,7 @@ export async function reserveOffer(terms: ReturnType<typeof offerTerms.parse>, l
         stripeCustomerId: null, annualPriceId: null, setupPriceId: null, promotionId: null, sessionId: null,
       } });
     }
-    if (!existing) return tx.workspaceOffer.create({ data: { ...terms, livemode } });
+    if (!existing) return tx.workspaceOffer.create({ data: { ...terms, id, livemode } });
     if (
       existing.livemode !== livemode ||
       existing.redeemedAt ||

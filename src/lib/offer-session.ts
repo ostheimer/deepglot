@@ -1,3 +1,4 @@
+import { offerOwnerMatches } from "./managed-offer";
 import { randomUUID } from "node:crypto";
 import type { WorkspaceOffer } from "@prisma/client";
 import type Stripe from "stripe";
@@ -104,13 +105,18 @@ async function resumeAttempt(offer: WorkspaceOffer) {
   await swap(offer, session.id);
 }
 
-export async function resolveOfferSession(id: string) {
+export function resolveOfferSession(id: string, actorUserId = "") {
+  return resolveSession(id, actorUserId);
+}
+
+async function resolveSession(id: string, actor: string | null) {
   for (let pass = 0; pass < 6; pass++) {
     const offer = await db.workspaceOffer.findUnique({ where: { id }, include: {
       organization: { select: { subscription: { select: { plan: true, stripeSubscriptionId: true } } } },
     } });
     const sub = offer?.organization.subscription;
     if (!offer || !canIssue(offer) || sub?.plan !== "FREE" || sub.stripeSubscriptionId) return null;
+    if (!(await offerOwnerMatches(db, offer, actor))) return null;
     if (pendingSession(offer.sessionId)) {
       try {
         await resumeAttempt(offer);
@@ -127,7 +133,7 @@ export async function resolveOfferSession(id: string) {
       if (session.id !== offer.sessionId || !belongs(offer, session)) return null;
       if (session.status === "open" && session.url && session.discounts?.length === 1 &&
           session.discounts[0].promotion_code === offer.promotionId && session.expires_at * 1000 > Date.now() &&
-          availableOffer(offer)) return session.url;
+          availableOffer(offer) && await offerOwnerMatches(db, offer, actor)) return session.url;
       if (session.status !== "expired" || session.payment_status !== "unpaid" || session.subscription) return null;
     }
     const deadline = checkoutDeadline(offer.expiresAt);
@@ -144,5 +150,5 @@ export async function prepareFinalCheckout() {
   const offer = await db.workspaceOffer.findUnique({ where: { organizationId } });
   if (offer && offer.expiresAt.getTime() <= Date.now()) return reconcileEndedOffer(organizationId);
   if (!offer || !canIssue(offer) || offer.expiresAt.getTime() > Date.now() + finalWindow * 1000) return;
-  await resolveOfferSession(offer.id);
+  await resolveSession(offer.id, null);
 }

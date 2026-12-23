@@ -335,6 +335,7 @@ test("thirty-day link, final window and deliberate replacement (real PostgreSQL,
       assert.ok(short <= start + 23 * hour && short <= +end - 12 * hour);
       assert.equal(checkoutDeadline(end, +end - 12 * hour), +end / 1000);
     }
+    await assert.rejects(reserveOffer(terms, false, undefined, user.id));
     const issued = await reserveOffer(terms, false);
     const offer = await provision(terms.expiresAt);
     const id = issued.id;
@@ -416,6 +417,118 @@ test("thirty-day link, final window and deliberate replacement (real PostgreSQL,
     await db.billingCommand.deleteMany({ where: { workspaceId: organizationId } });
     await db.organization.delete({ where: { id: organizationId } });
     await db.user.delete({ where: { id: user.id } });
+    await db.$disconnect();
+  }
+});
+
+test("managed offer binds the independently confirmed sole owner and membership (PostgreSQL, mock Stripe)", async t => {
+  const suffix = randomUUID();
+  process.env.DEEPGLOT_TEST_OFFERS = "true";
+  process.env.AUTH_URL = "http://localhost";
+  process.env.STRIPE_SECRET_KEY = ["sk", "test", suffix].join("_");
+  const { stripe } = await import("@/lib/stripe");
+  const { reserveOffer } = await import("@/lib/offer-issuance");
+  const { resolveOfferSession, prepareFinalCheckout } = await import("@/lib/offer-session");
+  const person = () => db.user.create({ data: { email: randomUUID() + "@example.invalid" } });
+  const owner = await person();
+  const other = await person();
+  const org = await db.organization.create({ data: {
+    name: "Managed", slug: suffix, members: { create: { userId: owner.id, role: "OWNER" } },
+    subscription: { create: { stripeCustomerId: "free_" + owner.id, status: "ACTIVE" } },
+  }, include: { members: true } });
+  const organizationId = org.id;
+  const terms = offerTerms.parse({ organizationId, plan: "PRO", extraWords: BILLING_PLANS.PRO.wordsLimit,
+    firstYearCents: BILLING_PLANS.PRO.monthlyPriceCents, renewalCents: BILLING_PLANS.STARTER.monthlyPriceCents,
+    expiresAt: new Date(Date.now() + 30 * 86400_000) });
+  const issue = (userId: string, previous?: string) => reserveOffer(terms, false, previous, userId);
+  const where = { id: org.members[0].id };
+  try {
+    await assert.rejects(reserveOffer(terms, false));
+    await assert.rejects(issue(other.id));
+    await assert.rejects(issue(owner.email!));
+    await assert.rejects(reserveOffer(terms, true, undefined, owner.id));
+    const first = await issue(owner.id);
+    assert.equal((await issue(owner.id)).id, first.id);
+    await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: new Date(0) } });
+    await assert.rejects(issue(other.id, first.id));
+    const next = await issue(owner.id, first.id);
+    assert.notEqual(first.id, next.id);
+    assert.equal(await resolveOfferSession(first.id, owner.id), null);
+    const priceId = randomUUID();
+    const offer = await db.workspaceOffer.update({ where: { organizationId }, data: {
+      stripeCustomerId: "cus_" + suffix, annualPriceId: priceId, promotionId: randomUUID(), setupPriceId: randomUUID(),
+      expiresAt: new Date(Date.now() + 3600_000), sessionId: randomUUID(),
+    } });
+    const command = (actorUserId: string) => authorizeBillingCommand({ actorUserId, workspaceId: organizationId,
+      action: "CHECKOUT", priceId, offerId: offer.id });
+    const open = (actor?: string) => resolveOfferSession(offer.id, actor);
+    assert.ok(await command(owner.id));
+    assert.equal(await command(other.id), null);
+    const admin = await db.organizationMember.create({ data: { userId: other.id, organizationId, role: "ADMIN" } });
+    assert.equal(await command(other.id), null);
+    await db.organizationMember.update({ where: { id: admin.id }, data: { role: "OWNER" } });
+    assert.equal(await command(other.id), null);
+    const demote = () => db.organizationMember.update({ where, data: { role: "ADMIN" } });
+    assert.equal(await command(owner.id), null, "changed workspace must be reassessed");
+    await db.organizationMember.delete({ where: { id: admin.id } });
+    const project = await db.project.create({ data: { organizationId, name: "Example", domain: suffix + ".invalid" } });
+    assert.equal(await command(owner.id), null, "an offer for an empty workspace requires it to remain empty");
+    assert.equal(await open(owner.id), null);
+    await db.project.delete({ where: { id: project.id } });
+    const url = "https://example.invalid/";
+    const session = { ...offerCheckout(offer, Math.floor(+offer.expiresAt / 1000)), id: offer.sessionId,
+      url, status: "open", livemode: false };
+    let checkoutResult: unknown = session;
+    const remote = t.mock.method(stripe.checkout.sessions, "retrieve", async () => checkoutResult);
+    assert.equal(await open(other.id), null);
+    assert.equal(await open(), null);
+    assert.equal(remote.mock.callCount(), 0);
+    assert.equal(await open(owner.id), url);
+    remote.mock.mockImplementationOnce(async () => { await demote(); return session; });
+    assert.equal(await open(owner.id), null);
+    assert.equal(await command(owner.id), null);
+    process.env.DEEPGLOT_OFFER_WORKSPACE = organizationId;
+    await prepareFinalCheckout();
+    assert.equal(remote.mock.callCount(), 2);
+    // A previously opened external page cannot activate after a role
+    // change. Roll back the claim and let the delivery be retried.
+    const { redeemOffer } = await import("@/lib/workspace-offer-sync");
+    const shared = { livemode: false, customer: offer.stripeCustomerId, metadata: session.metadata };
+    const paid = { ...session, payment_status: "paid", status: "complete", subscription: randomUUID(),
+      invoice: randomUUID() } as unknown as Stripe.Checkout.Session;
+    checkoutResult = paid;
+    t.mock.method(stripe.subscriptions, "retrieve", async () => ({ ...shared,
+      id: paid.subscription, status: "active", created: Math.floor(Date.now() / 1000),
+      items: { data: [{ price: { id: priceId }, quantity: 1, current_period_end: Math.floor(Date.now() / 1000) + 3600 }] },
+    }));
+    t.mock.method(stripe.invoices, "retrieve", async () => ({ ...shared, id: paid.invoice, currency: "eur",
+      status: "paid", billing_reason: "subscription_create", parent: { subscription_details: { subscription: paid.subscription } },
+      automatic_tax: { enabled: true, status: "complete" }, total_excluding_tax: terms.firstYearCents,
+      total: terms.firstYearCents, amount_paid: terms.firstYearCents, lines: { has_more: false,
+        data: [priceId, offer.setupPriceId].map(price => ({ quantity: 1, pricing: { price_details: { price } } })) },
+    }));
+    await assert.rejects(redeemOffer(paid), /recipient changed/);
+    assert.equal((await db.workspaceOffer.findUniqueOrThrow({ where: { organizationId } })).redeemedAt, null);
+    assert.equal((await db.subscription.findUniqueOrThrow({ where: { organizationId } })).initialWordsRemaining, null);
+    await db.organizationMember.delete({ where });
+    await db.organizationMember.create({ data: { userId: owner.id, organizationId, role: "OWNER" } });
+    assert.equal(await command(owner.id), null);
+    assert.equal(await open(owner.id), null);
+    const { POST } = await import("@/app/api/webhooks/stripe/route");
+    process.env.STRIPE_WEBHOOK_SECRET = randomUUID();
+    const body = JSON.stringify({ type: "checkout.session.completed", livemode: false, data: { object: paid } });
+    const signature = stripe.webhooks.generateTestHeaderString({ payload: body, secret: process.env.STRIPE_WEBHOOK_SECRET });
+    const response = await POST(new Request("https://example.invalid/", {
+      method: "POST", headers: { "stripe-signature": signature }, body,
+    }) as import("next/server").NextRequest);
+    assert.equal(response.status, 500);
+    assert.deepEqual(await response.json(), { error: "paid_offer_review_required" });
+    assert.equal(await db.project.count({ where: { organizationId } }), 0);
+  } finally {
+    delete process.env.DEEPGLOT_OFFER_WORKSPACE;
+    await db.billingCommand.deleteMany({ where: { workspaceId: organizationId } });
+    await db.organization.delete({ where: { id: organizationId } });
+    await db.user.deleteMany({ where: { id: { in: [owner.id, other.id] } } });
     await db.$disconnect();
   }
 });
