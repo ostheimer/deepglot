@@ -1,14 +1,29 @@
 import { readFileSync } from "node:fs";
 import { verifySchemaPlanAttestation } from "../src/lib/schema-plan-attestation";
+import { offerTarget, verifyOfferPlan } from "../src/lib/offer-schema-stage";
+import { productionTarget } from "./offer-production-target";
 
-const target = process.env.ATTESTATION_TARGET ?? process.env.TARGET_SCHEMA_CHOICE ?? "";
-const schemaPath = process.env.TARGET_SCHEMA ?? "";
-if (!target || !schemaPath) throw new Error("Schema target is missing.");
-const digest = verifySchemaPlanAttestation(
-  process.env.APPLY === "true",
-  process.env.PLAN_DIGEST ?? "",
-  target,
-  readFileSync(schemaPath),
-  readFileSync("schema-plan.sql"),
-);
-console.log(`::notice title=Reviewed schema plan digest::${digest}`);
+async function attest() {
+  const env = process.env;
+  let target = env.ATTESTATION_TARGET ?? env.TARGET_SCHEMA_CHOICE ?? "";
+  const schemaPath = env.TARGET_SCHEMA;
+  if (!target || !schemaPath) throw Error();
+  const sql = readFileSync("schema-plan.sql");
+  if (env.TARGET_SCHEMA_CHOICE === "predeploy-offer") {
+    verifyOfferPlan(sql.toString());
+    if (env.DB_TARGET === "production") {
+      if (target !== "predeploy-offer" || !env.DEEPGLOT_DATABASE_URL) throw Error();
+      target = await productionTarget(env.DEEPGLOT_DATABASE_URL);
+    }
+    target = offerTarget(env.DB_TARGET ?? "", target, env.MAIN_REVISION ?? "");
+    console.log("Staged model and database fingerprint", target);
+  }
+  const digest = verifySchemaPlanAttestation(env.APPLY === "true", env.PLAN_DIGEST ?? "",
+    target, readFileSync(schemaPath), sql);
+  console.log(`::notice title=Reviewed schema plan digest::${digest}`);
+}
+
+attest().catch(() => {
+  console.error("Schema target, revision or plan verification failed. Review the diff again.");
+  process.exitCode = 1;
+});
