@@ -41,3 +41,12 @@ test("production pins the verified branch, host and database independently", () 
   assert.throws(() => productionOfferIdentity(url + "?host=other", "br-sample", "db"));
   assert.throws(() => offerTarget("production", "predeploy-offer", revision));
 });
+
+test("Prisma and pg must both use the same public schema", () => {
+  const url = "postgresql://test.neon.tech/db";
+  for (const extra of ["schema=other", "schema=public&schema=other", "options=-csearch_path=other",
+    "dbname=other", "hostaddr=other", "database=other"]) {
+    assert.throws(() => productionOfferIdentity(url + "?" + extra, "br-sample", "db"));
+  }
+  assert.equal(prod, productionOfferIdentity(url + "?schema=public&sslmode=require", "br-sample", "db"));
+});

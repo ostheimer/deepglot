@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { Client } from "pg";
 import { identity } from "./offer-production-target";
-import { offerTarget, productionOfferIdentity, verifyOfferPlan } from "../src/lib/offer-schema-stage";
+import { offerTarget, productionOfferIdentity, productionOfferUrl, verifyOfferPlan } from "../src/lib/offer-schema-stage";
 import { previewConnection, previewTarget } from "../src/lib/preview-schema-target";
 import { verifySchemaPlanAttestation } from "../src/lib/schema-plan-attestation";
 
@@ -14,6 +14,7 @@ async function apply() {
   const sql = readFileSync("schema-plan.sql");
   if (!verifyOfferPlan(sql.toString())) return;
   const connection = preview ? previewConnection(env.DEEPGLOT_DATABASE_URL) : undefined;
+  if (!connection) productionOfferUrl(env.DEEPGLOT_DATABASE_URL);
   const db = new Client(connection ?? { connectionString: env.DEEPGLOT_DATABASE_URL });
   await db.connect();
   try {

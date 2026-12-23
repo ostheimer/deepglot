@@ -28,6 +28,8 @@ BEGIN
     OR review_digest IS DISTINCT FROM '${digest}' OR sql_hash IS DISTINCT FROM '${hash}'
     THEN RAISE EXCEPTION 'Unapproved Preview apply'; END IF;
 ${sql}
+  -- Only structure visibility for the control diff. Revoke after checking.
+  GRANT REFERENCES ON TABLE public."WorkspaceOffer" TO deepglot_preview_schema;
   RETURN true;
 END
 $reviewed$;

@@ -187,6 +187,10 @@ jobs:
             })().catch((error) => { console.error(error.message); process.exit(1); });
           '
 
+      - name: Require the public schema before planning the production offer change
+        if: inputs.target == 'production' && inputs.target_schema == 'predeploy-offer'
+        run: node --import tsx -e 'try { require("./src/lib/offer-schema-stage.ts").productionOfferUrl(process.env.DEEPGLOT_DATABASE_URL) } catch { process.exit(1) }'
+
       - name: Plan (SQL diff, live database → schema.prisma)
         id: plan
         run: |

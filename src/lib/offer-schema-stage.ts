@@ -20,12 +20,23 @@ export function offerTarget(environment: string, verified: string, revision: str
   throw Error("Unverified offer schema target");
 }
 
-export function productionOfferIdentity(url: string, branch: string, database: string) {
+export function productionOfferUrl(url: string) {
   const parsed = new URL(url);
-  if (!parsed.hostname.endsWith(".neon.tech") || !/^br-[a-z0-9-]+$/.test(branch) ||
-      !database || parsed.pathname !== "/" + database || parsed.searchParams.has("host")) {
+  if (!["postgresql:", "postgres:"].includes(parsed.protocol) ||
+      !parsed.hostname.endsWith(".neon.tech") || !/^\/[a-zA-Z0-9_-]+$/.test(parsed.pathname) ||
+      [...parsed.searchParams].some(([key, value]) => key === "schema"
+        ? value !== "public"
+        : !["sslmode", "channel_binding", "pgbouncer", "connect_timeout", "connection_limit", "pool_timeout"].includes(key))) {
+    throw Error("Unexpected production schema or routing options");
+  }
+  return parsed;
+}
+
+export function productionOfferIdentity(url: string, branch: string, database: string) {
+  const parsed = productionOfferUrl(url);
+  if (!/^br-[a-z0-9-]+$/.test(branch) || !database || parsed.pathname !== "/" + database) {
     throw Error("Missing production identity");
   }
   return "predeploy-offer@production:" + createHash("sha256")
-    .update([parsed.hostname, branch, database].join("\n")).digest("hex");
+    .update([parsed.hostname, branch, database, "public"].join("\n")).digest("hex");
 }
