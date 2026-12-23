@@ -62,7 +62,7 @@ export async function authorizeBillingCommand(input: {
       workspaceId: input.workspaceId,
       actorUserId: input.actorUserId,
       actorRole: membership.role,
-      action: input.action,
+      action: input.action === "CHECKOUT" && input.offerId ? "OFFER_CHECKOUT" : input.action,
       targetRef,
     } });
     return { commandId: command.id, organization: membership.organization, targetRef };

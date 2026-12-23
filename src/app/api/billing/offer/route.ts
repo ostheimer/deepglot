@@ -3,7 +3,7 @@ import { auth } from "@/lib/auth";
 import { getAppBaseUrl } from "@/lib/billing";
 import { authorizeBillingCommand } from "@/lib/billing-workspace";
 import { db } from "@/lib/db";
-import { stripe } from "@/lib/stripe";
+import { resolveOfferSession } from "@/lib/offer-session";
 import { availableOffer, offerMode, offerEnabledFor } from "@/lib/workspace-offer";
 
 export async function GET(request: Request) {
@@ -25,7 +25,7 @@ export async function GET(request: Request) {
     return NextResponse.redirect(login, { headers });
   }
   const offer = await db.workspaceOffer.findUnique({ where: { id } });
-  if (!offer?.sessionId || !offerEnabledFor(offer) || !availableOffer(offer)) return unavailable();
+  if (!offer || !offerEnabledFor(offer) || !availableOffer(offer)) return unavailable();
   const command = await authorizeBillingCommand({
     actorUserId: user.id,
     workspaceId: offer.organizationId,
@@ -35,20 +35,8 @@ export async function GET(request: Request) {
   });
   if (!command || command.organization.subscription?.stripeSubscriptionId) return unavailable();
   try {
-    const checkout = await stripe.checkout.sessions.retrieve(offer.sessionId);
-    if (
-      checkout.livemode !== offer.livemode ||
-      checkout.id !== offer.sessionId ||
-      checkout.mode !== "subscription" ||
-      checkout.discounts?.length !== 1 ||
-      checkout.customer !== offer.stripeCustomerId ||
-      checkout.metadata?.workspaceOffer !== id ||
-      checkout.status !== "open" ||
-      !checkout.url ||
-      checkout.discounts?.[0]?.promotion_code !== offer.promotionId
-    )
-      return unavailable();
-    return NextResponse.redirect(checkout.url, { headers });
+    const url = await resolveOfferSession(id);
+    return url ? NextResponse.redirect(url, { headers }) : unavailable();
   } catch {
     return new Response(null, { status: 502, headers });
   }

@@ -80,10 +80,10 @@ export const offerTerms = z
   );
 
 export function availableOffer(offer: WorkspaceOffer, now = new Date()) {
-  return !!offer.sessionId && !offer.redeemedAt && !offer.expiredAt && offer.expiresAt > now;
+  return !!offer.promotionId && !!offer.annualPriceId && !!offer.setupPriceId && !!offer.stripeCustomerId && !offer.redeemedAt && !offer.expiredAt && offer.expiresAt > now;
 }
 
-export function offerCheckout(offer: WorkspaceOffer): Stripe.Checkout.SessionCreateParams {
+export function offerCheckout(offer: WorkspaceOffer, deadline: number): Stripe.Checkout.SessionCreateParams {
   const { stripeCustomerId, annualPriceId, setupPriceId, promotionId } = offer;
   if (!stripeCustomerId || !annualPriceId || !setupPriceId || !promotionId) throw Error("Incomplete offer");
   const metadata = { workspaceOffer: offer.id };
@@ -95,7 +95,7 @@ export function offerCheckout(offer: WorkspaceOffer): Stripe.Checkout.SessionCre
     locale: "de",
     metadata,
     subscription_data: { metadata },
-    expires_at: Math.floor(offer.expiresAt.getTime() / 1000),
+    expires_at: deadline,
     line_items: [
       { price: annualPriceId, quantity: 1 },
       { price: setupPriceId, quantity: 1 },
