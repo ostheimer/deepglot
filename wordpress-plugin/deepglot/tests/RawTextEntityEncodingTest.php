@@ -495,6 +495,17 @@ $inline = '<!DOCTYPE html><html><head><!-- <script> -->'
     . '<style>' . $css . '</style><script type="application/ld+json">' . $schema . '</script></head>'
     . '<body><h2><p>Beispiel</p></h2><div data-test=">"><SCRIPT data-test="a > b">' . $nested . '</SCRIPT>'
     . '<script>' . $tabs . '</script></div></body></html>';
+// The previous plugin used the native HTML parser. Some builds
+// already preserved end tags. Probe independently of HtmlDocument so the
+// test requires ordinary translation for keys that were never damaged.
+$native = new DOMDocument();
+$native->loadHTML('<html><body><div><script>x="<i>Text</i></div>";</script>Folgetext</div></body></html>',
+    LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD | LIBXML_NOWARNING | LIBXML_NOERROR);
+$nativeBody = $native->getElementsByTagName('script')->item(0)->textContent;
+$intact = $nativeBody === 'x="<i>Text</i></div>";';
+rawAssert($intact || $nativeBody === 'x="<i>Text', 'Unexpected native script parsing behavior');
+fwrite(STDOUT, 'RawText native parser ' . LIBXML_LOADED_VERSION . ($intact ? " intact\n" : " strips end tags\n"));
+$expectedDescription = $intact ? '[en] <i>Text</i>' : '<i>Text</i>';
 $client = new RawTextFakeClient();
 $translator = new HtmlTranslator($client, $options, new RawTextNullCache());
 $pipeline = new OutputBuffer($options, $resolver, $translator, new LinkRewriter($routing),
@@ -508,7 +519,7 @@ foreach (['source' => $pipeline->processSource($inline), 'translator' => $transl
     $article = json_decode($matches[1] ?? '', true);
     $prefix = $stage === 'source' ? '' : '[en] ';
     rawAssert(($article['headline'] ?? null) === $prefix . 'Nachricht'
-        && ($article['description'] ?? null) === '<i>Text</i>', "$stage retains structured data");
+        && ($article['description'] ?? null) === ($stage === 'source' ? '<i>Text</i>' : $expectedDescription), "$stage retains structured data");
 }
 rawAssert(array_diff($client->sentTexts, ['Beispiel', 'Nachricht', '<i>Text</i>']) === [], 'No code enters translation');
 
@@ -548,9 +559,10 @@ $articleFrom = static function (string $html): array {
     return json_decode($matches[1], true, 512, JSON_THROW_ON_ERROR);
 };
 $rendered = $guarded->translate($inline, 'en');
-rawAssert($articleFrom($rendered)['description'] === '<i>Text</i>', 'Keep complete original on repaired cache miss');
+rawAssert($articleFrom($rendered)['description'] === $expectedDescription, 'Only a repaired miss must retain the complete original');
 rawAssert($articleFrom($rendered)['headline'] === '[en] Nachricht', 'Unchanged schema text still translates');
-rawAssert($client->sentTexts === ['Beispiel', 'Nachricht'] && !$warmer->queued, 'Only unchanged keys can incur cost');
+$eligible = $intact ? ['Beispiel', 'Nachricht', '<i>Text</i>'] : ['Beispiel', 'Nachricht'];
+rawAssert($client->sentTexts === $eligible && !$warmer->queued, 'Only unchanged keys can incur cost');
 rawAssert($guarded->getLastPendingSegmentCount() === 0 && !defined('DONOTCACHEPAGE'), 'Schema-only fallback is final, not queued work');
 
 $escaped = str_replace('</i>"}', '<\\/i>"}', $inline);
@@ -566,25 +578,28 @@ $changed = '<html><body><div><script>x="</div>";</script>Folgetext</div>'
     . '<p>Normal</p></body></html>';
 $client->sentTexts = [];
 $rendered = $guarded->translateInline($changed, 'en');
-rawAssert($client->sentTexts === ['Normal'] && str_contains($rendered, 'Folgetext')
-    && $articleFrom($rendered)['headline'] === 'Neu', 'Newly parseable blocks and shifted text are protected');
+$eligibleChanged = $intact ? ['Folgetext', 'Normal', 'Neu', '</div>'] : ['Normal'];
+rawAssert($client->sentTexts === $eligibleChanged
+    && str_contains($rendered, $intact ? '>[en] Folgetext</div>' : '>Folgetext</div>')
+    && $articleFrom($rendered)['headline'] === ($intact ? '[en] Neu' : 'Neu'),
+    'Only newly parseable blocks and shifted text are protected');
 
 $GLOBALS['rawLimit'] = 0;
 $guarded->translate($changed, 'en');
-rawAssert($warmer->queued === ['Normal'], 'Deferred work excludes repaired keys');
+rawAssert($warmer->queued === $eligibleChanged, 'Deferred work excludes repaired keys');
 $GLOBALS['rawLimit'] = 1;
 $warmer->queued = [];
 $partial = new class extends RawTextFakeClient {
     public function translate(array $texts, string $langFrom, string $langTo, string $requestUrl = '', int $bot = 0, ?int $timeout = null)
     {
-        return ['from_words' => ['Beispiel', '<i>Text</i>'], 'to_words' => ['Example', 'Unrequested']];
+        return ['from_words' => ['Beispiel', '<i>Text</i>'], 'to_words' => ['Example', 'Returned description']];
     }
 };
 $mixed = (new HtmlTranslator($partial, $options, $stock, null, $warmer))->translate($inline, 'en');
-rawAssert($articleFrom($mixed)['description'] === '<i>Text</i>' && $warmer->queued === ['Nachricht']
+rawAssert($articleFrom($mixed)['description'] === ($intact ? 'Returned description' : '<i>Text</i>') && $warmer->queued === ['Nachricht']
     && str_contains($mixed, 'Example'), 'Partial response retries only eligible text and cannot inject a protected result');
 
-rawAssert($guarded->getLastPendingSegmentCount() === 2, 'Shifted visible copy and deferred normal text are pending');
+rawAssert($guarded->getLastPendingSegmentCount() === ($intact ? 4 : 2), 'Count deferred keys and any untranslatable visible copy');
 foreach (['<svg><title/></svg>', '<svg><script href="x"/></svg>'] as $icon) {
     $fixture = str_replace('<body>', '<body>' . $icon, $inline);
     foreach ([$pipeline->processSource($fixture), $pipeline->process($fixture, 'en')] as $output) {
@@ -598,8 +613,10 @@ rawAssert(str_contains($latinResult, "<script>x='<i>\xf6</i>'</script>") && str_
 update_option(Options::OPTION_KEY, array_merge($options->all(), ['enable_dynamic_translation' => true]));
 $widget = '<html><body><div class="cc-window" data-nosnippet="true"><script>x="</div>";</script>Folgetext</div></body></html>';
 $protectedWidget = $guarded->translate($widget, 'en');
-rawAssert(str_contains($protectedWidget, 'data-deepglot-stock-only=') && str_contains($protectedWidget, 'Folgetext')
-    && $guarded->getLastPendingSegmentCount() === 1 && defined('DONOTCACHEPAGE'), 'Dynamic and full-page caches respect visible misses');
+rawAssert(str_contains($protectedWidget, 'data-deepglot-stock-only=') === !$intact
+    && str_contains($protectedWidget, $intact ? '>[en] Folgetext</div>' : '>Folgetext</div>')
+    && $guarded->getLastPendingSegmentCount() === ($intact ? 0 : 1)
+    && defined('DONOTCACHEPAGE'), 'Dynamic and full-page caches respect visible misses');
 foreach (['', ' translate="yes"', ' translate=""'] as $setting) {
     $once = $pipeline->process(str_replace('<html>', '<html' . $setting . '>', $inline), 'en');
     $twice = $pipeline->process($once, 'en');
