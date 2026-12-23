@@ -59,7 +59,7 @@ export async function incrementUsageRecord({
   // monthly allowance and persist that debit in the usage transaction.
   const [grant] = await tx.$queryRaw<Array<{
     status: "ACTIVE" | "PAST_DUE"; wordsLimit: number; initialWordsRemaining: number;
-    initialWordsDebited: number; initialWordsMonth: number | null;
+    initialWordsDebited: number | null; initialWordsMonth: number | null;
   }>>`SELECT status, "wordsLimit", "initialWordsRemaining", "initialWordsDebited", "initialWordsMonth"
       FROM "Subscription" WHERE "organizationId" = ${organizationId}
       AND "initialWordsRemaining" IS NOT NULL FOR UPDATE`;
@@ -68,7 +68,7 @@ export async function incrementUsageRecord({
     const aggregate = await tx.usageRecord.aggregate({ where: { organizationId, month }, _sum: { words: true } });
     const used = aggregate._sum.words ?? 0;
     if (used + words > getEffectiveWordsLimit(grant, month)) throw Error("Offer quota exceeded");
-    const prior = grant.initialWordsMonth === month ? grant.initialWordsDebited : 0;
+    const prior = grant.initialWordsMonth === month ? grant.initialWordsDebited ?? 0 : 0;
     const debit = Math.min(words, Math.max(0, used + words - grant.wordsLimit - prior));
     if (debit) await tx.subscription.update({ where: { organizationId }, data: {
       initialWordsRemaining: { decrement: debit }, initialWordsMonth: month, initialWordsDebited: prior + debit,

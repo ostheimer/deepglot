@@ -128,6 +128,14 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
       },
     } as unknown as Stripe.Invoice;
     assert.ok(matchesPaidOffer(offer, session, sub, invoice));
+    assert.ok(!matchesPaidOffer({ ...offer, livemode: true }, session, sub, invoice));
+    assert.ok(!matchesPaidOffer(offer, session, sub, { ...invoice, livemode: true }));
+    assert.ok(!matchesPaidOffer(offer, session, { ...sub, livemode: true }, invoice));
+    assert.ok(matchesPaidOffer({ ...offer, livemode: true }, { ...session, livemode: true },
+      { ...sub, livemode: true }, { ...invoice, livemode: true }));
+    process.env.DEEPGLOT_TEST_OFFERS = "false";
+    assert.equal(await authorizeBillingCommand(input), null);
+    process.env.DEEPGLOT_TEST_OFFERS = "true";
     assert.ok(!matchesPaidOffer(offer, session, sub, { ...invoice, status: "open" }));
     assert.ok(!matchesPaidOffer(offer, { ...session, discounts: [] }, sub, invoice));
     assert.ok(

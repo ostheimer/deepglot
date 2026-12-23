@@ -8,6 +8,7 @@ import { getCheckoutSuccessUrl } from "./billing";
 export function testOffersEnabled(env: Record<string, string | undefined> = process.env) {
   if (
     env.DEEPGLOT_TEST_OFFERS !== "true" ||
+    !!env.DEEPGLOT_LIVE_OFFERS ||
     env.VERCEL_ENV === "production" ||
     !/^(sk|rk)_test_/.test(env.STRIPE_SECRET_KEY ?? "")
   )
@@ -24,6 +25,36 @@ export function testOffersEnabled(env: Record<string, string | undefined> = proc
   } catch {
     return false;
   }
+}
+
+type OfferEnv = Record<string, string | undefined>;
+export function offerMode(env: OfferEnv = process.env): "live" | "test" | null {
+  if (testOffersEnabled(env)) return "test";
+  if (
+    env.DEEPGLOT_LIVE_OFFERS !== "enabled" || env.DEEPGLOT_TEST_OFFERS ||
+    env.VERCEL_ENV !== "production" || !env.DEEPGLOT_OFFER_WORKSPACE?.trim() ||
+    !/^(sk|rk)_live_.+$/.test(env.STRIPE_SECRET_KEY ?? "") ||
+    !/^whsec_.+$/.test(env.STRIPE_WEBHOOK_SECRET ?? "") ||
+    !/^https:\/\/(www\.)?deepglot\.ai\/?$/.test(env.AUTH_URL ?? "")
+  ) return null;
+  try {
+    const db = new URL(env.DEEPGLOT_DATABASE_URL ?? "");
+    if (!["postgresql:", "postgres:"].includes(db.protocol) ||
+        db.hostname !== env.DEEPGLOT_OFFER_DB_HOST || !db.hostname.endsWith(".neon.tech") ||
+        [...db.searchParams.getAll("schema")].some(value => value !== "public") ||
+        [...db.searchParams.keys()].some(k => !["schema", "sslmode", "channel_binding", "pgbouncer", "connect_timeout", "pool_timeout", "connection_limit"].includes(k)))
+      return null;
+    return "live";
+  } catch {
+    return null;
+  }
+}
+
+export function offerEnabledFor(offer: Pick<WorkspaceOffer, "organizationId" | "livemode">, env: OfferEnv = process.env) {
+  const mode = offerMode(env);
+  return offer.livemode
+    ? mode === "live" && env.DEEPGLOT_OFFER_WORKSPACE === offer.organizationId
+    : mode === "test";
 }
 
 export const offerTerms = z
@@ -83,9 +114,9 @@ export function matchesPaidOffer(
 ) {
   const item = sub.items.data[0];
   return (
-    !session.livemode &&
-    !sub.livemode &&
-    !invoice.livemode &&
+    session.livemode === offer.livemode &&
+    sub.livemode === offer.livemode &&
+    invoice.livemode === offer.livemode &&
     session.id === offer.sessionId &&
     session.metadata?.workspaceOffer === offer.id &&
     session.status === "complete" &&

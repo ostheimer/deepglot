@@ -5,6 +5,7 @@ import type Stripe from "stripe";
 
 const globalForPrisma = globalThis as unknown as {
   prisma?: {
+    workspaceOffer: { findUnique: ReturnType<typeof test.mock.fn> };
     subscription: {
       update: ReturnType<typeof test.mock.fn>;
       findUnique: ReturnType<typeof test.mock.fn>;
@@ -40,6 +41,7 @@ const organizationUpdate = test.mock.fn(
 );
 
 globalForPrisma.prisma = {
+  workspaceOffer: { findUnique: test.mock.fn(async () => null) },
   subscription: { update: subscriptionUpdate, findUnique: subscriptionFindUnique },
   organization: { update: organizationUpdate },
   autoUpgradeAttempt: { findFirst: test.mock.fn(async () => null) },
@@ -59,6 +61,7 @@ test.after(() => {
 test("syncs the organization plan when Stripe updates an existing subscription", async (t) => {
   const { stripe } = await import("@/lib/stripe");
   t.mock.method(stripe.webhooks, "constructEvent", () => ({
+    livemode: false,
     type: "customer.subscription.updated",
     data: {
       object: {
@@ -100,6 +103,7 @@ test("customer.subscription.updated keeps existing plan when Stripe price id is 
 
   const { stripe } = await import("@/lib/stripe");
   t.mock.method(stripe.webhooks, "constructEvent", () => ({
+    livemode: false,
     type: "customer.subscription.updated",
     data: {
       object: {
@@ -144,6 +148,7 @@ test("customer.subscription.updated for an untracked subscription is acknowledge
 
   const { stripe } = await import("@/lib/stripe");
   t.mock.method(stripe.webhooks, "constructEvent", () => ({
+    livemode: false,
     type: "customer.subscription.updated",
     data: {
       object: {
@@ -174,4 +179,19 @@ test("customer.subscription.updated for an untracked subscription is acknowledge
   assert.equal(response.status, 200);
   assert.equal(subscriptionUpdate.mock.callCount(), 0);
   assert.equal(organizationUpdate.mock.callCount(), 0);
+});
+
+test("an event in the wrong mode cannot reach billing or Stripe", async (t) => {
+  const { stripe } = await import("@/lib/stripe");
+  const remote = t.mock.method(stripe.subscriptions, "retrieve", async () => { throw Error(); });
+  const { POST } = await import("@/app/api/webhooks/stripe/route");
+  const body = JSON.stringify({ type: "invoice.paid", livemode: true, data: { object: {} } });
+  const signature = stripe.webhooks.generateTestHeaderString({
+    payload: body, secret: process.env.STRIPE_WEBHOOK_SECRET!,
+  });
+  const response = await POST(new Request("https://deepglot.test/api/webhooks/stripe", {
+    method: "POST", headers: { "stripe-signature": signature }, body,
+  }) as NextRequest);
+  assert.equal(response.status, 400);
+  assert.equal(remote.mock.callCount(), 0);
 });

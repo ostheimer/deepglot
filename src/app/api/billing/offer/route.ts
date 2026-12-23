@@ -4,13 +4,13 @@ import { getAppBaseUrl } from "@/lib/billing";
 import { authorizeBillingCommand } from "@/lib/billing-workspace";
 import { db } from "@/lib/db";
 import { stripe } from "@/lib/stripe";
-import { availableOffer, testOffersEnabled } from "@/lib/workspace-offer";
+import { availableOffer, offerMode, offerEnabledFor } from "@/lib/workspace-offer";
 
 export async function GET(request: Request) {
   const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer" };
   const unavailable = () => new Response(null, { status: 404, headers });
   const id = new URL(request.url).searchParams.get("id");
-  if (!testOffersEnabled() || !id) return unavailable();
+  if (!offerMode() || !id) return unavailable();
   const origin = new URL(getAppBaseUrl());
   const path = "/api/billing/offer?id=" + encodeURIComponent(id);
   // Next.js can normalize a loopback callback to localhost. Return to the
@@ -25,7 +25,7 @@ export async function GET(request: Request) {
     return NextResponse.redirect(login, { headers });
   }
   const offer = await db.workspaceOffer.findUnique({ where: { id } });
-  if (!offer?.sessionId || !availableOffer(offer)) return unavailable();
+  if (!offer?.sessionId || !offerEnabledFor(offer) || !availableOffer(offer)) return unavailable();
   const command = await authorizeBillingCommand({
     actorUserId: user.id,
     workspaceId: offer.organizationId,
@@ -37,7 +37,10 @@ export async function GET(request: Request) {
   try {
     const checkout = await stripe.checkout.sessions.retrieve(offer.sessionId);
     if (
-      checkout.livemode ||
+      checkout.livemode !== offer.livemode ||
+      checkout.id !== offer.sessionId ||
+      checkout.mode !== "subscription" ||
+      checkout.discounts?.length !== 1 ||
       checkout.customer !== offer.stripeCustomerId ||
       checkout.metadata?.workspaceOffer !== id ||
       checkout.status !== "open" ||

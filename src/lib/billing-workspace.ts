@@ -1,4 +1,4 @@
-import { testOffersEnabled } from "@/lib/workspace-offer";
+import { offerEnabledFor } from "@/lib/workspace-offer";
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
 import type { LocaleSearchParams } from "@/lib/request-locale";
@@ -43,10 +43,10 @@ export async function authorizeBillingCommand(input: {
       include: { organization: { include: { subscription: true } } },
     });
     if (membership?.role !== "OWNER" && membership?.role !== "ADMIN") return null;
-    if (input.action === "CHECKOUT" && testOffersEnabled()) {
+    if (input.action === "CHECKOUT") {
       const offer = await tx.workspaceOffer.findUnique({ where: { organizationId: input.workspaceId } });
       if (input.offerId) {
-        if (!offer || offer.id !== input.offerId || offer.redeemedAt || offer.expiredAt || offer.expiresAt <= new Date() ||
+        if (!offer || !offerEnabledFor(offer) || offer.id !== input.offerId || offer.redeemedAt || offer.expiredAt || offer.expiresAt <= new Date() ||
             offer.annualPriceId !== input.priceId) return null;
       } else if (offer && !offer.redeemedAt && !offer.expiredAt) {
         // Link expiry alone does not rule out an asynchronous payment.

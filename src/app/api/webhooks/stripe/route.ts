@@ -76,6 +76,12 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Ungültige Webhook-Signatur" }, { status: 400 });
   }
 
+  // Test events must never be resolved using live credentials, or vice versa.
+  const keyMode = /^(?:sk|rk)_(live|test)_/.exec(process.env.STRIPE_SECRET_KEY ?? "")?.[1];
+  if (keyMode && event.livemode !== (keyMode === "live")) {
+    return NextResponse.json({ error: "Falscher Zahlungsmodus" }, { status: 400 });
+  }
+
   try {
     switch (event.type) {
       case "checkout.session.expired":
@@ -129,8 +135,8 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ received: true });
-  } catch (error) {
-    console.error("[Stripe Webhook] Verarbeitungsfehler:", error);
+  } catch {
+    console.error("[Stripe Webhook] Verarbeitungsfehler", event.type);
     return NextResponse.json({ error: "Webhook-Verarbeitungsfehler" }, { status: 500 });
   }
 }

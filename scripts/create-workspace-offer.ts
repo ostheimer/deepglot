@@ -4,20 +4,23 @@ import { db } from "@/lib/db";
 import { stripe } from "@/lib/stripe";
 import { BILLING_PLANS } from "@/lib/billing-plans";
 import { getAppBaseUrl, isRealStripeCustomerId } from "@/lib/billing";
-import { offerCheckout, offerTerms, testOffersEnabled } from "@/lib/workspace-offer";
+import { offerCheckout, offerTerms, offerEnabledFor, offerMode } from "@/lib/workspace-offer";
 
 async function create() {
   const destination = process.argv[2];
+  const mode = offerMode();
+  const livemode = mode === "live";
   const base = new URL(getAppBaseUrl());
   if (
     !destination ||
     existsSync(destination) ||
-    !testOffersEnabled() ||
-    !["localhost", "127.0.0.1"].includes(base.hostname)
+    !mode ||
+    (livemode ? process.argv[3] !== "--confirm-live-offer" : !["localhost", "127.0.0.1"].includes(base.hostname))
   )
     throw Error();
   const { footer, ...input } = JSON.parse(readFileSync(0, "utf8"));
   const terms = offerTerms.parse(input);
+  if (!offerEnabledFor({ organizationId: terms.organizationId, livemode })) throw Error();
   const validity = terms.expiresAt.getTime() - Date.now();
   // One hosted session, no parallel replacements. Leave room for Stripe provisioning.
   if (
@@ -32,9 +35,9 @@ async function create() {
   const settings = await stripe.tax.settings.retrieve();
   const registrations = await stripe.tax.registrations.list({ status: "active", limit: 100 });
   if (
-    settings.livemode ||
+    settings.livemode !== livemode ||
     settings.status !== "active" ||
-    !registrations.data.some((r) => !r.livemode && r.country === "AT")
+    !registrations.data.some((r) => r.livemode === livemode && r.country === "AT")
   )
     throw Error();
 
@@ -50,10 +53,10 @@ async function create() {
       },
     });
     if (
-      !workspace.projects.length ||
-      !workspace.projects.every((p) => p.domain.endsWith(".invalid")) ||
-      !workspace.members.length ||
-      !workspace.members.every((m) => m.user.email?.endsWith(".invalid"))
+      !workspace.projects.length || !workspace.members.length ||
+      !workspace.members.some((m) => m.role === "OWNER") ||
+      !workspace.projects.every((p) => p.domain.endsWith(".invalid") === !livemode) ||
+      !workspace.members.every((m) => !!m.user.email && m.user.email.endsWith(".invalid") === !livemode)
     )
       throw Error();
     if (
@@ -64,8 +67,9 @@ async function create() {
     )
       throw Error();
     const existing = await tx.workspaceOffer.findUnique({ where: { organizationId } });
-    if (!existing) return tx.workspaceOffer.create({ data: terms });
+    if (!existing) return tx.workspaceOffer.create({ data: { ...terms, livemode } });
     if (
+      existing.livemode !== livemode ||
       existing.redeemedAt ||
       existing.expiredAt ||
       existing.plan !== terms.plan ||
@@ -81,7 +85,7 @@ async function create() {
   // Resume a partially provisioned offer with the same keys and parameters.
   const key = (step: string) => ({ idempotencyKey: offer.id + "-" + step });
   const metadata = { workspaceOffer: offer.id };
-  const clock = await stripe.testHelpers.testClocks.create(
+  const clock = livemode ? undefined : await stripe.testHelpers.testClocks.create(
     {
       frozen_time: Math.floor(offer.createdAt.getTime() / 1000),
       name: "Deepglot subscription acceptance",
@@ -91,13 +95,13 @@ async function create() {
   const customer = await stripe.customers.create(
     {
       metadata,
-      test_clock: clock.id,
+      test_clock: clock?.id,
       preferred_locales: ["de"],
       invoice_settings: { footer },
     },
     key("customer"),
   );
-  if (!isRealStripeCustomerId(customer.id) || customer.livemode) throw Error();
+  if (!isRealStripeCustomerId(customer.id) || customer.livemode !== livemode) throw Error();
   const plan = BILLING_PLANS[terms.plan];
   const product = (name: string, step: string) =>
     stripe.products.create({ name, metadata, tax_code: "txcd_10103001" }, key(step));
@@ -144,7 +148,7 @@ async function create() {
     },
   });
   const session = await stripe.checkout.sessions.create(offerCheckout(ready), { idempotencyKey: offer.id });
-  if (session.livemode || !session.url) throw Error();
+  if (session.livemode !== livemode || !session.url) throw Error();
   await db.workspaceOffer.update({ where, data: { sessionId: session.id } });
   const url = new URL("/api/billing/offer", base);
   url.searchParams.set("id", offer.id);
@@ -152,8 +156,8 @@ async function create() {
 }
 
 create()
-  .catch((error) => {
-    console.error("Offer creation failed", error.type ?? error.name, error.code, error.param);
+  .catch(() => {
+    console.error("Offer creation failed");
     process.exitCode = 1;
   })
   .finally(() => db.$disconnect());

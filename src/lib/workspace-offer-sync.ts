@@ -2,13 +2,14 @@ import type Stripe from "stripe";
 import { db } from "./db";
 import { stripe } from "./stripe";
 import { BILLING_PLANS, tryResolvePlanKeyByStripePriceId } from "./billing-plans";
-import { matchesPaidOffer, testOffersEnabled } from "./workspace-offer";
+import { matchesPaidOffer, offerMode, offerEnabledFor } from "./workspace-offer";
 
 export async function expireOffer(event: Stripe.Checkout.Session) {
-  if (!testOffersEnabled() || event.livemode || event.status !== "expired" || !event.metadata?.workspaceOffer)
+  if (offerMode() !== (event.livemode ? "live" : "test") || event.status !== "expired" || !event.metadata?.workspaceOffer)
     return;
   await db.workspaceOffer.updateMany({
-    where: { id: event.metadata.workspaceOffer, sessionId: event.id, redeemedAt: null, expiredAt: null },
+    where: { id: event.metadata.workspaceOffer, sessionId: event.id, redeemedAt: null, expiredAt: null,
+      livemode: event.livemode, ...(event.livemode ? { organizationId: process.env.DEEPGLOT_OFFER_WORKSPACE } : {}) },
     data: { expiredAt: new Date() },
   });
 }
@@ -16,10 +17,10 @@ export async function expireOffer(event: Stripe.Checkout.Session) {
 // Checkout can complete before the payment, and invoice.paid can arrive first.
 // Only a settled original session can atomically mint the one-time balance.
 export async function redeemOffer(event: Stripe.Checkout.Session, retry = true): Promise<void> {
-  if (!testOffersEnabled() || event.livemode || event.payment_status !== "paid") return;
+  if (offerMode() !== (event.livemode ? "live" : "test") || event.payment_status !== "paid") return;
   const offer = await db.workspaceOffer.findUnique({ where: { sessionId: event.id } });
   if (
-    !offer ||
+    !offer || !offerEnabledFor(offer) || event.livemode !== offer.livemode ||
     offer.expiredAt ||
     offer.redeemedAt ||
     event.metadata?.workspaceOffer !== offer.id ||
@@ -80,21 +81,24 @@ export async function syncOfferSubscription(
   customer?: Stripe.Subscription["customer"] | null,
   retry = true,
 ): Promise<boolean> {
-  if (!testOffersEnabled()) return false;
+  const mode = offerMode();
   // Before the initial claim the dedicated customer is already bound. Either
   // invalidate an in-flight checkout read or follow the committed binding.
   const stripeCustomerId = typeof customer === "string" ? customer : customer?.id;
-  if (stripeCustomerId) {
+  if (stripeCustomerId && mode) {
     const pending = await db.workspaceOffer.updateMany({
-      where: { stripeCustomerId, redeemedAt: null, expiredAt: null },
+      where: { stripeCustomerId, redeemedAt: null, expiredAt: null, livemode: mode === "live",
+        ...(mode === "live" ? { organizationId: process.env.DEEPGLOT_OFFER_WORKSPACE } : {}) },
       data: { syncRevision: { increment: 1 } },
     });
     if (pending.count) return true;
   }
   const offer = await db.workspaceOffer.findUnique({ where: { redeemedSubscriptionId: id } });
-  if (!offer || offer.plan === "PROFESSIONAL") return false;
+  if (!offer) return false;
+  // Never send an offer subscription through the generic price handler.
+  if (!offerEnabledFor(offer) || offer.plan === "PROFESSIONAL") throw Error("Offer reconciliation disabled");
   const sub = await stripe.subscriptions.retrieve(id);
-  if (sub.livemode || sub.customer !== offer.stripeCustomerId || sub.metadata.workspaceOffer !== offer.id)
+  if (sub.livemode !== offer.livemode || sub.customer !== offer.stripeCustomerId || sub.metadata.workspaceOffer !== offer.id)
     return true;
   const item = sub.items.data[0];
   const canceled = sub.status === "canceled" || sub.status === "incomplete_expired";

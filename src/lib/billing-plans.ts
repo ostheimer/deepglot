@@ -314,7 +314,7 @@ export function getStripePriceIdFromEnv(
 export function getEffectiveWordsLimit(
   subscription:
     | { status: SubscriptionStatus; wordsLimit: number; initialWordsRemaining?: number | null;
-        initialWordsMonth?: number | null; initialWordsDebited?: number }
+        initialWordsMonth?: number | null; initialWordsDebited?: number | null }
     | null
     | undefined,
   month = Number(new Date().toISOString().slice(0, 7).replace("-", ""))
