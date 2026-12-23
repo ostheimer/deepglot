@@ -1,6 +1,8 @@
 # Deepglot WordPress Plugin
 
-This directory contains the Deepglot WordPress plugin (**v0.12.22**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+This directory contains the Deepglot WordPress plugin (**v0.12.23**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+
+v0.12.23 preserves closing HTML tags inside scripts and styles in every language. Structured data remains available for translation. When a repair reveals a different source string, the plugin uses an exact local translation or keeps the full source. It does not submit these new keys for automatic translation. A missing visible translation still prevents full-page caching. A fallback limited to structured data does not delay page synchronization.
 
 v0.12.22 supports verification of a single German to English page before grouped changes. Runtime refresh registers a hash of a random installation UUID and the English language generation. The manager must confirm the UUID independently. For a limited time the plugin records hashes of the displayed passages, their full order including duplicates, and their source neighbors. Only normal refresh requests carry these hashes. Check the original page path and all uses independently. A page cache hit without a fresh WordPress render cannot confirm a change. Each delivery contains at most 128 distinct members. Groups use the same local publication mechanism as v0.12.21 after all checksums pass. Avoid downgrading an installation with active groups.
 
@@ -381,8 +383,8 @@ a SHA-256 sidecar next to the ZIP:
 wordpress-plugin/build-zip.sh "$(git rev-parse --verify HEAD)" wordpress-plugin/dist
 ```
 
-For the v0.12.22 package this creates `deepglot-0.12.22.zip` and
-`deepglot-0.12.22.zip.sha256`. Build the same commit into two empty output
+For the v0.12.23 package this creates `deepglot-0.12.23.zip` and
+`deepglot-0.12.23.zip.sha256`. Build the same commit into two empty output
 directories and compare the ZIP hashes when validating a release candidate.
 The `WordPress plugin release` GitHub Actions workflow performs this check on
 `wp-plugin-v*` tags, verifies the tag against the plugin header and stable tag,

@@ -479,4 +479,143 @@ rawAssert(
         . substr($bodyMetaOnlyOut, 0, 240)
 );
 
+// #464: libxml treats closing tags in JS strings as markup. Closing an
+// ancestor leaks code as visible text. Other tags can disappear silently.
+$nested = <<<'JS'
+const first = '<i>A</i><p>B</p><li>C</li>';
+const second = "<i>A</i><p>B</p><li>C</li><div>D</div>";
+window.probeDone = true;
+JS;
+$tabs = <<<'JS'
+tabs.innerHTML = '<button>A</button><button>B</button><span class="ind"></span>';
+JS;
+$css = ".label::after{content:'</i> Ä &amp;'}\r\n";
+$schema = '{"@context":"https://schema.org","@type":"Article","headline":"Nachricht","description":"<i>Text</i>"}';
+$inline = '<!DOCTYPE html><html><head><!-- <script> -->'
+    . '<style>' . $css . '</style><script type="application/ld+json">' . $schema . '</script></head>'
+    . '<body><h2><p>Beispiel</p></h2><div data-test=">"><SCRIPT data-test="a > b">' . $nested . '</SCRIPT>'
+    . '<script>' . $tabs . '</script></div></body></html>';
+$client = new RawTextFakeClient();
+$translator = new HtmlTranslator($client, $options, new RawTextNullCache());
+$pipeline = new OutputBuffer($options, $resolver, $translator, new LinkRewriter($routing),
+    new HreflangInjector($options, $routing), new RawTextRouter(), $routing);
+foreach (['source' => $pipeline->processSource($inline), 'translator' => $translator->translate($inline, 'en'),
+          'target' => $pipeline->process($inline, 'en')] as $stage => $result) {
+    rawAssert(str_contains($result, '>' . $nested . '</script>'), "$stage keeps nested closing tags and all code");
+    rawAssert(str_contains($result, '>' . $tabs . '</script>'), "$stage keeps the two buttons and sibling indicator");
+    rawAssert(str_contains($result, '<style>' . $css . '</style>'), "$stage keeps CSS bytes");
+    preg_match('~<script type="application/ld\+json">(.*?)</script>~s', $result, $matches);
+    $article = json_decode($matches[1] ?? '', true);
+    $prefix = $stage === 'source' ? '' : '[en] ';
+    rawAssert(($article['headline'] ?? null) === $prefix . 'Nachricht'
+        && ($article['description'] ?? null) === '<i>Text</i>', "$stage retains structured data");
+}
+rawAssert(array_diff($client->sentTexts, ['Beispiel', 'Nachricht', '<i>Text</i>']) === [], 'No code enters translation');
+
+// Only exact pre-repair keys may start work. A cache hit for a previously
+// truncated value is not a translation of the repaired string.
+require_once __DIR__ . '/../includes/Support/TranslationWarmer.php';
+class RawTextWarmer extends \Deepglot\Support\TranslationWarmer
+{
+    public array $queued = [];
+    public function __construct() {}
+    public function enqueue(array $texts, string $sourceLang, string $targetLang, string $requestUrl = ''): bool
+    {
+        $this->queued = array_merge($this->queued, $texts);
+        return true;
+    }
+}
+class RawTextStock extends RawTextNullCache
+{
+    public array $stock = ['<i>Text' => 'Broken'];
+    public function getMany(array $texts, string $from, string $to): array
+    {
+        return array_intersect_key($this->stock, array_flip($texts));
+    }
+}
+if (!function_exists('apply_filters')) {
+    function apply_filters($hook, $value, ...$args) {
+        return $hook === 'deepglot_max_sync_batches' ? ($GLOBALS['rawLimit'] ?? $value) : $value;
+    }
+}
+$GLOBALS['rawLimit'] = 1;
+$stock = new RawTextStock();
+$client = new RawTextFakeClient();
+$warmer = new RawTextWarmer();
+$guarded = new HtmlTranslator($client, $options, $stock, null, $warmer);
+$articleFrom = static function (string $html): array {
+    preg_match('~<script type="application/ld\+json">(.*?)</script>~s', $html, $matches);
+    return json_decode($matches[1], true, 512, JSON_THROW_ON_ERROR);
+};
+$rendered = $guarded->translate($inline, 'en');
+rawAssert($articleFrom($rendered)['description'] === '<i>Text</i>', 'Keep complete original on repaired cache miss');
+rawAssert($articleFrom($rendered)['headline'] === '[en] Nachricht', 'Unchanged schema text still translates');
+rawAssert($client->sentTexts === ['Beispiel', 'Nachricht'] && !$warmer->queued, 'Only unchanged keys can incur cost');
+rawAssert($guarded->getLastPendingSegmentCount() === 0 && !defined('DONOTCACHEPAGE'), 'Schema-only fallback is final, not queued work');
+
+$escaped = str_replace('</i>"}', '<\\/i>"}', $inline);
+rawAssert($articleFrom($guarded->translate($escaped, 'en'))['description'] === '[en] <i>Text</i>', 'Escaped end tags were already intact');
+$duplicate = str_replace('Beispiel', '&lt;i&gt;Text&lt;/i&gt;', $inline);
+rawAssert($articleFrom($guarded->translate($duplicate, 'en'))['description'] === '[en] <i>Text</i>', 'An existing visible key stays eligible');
+$stock->stock['<i>Text</i>'] = '<i>Exact</i>';
+rawAssert($articleFrom($guarded->translate($inline, 'en'))['description'] === '<i>Exact</i>', 'Reuse exact stock');
+unset($stock->stock['<i>Text</i>']);
+
+$changed = '<html><body><div><script>x="</div>";</script>Folgetext</div>'
+    . '<div><script type="application/ld+json">{"@type":"Article","headline":"Neu","description":"</div>"}</script></div>'
+    . '<p>Normal</p></body></html>';
+$client->sentTexts = [];
+$rendered = $guarded->translateInline($changed, 'en');
+rawAssert($client->sentTexts === ['Normal'] && str_contains($rendered, 'Folgetext')
+    && $articleFrom($rendered)['headline'] === 'Neu', 'Newly parseable blocks and shifted text are protected');
+
+$GLOBALS['rawLimit'] = 0;
+$guarded->translate($changed, 'en');
+rawAssert($warmer->queued === ['Normal'], 'Deferred work excludes repaired keys');
+$GLOBALS['rawLimit'] = 1;
+$warmer->queued = [];
+$partial = new class extends RawTextFakeClient {
+    public function translate(array $texts, string $langFrom, string $langTo, string $requestUrl = '', int $bot = 0, ?int $timeout = null)
+    {
+        return ['from_words' => ['Beispiel', '<i>Text</i>'], 'to_words' => ['Example', 'Unrequested']];
+    }
+};
+$mixed = (new HtmlTranslator($partial, $options, $stock, null, $warmer))->translate($inline, 'en');
+rawAssert($articleFrom($mixed)['description'] === '<i>Text</i>' && $warmer->queued === ['Nachricht']
+    && str_contains($mixed, 'Example'), 'Partial response retries only eligible text and cannot inject a protected result');
+
+rawAssert($guarded->getLastPendingSegmentCount() === 2, 'Shifted visible copy and deferred normal text are pending');
+foreach (['<svg><title/></svg>', '<svg><script href="x"/></svg>'] as $icon) {
+    $fixture = str_replace('<body>', '<body>' . $icon, $inline);
+    foreach ([$pipeline->processSource($fixture), $pipeline->process($fixture, 'en')] as $output) {
+        rawAssert(str_contains($output, $nested) && !str_contains($output, 'dg-heading-'), 'SVG must not swallow a later script');
+    }
+}
+$latinScript = '<html><head><meta http-equiv="Content-Type" content="text/html; charset=ISO-8859-1">'
+    . "<script>x='<i>\xf6</i>'</script></head><body>End</body></html>";
+$latinResult = $pipeline->processSource($latinScript);
+rawAssert(str_contains($latinResult, "<script>x='<i>\xf6</i>'</script>") && str_contains($latinResult, '<body>End'), 'Legacy bytes cannot truncate the response');
+update_option(Options::OPTION_KEY, array_merge($options->all(), ['enable_dynamic_translation' => true]));
+$widget = '<html><body><div class="cc-window" data-nosnippet="true"><script>x="</div>";</script>Folgetext</div></body></html>';
+$protectedWidget = $guarded->translate($widget, 'en');
+rawAssert(str_contains($protectedWidget, 'data-deepglot-stock-only=') && str_contains($protectedWidget, 'Folgetext')
+    && $guarded->getLastPendingSegmentCount() === 1 && defined('DONOTCACHEPAGE'), 'Dynamic and full-page caches respect visible misses');
+foreach (['', ' translate="yes"', ' translate=""'] as $setting) {
+    $once = $pipeline->process(str_replace('<html>', '<html' . $setting . '>', $inline), 'en');
+    $twice = $pipeline->process($once, 'en');
+    rawAssert($articleFrom($twice) === $articleFrom($once) && str_contains($twice, $tabs), 'A second page pass must not submit re-encoded JSON-LD');
+}
+$stock->stock['<i>Text</i>'] = '<i>Exact</i>';
+$stockPipeline = new OutputBuffer($options, $resolver, $guarded, new LinkRewriter($routing),
+    new HreflangInjector($options, $routing), new RawTextRouter(), $routing);
+$once = $stockPipeline->process(str_replace('<html>', '<html translate="yes">', $inline), 'en');
+$client->sentTexts = [];
+$twice = $stockPipeline->process($once, 'en');
+rawAssert($client->sentTexts === [] && $articleFrom($twice)['description'] === '<i>Exact</i>', 'No requests for previously translated exact values');
+$legacyUtf8 = str_replace("\xf6", "Ö", $latinScript);
+rawAssert(str_contains($pipeline->processSource($legacyUtf8), "<script>x='<i>Ö</i>'</script>"), 'Preserve valid UTF-8 bytes under a conflicting declaration');
+
+$legacySchema = str_replace('</head>', '<script type="application/ld+json">{"@type":"Article","headline":"Titel"}</script></head>', $latinScript);
+rawAssert($articleFrom($pipeline->process($legacySchema, 'en'))['headline'] === '[en] Titel', 'Legacy charset still allows structured text translation');
+
 fwrite(STDOUT, "RawTextEntityEncodingTest: OK\n");
