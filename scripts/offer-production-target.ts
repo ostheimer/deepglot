@@ -1,5 +1,5 @@
 import { Client } from "pg";
-import { productionOfferIdentity } from "../src/lib/offer-schema-stage";
+import { productionOfferIdentity, productionOfferConnection } from "../src/lib/offer-schema-stage";
 
 export async function identity(db: Client) {
   const { rows: [row] } = await db.query(
@@ -10,7 +10,7 @@ export async function identity(db: Client) {
 }
 
 export async function productionTarget(url: string) {
-  const db = new Client({ connectionString: url });
+  const db = new Client(productionOfferConnection(url));
   await db.connect();
   try {
     const row = await identity(db);

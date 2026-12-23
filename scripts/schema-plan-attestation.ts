@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { verifySchemaPlanAttestation } from "../src/lib/schema-plan-attestation";
-import { offerTarget, verifyOfferPlan } from "../src/lib/offer-schema-stage";
+import { executableTarget, qualifiedOfferPlan, offerTarget, verifyOfferPlan } from "../src/lib/offer-schema-stage";
 import { productionTarget } from "./offer-production-target";
 
 async function attest() {
@@ -16,6 +16,8 @@ async function attest() {
       target = await productionTarget(env.DEEPGLOT_DATABASE_URL);
     }
     target = offerTarget(env.DB_TARGET ?? "", target, env.MAIN_REVISION ?? "");
+    target = executableTarget(target, sql.toString());
+    console.log("Schema-qualified execution plan", qualifiedOfferPlan(sql.toString()));
     console.log("Staged model and database fingerprint", target);
   }
   const digest = verifySchemaPlanAttestation(env.APPLY === "true", env.PLAN_DIGEST ?? "",

@@ -22,7 +22,9 @@ export function offerTarget(environment: string, verified: string, revision: str
 
 export function productionOfferUrl(url: string) {
   const parsed = new URL(url);
-  if (!["postgresql:", "postgres:"].includes(parsed.protocol) ||
+  if (parsed.searchParams.getAll("sslmode").length !== 1 ||
+      !["require", "verify-full"].includes(parsed.searchParams.get("sslmode") ?? "") ||
+      !["postgresql:", "postgres:"].includes(parsed.protocol) ||
       !parsed.hostname.endsWith(".neon.tech") || !/^\/[a-zA-Z0-9_-]+$/.test(parsed.pathname) ||
       [...parsed.searchParams].some(([key, value]) => key === "schema"
         ? value !== "public"
@@ -39,4 +41,21 @@ export function productionOfferIdentity(url: string, branch: string, database: s
   }
   return "predeploy-offer@production:" + createHash("sha256")
     .update([parsed.hostname, branch, database, "public"].join("\n")).digest("hex");
+}
+
+export function productionOfferConnection(url: string) {
+  const parsed = productionOfferUrl(url);
+  // pg replaces the SSL object when the URL contains sslmode.
+  parsed.searchParams.delete("sslmode");
+  return { connectionString: parsed.toString(), ssl: { rejectUnauthorized: true } };
+}
+
+// Only qualify the fixed reviewed plan, never arbitrary SQL.
+export function qualifiedOfferPlan(sql: string) {
+  if (!verifyOfferPlan(sql)) return sql;
+  return sql.replace(/"(Subscription|WorkspaceOffer|Plan|Organization)"/g, 'public."$1"');
+}
+
+export function executableTarget(target: string, sql: string) {
+  return target + ":" + createHash("sha256").update(qualifiedOfferPlan(sql)).digest("hex");
 }
