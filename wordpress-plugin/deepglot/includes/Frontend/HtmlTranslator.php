@@ -266,23 +266,20 @@ class HtmlTranslator
 
         $sourceLang = $this->options->getSourceLanguage();
 
-        $doc = $this->loadHtml($html);
-        if ($requestUrl !== '') {
-            // JSON-LD relative IRIs use this document's URL, never a previous
-            // request's base or an inferred site-root origin.
-            $doc->documentURI = $requestUrl;
+        $doc = HtmlDocument::load($html, $protected);
+        $root = $doc->getElementsByTagName('html')->item(0);
+        // Re-encoded JSON-LD and already translated text are not fresh
+        // sources if another output buffer runs on the completed page.
+        // An author's translate="yes" must not disable this protection.
+        if ($root && $root->getAttribute('data-deepglot-rendered') === $targetLanguage && $targetLanguage !== '') {
+            $this->lastPendingSegmentCount = max(0, (int) $root->getAttribute('data-deepglot-pending'));
+            if ($this->lastPendingSegmentCount) {
+                $this->markResponseNonCacheable();
+            }
+            return ['html' => $html, 'segments' => []];
         }
-
-        // Collect all translatable DOMText nodes, head metadata attributes,
-        // accessibility-relevant body attributes (img alt, aria-label,
-        // placeholders, …) and JSON-LD strings (Yoast schema, etc.) into one
-        // dedup batch.
-        $nodes = $this->collectTextNodes($doc);
-        $attrs = array_merge(
-            $this->collectMetadataAttributes($doc),
-            $this->collectAccessibilityAttributes($doc)
-        );
-        $jsonLdMutations = $this->jsonLd->collect($doc, $targetLanguage, $sourceLang);
+        [$nodes, $attrs, $jsonLdMutations, $jsonLdStrings, $texts] =
+            $this->collectSource($doc, $requestUrl, $targetLanguage, $sourceLang);
 
         if (empty($nodes) && empty($attrs) && empty($jsonLdMutations)) {
             if ($observeSource && $originalUri && $sourceLang === 'de' && $targetLanguage === 'en'
@@ -294,20 +291,6 @@ class HtmlTranslator
             return ['html' => $html, 'segments' => []];
         }
 
-        // Deduplicate texts so we don't pay twice for the same string.
-        $jsonLdStrings = [];
-        foreach ($jsonLdMutations as $mutation) {
-            foreach ($mutation['strings'] as $value) {
-                $jsonLdStrings[] = $value;
-            }
-        }
-
-        $texts = array_values(array_unique(array_merge(
-            array_map(static fn(\DOMText $n) => $n->data, $nodes),
-            array_map(static fn(\DOMAttr $a) => $a->value, $attrs),
-            $jsonLdStrings
-        )));
-
         // Observe the entire source DOM before cache lookup. A translation
         // transient hit still contributes its original source segment here.
         if ($observeSource) $this->reportSourceInventory($texts, $sourceLang, $targetLanguage, $requestUrl, $html, $sourceCaptureMicros);
@@ -315,6 +298,33 @@ class HtmlTranslator
         // Load from cache.
         $cached  = $this->cache->getMany($texts, $sourceLang, $targetLanguage);
         $missing = array_values(array_filter($texts, static fn(string $t) => !isset($cached[$t])));
+
+        // A repaired body can change a JSON-LD key, reveal an entire
+        // previously invalid block or split code from visible text. Compare
+        // exact keys across the whole page, including duplicates in normal
+        // content. The old DOM is never sent, observed, cached or rendered.
+        // On a miss use the original, never an old partial translation.
+        $stockOnly = $visibleMisses = [];
+        if ($protected && $missing) {
+            [, , , , $previous] = $this->collectSource(
+                HtmlDocument::previousTranslationSource($html), $requestUrl, $targetLanguage, $sourceLang
+            );
+            $stockOnly = array_values(array_diff($missing, $previous));
+            $missing = array_values(array_intersect($missing, $previous));
+            if ($stockOnly) {
+                // A schema-only fallback is final. Counting it as pending
+                // would repeatedly reschedule URL sync with no work to do.
+                $visibleMisses = array_intersect($stockOnly, array_merge(
+                    array_map(static fn(\DOMText $n) => $n->data, $nodes),
+                    array_map(static fn(\DOMAttr $a) => $a->value, $attrs)
+                ));
+                // A widget can be scanned on startup or moved later. Carry
+                // the exclusions through the link pass without editing JS.
+                if ($root && $this->options->shouldTranslateDynamicContent()) {
+                    $root->setAttribute('data-deepglot-stock-only', json_encode($stockOnly, JSON_HEX_TAG | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE));
+                }
+            }
+        }
 
         // Fetch missing translations from API. Multi-batch pages dispatch
         // through translateBatches() so the client can run them in parallel
@@ -345,6 +355,10 @@ class HtmlTranslator
             $result = $this->client->translate($syncBatches[0], $sourceLang, $targetLanguage, $requestUrl, $bot);
             $this->mergeTranslateResult($apiResults, $cacheOnlyMisses, $cacheOnlyResponseSeen, $result);
         }
+
+        // A mixed response must not introduce an unsolicited translation
+        // or a cache-write retry for a protected key.
+        $apiResults = array_intersect_key($apiResults, array_fill_keys($missing, true));
 
         // Whatever did not come back — a failed batch, a partial response —
         // must not be lost: without a retry path the page stays in the source
@@ -399,7 +413,8 @@ class HtmlTranslator
 
         $this->lastPendingSegmentCount = count(array_unique(array_merge(
             $deferred,
-            array_keys($cacheOnlyMisses)
+            array_keys($cacheOnlyMisses),
+            $visibleMisses
         )));
 
         // A successful enqueue cannot make this response complete. The page
@@ -429,7 +444,7 @@ class HtmlTranslator
                 static fn($original, $value) => self::withSourceSpacing($original, $value));
         }
 
-        if (empty($all) && empty($jsonLdMutations)) {
+        if (empty($all) && empty($jsonLdMutations) && !$stockOnly) {
             return ['html' => $html, 'segments' => []];
         }
 
@@ -480,6 +495,13 @@ class HtmlTranslator
         // language switch alone is worth one pass.
         if (!empty($jsonLdMutations)) {
             $this->jsonLd->apply($jsonLdMutations, $all, $targetLanguage);
+        }
+
+        if ($protected && $root) {
+            $root->setAttribute('data-deepglot-rendered', $targetLanguage);
+            if ($this->lastPendingSegmentCount) {
+                $root->setAttribute('data-deepglot-pending', (string) $this->lastPendingSegmentCount);
+            }
         }
 
         return [
@@ -984,9 +1006,41 @@ class HtmlTranslator
         return "concat('" . implode("', \"'\", '", $parts) . "')";
     }
 
-    private function loadHtml(string $html): \DOMDocument
+    /** Collect the same exact keys for rendering and the upgrade comparison. */
+    private function collectSource(\DOMDocument $doc, string $requestUrl, string $targetLanguage, string $sourceLang): array
     {
-        return HtmlDocument::load($html);
+        if ($requestUrl !== '') {
+            // JSON-LD relative IRIs use this document's URL, never a previous
+            // request's base or an inferred site-root origin.
+            $doc->documentURI = $requestUrl;
+        }
+
+        // Collect all translatable DOMText nodes, head metadata attributes,
+        // accessibility-relevant body attributes (img alt, aria-label,
+        // placeholders, …) and JSON-LD strings (Yoast schema, etc.) into one
+        // dedup batch.
+        $nodes = $this->collectTextNodes($doc);
+        $attrs = array_merge(
+            $this->collectMetadataAttributes($doc),
+            $this->collectAccessibilityAttributes($doc)
+        );
+        $jsonLdMutations = $this->jsonLd->collect($doc, $targetLanguage, $sourceLang);
+
+        // Deduplicate texts so we don't pay twice for the same string.
+        $jsonLdStrings = [];
+        foreach ($jsonLdMutations as $mutation) {
+            foreach ($mutation['strings'] as $value) {
+                $jsonLdStrings[] = $value;
+            }
+        }
+
+        $texts = array_values(array_unique(array_merge(
+            array_map(static fn(\DOMText $n) => $n->data, $nodes),
+            array_map(static fn(\DOMAttr $a) => $a->value, $attrs),
+            $jsonLdStrings
+        )));
+
+        return [$nodes, $attrs, $jsonLdMutations, $jsonLdStrings, $texts];
     }
 
     private function saveHtml(\DOMDocument $doc): string

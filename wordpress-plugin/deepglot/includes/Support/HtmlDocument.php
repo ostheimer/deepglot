@@ -38,19 +38,38 @@ class HtmlDocument
      */
     private const MARKER_ATTRIBUTE = 'data-deepglot-charset';
 
+    /** @var \WeakMap<\DOMDocument, array<string, string>>|null Bodies that DOMText cannot represent. */
+    private static ?\WeakMap $opaque = null;
+
     private const LIBXML_FLAGS = LIBXML_HTML_NOIMPLIED | LIBXML_HTML_NODEFDTD | LIBXML_NOWARNING | LIBXML_NOERROR;
 
     /**
      * Parses $html and installs the encoding meta that makes saveHTML() emit
      * raw UTF-8 for the whole document.
      */
-    public static function load(string $html): \DOMDocument
+    public static function load(string $html, ?bool &$protected = null): \DOMDocument
+    {
+        return self::parse($html, true, $protected);
+    }
+
+    /** Read-only reference for translation key eligibility. Never render this DOM. */
+    public static function previousTranslationSource(string $html): \DOMDocument
+    {
+        return self::parse($html, false, $unused);
+    }
+
+    private static function parse(string $html, bool $protect, ?bool &$protected): \DOMDocument
     {
         $doc = new \DOMDocument('1.0', 'UTF-8');
 
         libxml_use_internal_errors(true);
 
         $wrapper = 'dg-heading-' . bin2hex(random_bytes(8));
+        $bodies = [];
+        if ($protect) {
+            $html = self::protectRawText($html, $wrapper, $bodies);
+        }
+        $protected = $bodies !== [];
         $html = self::groupHeadingParagraphs($html, $wrapper);
 
         // The xml prefix steers INPUT parsing (kept for the fragment case,
@@ -58,6 +77,50 @@ class HtmlDocument
         $doc->loadHTML('<?xml encoding="UTF-8">' . $html, self::LIBXML_FLAGS);
 
         libxml_clear_errors();
+
+        // Drop just our input hint, never a matching literal in JS or CSS.
+        foreach ($doc->childNodes as $child) {
+            if ($child instanceof \DOMProcessingInstruction && $child->target === 'xml') {
+                $doc->removeChild($child);
+                break;
+            }
+        }
+
+        // Restore before collecting translations: JSON-LD needs its real text
+        // node. Assigning data avoids a second parse (including entity decoding).
+        if ($bodies) {
+            $legacyEncoding = !in_array(strtolower((string) $doc->encoding), ['', 'utf-8', 'utf8'], true);
+            foreach (['script', 'style'] as $name) {
+                foreach ($doc->getElementsByTagName($name) as $element) {
+                    $node = $element->firstChild;
+                    if ($node instanceof \DOMText && isset($bodies[$node->data])) {
+                        $body = $bodies[$node->data];
+                        // Invalid UTF-8 or an embedded NUL can truncate the
+                        // serializer. Keep these bytes out of libxml entirely.
+                        // A legacy serializer would also transcode a valid
+                        // UTF-8 byte sequence a second time.
+                        if ($legacyEncoding && function_exists('mb_convert_encoding') && !str_contains($body, "\0")
+                            && strtolower(trim($element->getAttribute('type'))) === 'application/ld+json') {
+                            // Structured data must still be readable by the
+                            // translator. Mirror the document's input codec.
+                            try {
+                                $node->data = mb_convert_encoding($body, 'UTF-8', $doc->encoding);
+                                continue;
+                            } catch (\ValueError $unsupportedEncoding) {
+                                // Preserve opaque bytes if mbstring cannot decode the declaration.
+                            }
+                        }
+                        if ($legacyEncoding || str_contains($body, "\0") || preg_match('//u', $body) !== 1) {
+                            self::$opaque ??= new \WeakMap();
+                            self::$opaque[$doc] ??= [];
+                            self::$opaque[$doc][$node->data] = $body;
+                        } else {
+                            $node->data = $body;
+                        }
+                    }
+                }
+            }
+        }
 
         foreach (iterator_to_array($doc->getElementsByTagName($wrapper)) as $group) {
             $parent = $group->parentNode;
@@ -75,26 +138,37 @@ class HtmlDocument
     }
 
     /**
-     * libxml's HTML4 parser implicitly closes h1–h6 before a paragraph.
-     * Temporarily group the contents of affected headings, then unwrap them
-     * before XPath, exclusions or serialization see the document. An empty
-     * heading followed by a real sibling must never be "repaired".
+     * libxml treats closing tags in JS and CSS as HTML. It can even close
+     * an ancestor and expose the rest of the script as translatable text.
+     * Replace complete bodies, leaving tag attributes and order intact.
      */
-    private static function groupHeadingParagraphs(string $html, string $wrapper): string
+    private static function protectRawText(string $html, string $prefix, array &$bodies): string
     {
-        if (!preg_match('~<h[1-6](?=[\s>])~i', $html) || stripos($html, '<p') === false) {
-            return $html;
+        $output = '';
+        $copied = 0;
+        foreach (self::tags($html) as [$name, , , $start, $end]) {
+            if (($name !== 'script' && $name !== 'style') || $end === null || $end === $start) {
+                continue;
+            }
+
+            $key = $prefix . '-' . count($bodies);
+            $bodies[$key] = substr($html, $start, $end - $start);
+            $output .= substr($html, $copied, $start - $copied) . $key;
+            $copied = $end;
         }
 
+        return $copied === 0 ? $html : $output . substr($html, $copied);
+    }
+
+    /** @return \Generator<int, array{string, bool, int, int, ?int}> Name, closing, tag start, after tag, raw body end. */
+    private static function tags(string $html): \Generator
+    {
         // Consume whole tags (including quoted '>' characters), comments
         // and raw text so markup examples inside them are not rewritten.
         $attributes = '(?:[^"\'<>]++|"[^"]*"|\'[^\']*\')*+';
         $token = '~<!--|<(/?)([a-z][a-z0-9:-]*)(?=[\s/>])' . $attributes . '>~i';
         $rawText = ['script', 'style', 'textarea', 'title', 'iframe', 'xmp'];
-        $offset = $copied = 0;
-        $output = '';
-        $heading = null;
-        $paragraph = false;
+        $offset = 0;
         while (preg_match($token, $html, $match, PREG_OFFSET_CAPTURE, $offset)) {
             [$tag, $position] = $match[0];
             $offset = $position + strlen($tag);
@@ -107,11 +181,34 @@ class HtmlDocument
 
             $name = strtolower($match[2][0]);
             $closing = $match[1][0] === '/';
-            if (!$closing && in_array($name, $rawText, true)) {
+            // Empty SVG titles/scripts have no closing token to consume.
+            if (!$closing && !str_ends_with($tag, '/>') && in_array($name, $rawText, true)) {
                 if (!preg_match("~</$name\\s*>~i", $html, $end, PREG_OFFSET_CAPTURE, $offset)) break;
+                yield [$name, false, $position, $offset, $end[0][1]];
                 $offset = $end[0][1] + strlen($end[0][0]);
                 continue;
             }
+            yield [$name, $closing, $position, $offset, null];
+        }
+    }
+
+    /**
+     * libxml's HTML4 parser implicitly closes h1–h6 before a paragraph.
+     * Temporarily group the contents of affected headings, then unwrap them
+     * before XPath, exclusions or serialization see the document. An empty
+     * heading followed by a real sibling must never be "repaired".
+     */
+    private static function groupHeadingParagraphs(string $html, string $wrapper): string
+    {
+        if (!preg_match('~<h[1-6](?=[\s>])~i', $html) || stripos($html, '<p') === false) {
+            return $html;
+        }
+
+        $copied = 0;
+        $output = '';
+        $heading = null;
+        $paragraph = false;
+        foreach (self::tags($html) as [$name, $closing, $position, $offset]) {
             if ($name === 'p' && !$closing && $heading !== null) {
                 $paragraph = true;
             }
@@ -145,8 +242,7 @@ class HtmlDocument
 
         $html = self::stripEncodingMeta($doc, $html);
 
-        // Remove the xml declaration we injected in load().
-        return str_replace('<?xml encoding="UTF-8">', '', $html);
+        return isset(self::$opaque[$doc]) ? strtr($html, self::$opaque[$doc]) : $html;
     }
 
     // -------------------------------------------------------------------------
