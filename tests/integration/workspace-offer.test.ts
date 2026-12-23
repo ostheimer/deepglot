@@ -90,7 +90,14 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     await db.workspaceOffer.update({ where: { organizationId }, data: { sessionId: null } });
     assert.ok(await authorizeBillingCommand({ ...input, offerId: undefined }));
     await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: offer.expiresAt, sessionId: offer.sessionId } });
-    const checkout = offerCheckout(offer);
+    const { expireOffer } = await import("@/lib/workspace-offer-sync");
+    await expireOffer({ ...data, id: data.sessionId, customer: data.stripeCustomerId, livemode: false,
+      status: "expired", payment_status: "unpaid", metadata: { workspaceOffer: offer.id } } as unknown as Stripe.Checkout.Session);
+    const current = () => db.workspaceOffer.findUniqueOrThrow({ where: { organizationId } });
+    assert.equal((await current()).expiredAt, null, "A short checkout expiry must not close the offer");
+    assert.equal((await current()).sessionId, null);
+    await db.workspaceOffer.update({ where: { organizationId }, data: { sessionId: data.sessionId } });
+    const checkout = offerCheckout(offer, Math.floor(terms.expiresAt.getTime() / 1000));
     assert.deepEqual(checkout.discounts, [{ promotion_code: data.promotionId }]);
     assert.ok(checkout.automatic_tax?.enabled && checkout.tax_id_collection?.enabled);
     assert.equal(checkout.customer, data.stripeCustomerId);
@@ -268,6 +275,146 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
   } finally {
     await db.billingCommand.deleteMany({ where: { workspaceId: organizationId } });
     await db.organization.deleteMany({ where: { id: { in: [organizationId, other.id] } } });
+    await db.user.delete({ where: { id: user.id } });
+    await db.$disconnect();
+  }
+});
+
+test("thirty-day link, final window and deliberate replacement (real PostgreSQL, simulated Stripe)", async t => {
+  const suffix = randomUUID();
+  process.env.DEEPGLOT_TEST_OFFERS = "true";
+  process.env.AUTH_URL = "http://localhost";
+  process.env.STRIPE_SECRET_KEY = ["sk", "test", suffix].join("_");
+  const { stripe } = await import("@/lib/stripe");
+  const { reserveOffer } = await import("@/lib/offer-issuance");
+  const { expireOffer, redeemOffer } = await import("@/lib/workspace-offer-sync");
+  const { checkoutDeadline, resolveOfferSession, prepareFinalCheckout } = await import("@/lib/offer-session");
+  const user = await db.user.create({ data: { email: suffix + "@example.invalid" } });
+  const org = await db.organization.create({ data: {
+    name: "Fixture", slug: suffix, members: { create: { userId: user.id, role: "OWNER" } },
+    subscription: { create: { stripeCustomerId: "free_" + suffix, status: "ACTIVE" } },
+    projects: { create: { name: "Example", domain: suffix + ".invalid" } },
+  } });
+  const organizationId = org.id;
+  const hour = 3600_000;
+  const terms = offerTerms.parse({ organizationId, plan: "PRO", extraWords: BILLING_PLANS.PRO.wordsLimit,
+    firstYearCents: BILLING_PLANS.PRO.monthlyPriceCents, renewalCents: BILLING_PLANS.STARTER.monthlyPriceCents,
+    expiresAt: new Date(Date.now() + 30 * 24 * hour) });
+  const current = () => db.workspaceOffer.findUniqueOrThrow({ where: { organizationId } });
+  const provision = (expiresAt: Date) => db.workspaceOffer.update({ where: { organizationId }, data: {
+    expiresAt, stripeCustomerId: "cus_" + randomUUID(), setupPriceId: randomUUID(), annualPriceId: randomUUID(),
+    promotionId: randomUUID(),
+  } });
+  const sessions = new Map<string, Stripe.Checkout.Session>();
+  const attempts = new Map<string, Stripe.Checkout.Session>();
+  let lostResponse = true;
+  const busy = new Set<string>();
+  t.mock.method(stripe.checkout.sessions, "create", async (params: Stripe.Checkout.SessionCreateParams, opts: Stripe.RequestOptions) => {
+    const key = opts.idempotencyKey!;
+    if (busy.has(key)) throw Object.assign(Error("busy"), { code: "idempotency_key_in_use" });
+    if (attempts.has(key)) return attempts.get(key);
+    assert.ok(![...sessions.values()].some(s => s.status === "open"));
+    busy.add(key);
+    await new Promise(resolve => setTimeout(resolve, 40));
+    busy.delete(key);
+    const id = randomUUID();
+    const session = { ...params, id, status: "open", payment_status: "unpaid", livemode: false,
+      url: "https://example.invalid/" + id } as unknown as Stripe.Checkout.Session;
+    sessions.set(id, session);
+    attempts.set(key, session);
+    if (lostResponse) { lostResponse = false; throw Error("lost response"); }
+    return session;
+  });
+  t.mock.method(stripe.checkout.sessions, "retrieve", async (id: string) => sessions.get(id));
+  t.mock.method(stripe.checkout.sessions, "list", async function* () { yield* sessions.values(); });
+  try {
+    const start = Math.floor(Date.now() / 1000) * 1000;
+    for (const hours of [24, 36, 48, 30 * 24]) {
+      const end = new Date(start + hours * hour);
+      const short = checkoutDeadline(end, start)! * 1000;
+      assert.ok(short <= start + 23 * hour && short <= +end - 12 * hour);
+      assert.equal(checkoutDeadline(end, +end - 12 * hour), +end / 1000);
+    }
+    const issued = await reserveOffer(terms, false);
+    const offer = await provision(terms.expiresAt);
+    const id = issued.id;
+    const open = () => resolveOfferSession(id);
+    const command = { actorUserId: user.id, workspaceId: organizationId, action: "CHECKOUT" as const,
+      priceId: offer.annualPriceId!, offerId: id };
+    assert.ok(await authorizeBillingCommand(command));
+    await assert.rejects(open(), /lost response/);
+    const [a, b] = await Promise.all([open(), open()]);
+    assert.ok(a && a === b);
+    assert.equal(sessions.size, 1);
+    const first = sessions.get((await current()).sessionId!)!;
+    assert.ok(first.expires_at * 1000 <= Date.now() + 24 * hour);
+    assert.equal(await open(), a);
+    await assert.rejects(reserveOffer(terms, false, id));
+    first.status = "expired";
+    const results = await Promise.all([open(), open(), open()]);
+    assert.ok(results[0] && results[0] !== a && results.every(url => url === results[0]));
+    assert.equal(sessions.size, 2);
+    await expireOffer(first);
+    const second = sessions.get((await current()).sessionId!)!;
+    assert.notEqual(first.id, second.id);
+    second.status = "complete";
+    assert.equal(await open(), null);
+    const past = new Date(Date.now() - hour);
+    await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: past } });
+    await assert.rejects(reserveOffer(terms, false, id));
+    assert.equal(await authorizeBillingCommand({ ...command, offerId: undefined }), null);
+    second.status = "expired";
+    await expireOffer(second);
+    await assert.rejects(reserveOffer(terms, false));
+    const replacement = await reserveOffer(terms, false, id);
+    assert.notEqual(replacement.id, id);
+    await assert.rejects(reserveOffer(terms, false, id));
+    assert.equal(await open(), null);
+    assert.equal(await authorizeBillingCommand(command), null);
+    assert.equal(await db.auditEvent.count({ where: { organizationId, action: "offer.reissued" } }), 1);
+    const end = new Date(Date.now() + 11 * hour);
+    const last = await provision(end);
+    process.env.DEEPGLOT_OFFER_WORKSPACE = randomUUID();
+    await prepareFinalCheckout();
+    assert.equal((await current()).sessionId, null);
+    process.env.DEEPGLOT_OFFER_WORKSPACE = organizationId;
+    await Promise.all([prepareFinalCheckout(), prepareFinalCheckout(), resolveOfferSession(last.id)]);
+    const final = sessions.get((await current()).sessionId!)!;
+    assert.equal(final.expires_at, Math.floor(+end / 1000));
+    await expireOffer(second);
+    await redeemOffer({ ...first, payment_status: "paid" });
+    assert.equal((await current()).sessionId, final.id);
+    assert.equal((await current()).redeemedAt, null);
+    const realNow = Date.now;
+    const clock = t.mock.method(Date, "now", () => +end - 60_000);
+    assert.equal(checkoutDeadline(end), null);
+    assert.equal(await resolveOfferSession(last.id), final.url);
+    clock.mock.mockImplementation(() => +end + 1);
+    assert.equal(await resolveOfferSession(last.id), null);
+    clock.mock.mockImplementation(realNow);
+    assert.equal(sessions.size, 3);
+    const { reconcileEndedOffer } = await import("@/lib/offer-session");
+    await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: past } });
+    final.expires_at = Math.floor(+past / 1000);
+    final.status = "complete";
+    await reconcileEndedOffer(organizationId);
+    assert.equal((await current()).expiredAt, null);
+    final.status = "expired";
+    await reconcileEndedOffer(organizationId);
+    assert.ok((await current()).expiredAt, "lost expiry webhook must not block replacement");
+    await reserveOffer(terms, false, last.id);
+    await provision(past);
+    await db.workspaceOffer.update({ where: { organizationId }, data: {
+      sessionId: "pending:" + Math.floor(+past / 1000) + ":" + randomUUID(),
+    } });
+    await reconcileEndedOffer(organizationId);
+    assert.ok((await current()).expiredAt, "lost pending reservation must not block regular checkout");
+    assert.ok(await authorizeBillingCommand({ ...command, offerId: undefined }));
+    await assert.rejects(reserveOffer(terms, false, (await current()).id));
+  } finally {
+    delete process.env.DEEPGLOT_OFFER_WORKSPACE;
+    await db.billingCommand.deleteMany({ where: { workspaceId: organizationId } });
+    await db.organization.delete({ where: { id: organizationId } });
     await db.user.delete({ where: { id: user.id } });
     await db.$disconnect();
   }

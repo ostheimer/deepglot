@@ -3,6 +3,7 @@ import { z } from "zod";
 import { auth } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { authorizeBillingCommand, resolveBillingWorkspaceId } from "@/lib/billing-workspace";
+import { reconcileEndedOffer } from "@/lib/offer-session";
 import { stripe } from "@/lib/stripe";
 import {
   blocksNewCheckoutForExistingSubscription,
@@ -75,6 +76,9 @@ export async function POST(request: Request) {
 
   const workspaceId = await resolveBillingWorkspaceId(session.user.id, parsed.data.workspaceId ?? null, true);
   if (!workspaceId) return NextResponse.json({ error: t(locale, "Workspace wählen", "Choose a workspace") }, { status: 409 });
+  // An expired offer may still be awaiting a lost expiry notification.
+  // Never release a checkout on an ambiguous remote result.
+  await reconcileEndedOffer(workspaceId).catch(() => undefined);
   const command = await authorizeBillingCommand({ actorUserId: session.user.id,
     workspaceId, action: "CHECKOUT", priceId });
   const organization = command?.organization;

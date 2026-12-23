@@ -2,16 +2,18 @@ import type Stripe from "stripe";
 import { db } from "./db";
 import { stripe } from "./stripe";
 import { BILLING_PLANS, tryResolvePlanKeyByStripePriceId } from "./billing-plans";
+import { pendingSession } from "./offer-session";
 import { matchesPaidOffer, reconciliationMode } from "./workspace-offer";
 
 export async function expireOffer(event: Stripe.Checkout.Session) {
   if (reconciliationMode() !== (event.livemode ? "live" : "test") || event.status !== "expired" || !event.metadata?.workspaceOffer)
     return;
-  await db.workspaceOffer.updateMany({
-    where: { id: event.metadata.workspaceOffer, sessionId: event.id, redeemedAt: null, expiredAt: null,
-      livemode: event.livemode },
-    data: { expiredAt: new Date() },
-  });
+  if (event.payment_status !== "unpaid" || event.subscription || typeof event.customer !== "string") return;
+  const where = { id: event.metadata.workspaceOffer, sessionId: event.id, redeemedAt: null, expiredAt: null,
+    stripeCustomerId: event.customer, livemode: event.livemode };
+  const now = new Date();
+  await db.workspaceOffer.updateMany({ where: { ...where, expiresAt: { lte: now } }, data: { expiredAt: now } });
+  await db.workspaceOffer.updateMany({ where: { ...where, expiresAt: { gt: now } }, data: { sessionId: null } });
 }
 
 // Only a terminal subscription plus a still-unpaid closed session releases
@@ -20,7 +22,7 @@ export async function closeFailedOffer(event: Stripe.Checkout.Session | Stripe.S
   const id = event.metadata?.workspaceOffer;
   if (!id || reconciliationMode() !== (event.livemode ? "live" : "test")) return;
   const offer = await db.workspaceOffer.findUnique({ where: { id } });
-  if (!offer?.sessionId || offer.expiredAt || offer.redeemedAt || event.customer !== offer.stripeCustomerId ||
+  if (!offer?.sessionId || pendingSession(offer.sessionId) || offer.expiredAt || offer.redeemedAt || event.customer !== offer.stripeCustomerId ||
       offer.livemode !== event.livemode) return;
   const session = await stripe.checkout.sessions.retrieve(offer.sessionId);
   if (session.id !== offer.sessionId || session.metadata?.workspaceOffer !== id ||

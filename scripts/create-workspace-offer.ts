@@ -4,7 +4,9 @@ import { db } from "@/lib/db";
 import { stripe } from "@/lib/stripe";
 import { BILLING_PLANS } from "@/lib/billing-plans";
 import { getAppBaseUrl, isRealStripeCustomerId } from "@/lib/billing";
-import { offerCheckout, offerTerms, offerEnabledFor, offerMode } from "@/lib/workspace-offer";
+import { reconcileEndedOffer } from "@/lib/offer-session";
+import { reserveOffer } from "@/lib/offer-issuance";
+import { offerTerms, offerEnabledFor, offerMode } from "@/lib/workspace-offer";
 
 async function create() {
   const destination = process.argv[2];
@@ -18,14 +20,13 @@ async function create() {
     (livemode ? process.argv[3] !== "--confirm-live-offer" : !["localhost", "127.0.0.1"].includes(base.hostname))
   )
     throw Error();
-  const { footer, ...input } = JSON.parse(readFileSync(0, "utf8"));
+  const { footer, replaceExpiredId, ...input } = JSON.parse(readFileSync(0, "utf8"));
   const terms = offerTerms.parse(input);
   if (!offerEnabledFor({ organizationId: terms.organizationId, livemode })) throw Error();
   const validity = terms.expiresAt.getTime() - Date.now();
-  // One hosted session, no parallel replacements. Leave room for Stripe provisioning.
   if (
     validity < 35 * 60_000 ||
-    validity > 86_400_000 ||
+    validity > 30 * 86_400_000 ||
     typeof footer !== "string" ||
     !footer.includes("Deepglot") ||
     !footer.includes("ATU") ||
@@ -41,48 +42,21 @@ async function create() {
   )
     throw Error();
 
-  const offer = await db.$transaction(async (tx) => {
-    const { organizationId } = terms;
-    await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${organizationId} FOR UPDATE`;
-    const local = await tx.subscription.findUniqueOrThrow({ where: { organizationId } });
-    const workspace = await tx.organization.findUniqueOrThrow({
-      where: { id: organizationId },
-      include: {
-        projects: { select: { domain: true } },
-        members: { include: { user: { select: { email: true } } } },
-      },
-    });
-    if (
-      !workspace.projects.length || !workspace.members.length ||
-      !workspace.members.some((m) => m.role === "OWNER") ||
-      !workspace.projects.every((p) => p.domain.endsWith(".invalid") === !livemode) ||
-      !workspace.members.every((m) => !!m.user.email && m.user.email.endsWith(".invalid") === !livemode)
-    )
-      throw Error();
-    if (
-      local.plan !== "FREE" ||
-      local.stripeSubscriptionId ||
-      isRealStripeCustomerId(local.stripeCustomerId) ||
-      (await tx.billingCommand.findFirst({ where: { workspaceId: organizationId, action: "CHECKOUT" } }))
-    )
-      throw Error();
-    const existing = await tx.workspaceOffer.findUnique({ where: { organizationId } });
-    if (!existing) return tx.workspaceOffer.create({ data: { ...terms, livemode } });
-    if (
-      existing.livemode !== livemode ||
-      existing.redeemedAt ||
-      existing.expiredAt ||
-      existing.plan !== terms.plan ||
-      existing.firstYearCents !== terms.firstYearCents ||
-      existing.renewalCents !== terms.renewalCents ||
-      existing.extraWords !== terms.extraWords ||
-      +existing.expiresAt !== +terms.expiresAt
-    )
-      throw Error();
-    return existing;
-  });
-  // The validity window is shorter than Stripe's idempotency retention.
-  // Resume a partially provisioned offer with the same keys and parameters.
+  if (replaceExpiredId) await reconcileEndedOffer(terms.organizationId);
+  const offer = await reserveOffer(terms, livemode, replaceExpiredId);
+  const writeLink = (code: string) => {
+    const url = new URL("/api/billing/offer", base);
+    url.searchParams.set("id", offer.id);
+    writeFileSync(destination, JSON.stringify({ url, code }), { mode: 0o600, flag: "wx" });
+  };
+  if (offer.promotionId) {
+    const promo = await stripe.promotionCodes.retrieve(offer.promotionId);
+    if (!promo.active || promo.livemode !== livemode || promo.customer !== offer.stripeCustomerId ||
+        promo.metadata?.workspaceOffer !== offer.id || promo.times_redeemed) throw Error();
+    return writeLink(promo.code);
+  }
+  // Never replay partial provisioning after Stripe can discard the keys.
+  if (Date.now() - offer.createdAt.getTime() >= 23 * 3600_000) throw Error();
   const key = (step: string) => ({ idempotencyKey: offer.id + "-" + step });
   const metadata = { workspaceOffer: offer.id };
   const clock = livemode ? undefined : await stripe.testHelpers.testClocks.create(
@@ -138,7 +112,7 @@ async function create() {
     key("promotion"),
   );
   const where = { id: offer.id };
-  const ready = await db.workspaceOffer.update({
+  await db.workspaceOffer.update({
     where,
     data: {
       stripeCustomerId: customer.id,
@@ -147,12 +121,9 @@ async function create() {
       promotionId: promo.id,
     },
   });
-  const session = await stripe.checkout.sessions.create(offerCheckout(ready), { idempotencyKey: offer.id });
-  if (session.livemode !== livemode || !session.url) throw Error();
-  await db.workspaceOffer.update({ where, data: { sessionId: session.id } });
-  const url = new URL("/api/billing/offer", base);
-  url.searchParams.set("id", offer.id);
-  writeFileSync(destination, JSON.stringify({ url, code: promo.code }), { mode: 0o600, flag: "wx" });
+  // The first checkout is created on authenticated access or in the final window.
+  writeLink(promo.code);
+
 }
 
 create()
