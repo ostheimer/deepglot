@@ -605,6 +605,13 @@ foreach (['', ' translate="yes"', ' translate=""'] as $setting) {
     $twice = $pipeline->process($once, 'en');
     rawAssert($articleFrom($twice) === $articleFrom($once) && str_contains($twice, $tabs), 'A second page pass must not submit re-encoded JSON-LD');
 }
+$stock->stock['<i>Text</i>'] = '<i>Exact</i>';
+$stockPipeline = new OutputBuffer($options, $resolver, $guarded, new LinkRewriter($routing),
+    new HreflangInjector($options, $routing), new RawTextRouter(), $routing);
+$once = $stockPipeline->process(str_replace('<html>', '<html translate="yes">', $inline), 'en');
+$client->sentTexts = [];
+$twice = $stockPipeline->process($once, 'en');
+rawAssert($client->sentTexts === [] && $articleFrom($twice)['description'] === '<i>Exact</i>', 'No requests for previously translated exact values');
 $legacyUtf8 = str_replace("\xf6", "Ö", $latinScript);
 rawAssert(str_contains($pipeline->processSource($legacyUtf8), "<script>x='<i>Ö</i>'</script>"), 'Preserve valid UTF-8 bytes under a conflicting declaration');
 

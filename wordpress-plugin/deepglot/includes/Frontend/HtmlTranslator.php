@@ -267,6 +267,17 @@ class HtmlTranslator
         $sourceLang = $this->options->getSourceLanguage();
 
         $doc = HtmlDocument::load($html, $protected);
+        $root = $doc->getElementsByTagName('html')->item(0);
+        // Re-encoded JSON-LD and already translated text are not fresh
+        // sources if another output buffer runs on the completed page.
+        // An author's translate="yes" must not disable this protection.
+        if ($root && $root->getAttribute('data-deepglot-rendered') === $targetLanguage && $targetLanguage !== '') {
+            $this->lastPendingSegmentCount = max(0, (int) $root->getAttribute('data-deepglot-pending'));
+            if ($this->lastPendingSegmentCount) {
+                $this->markResponseNonCacheable();
+            }
+            return ['html' => $html, 'segments' => []];
+        }
         [$nodes, $attrs, $jsonLdMutations, $jsonLdStrings, $texts] =
             $this->collectSource($doc, $requestUrl, $targetLanguage, $sourceLang);
 
@@ -294,19 +305,10 @@ class HtmlTranslator
         // content. The old DOM is never sent, observed, cached or rendered.
         // On a miss use the original, never an old partial translation.
         $stockOnly = $visibleMisses = [];
-        $root = $doc->getElementsByTagName('html')->item(0);
         if ($protected && $missing) {
             [, , , , $previous] = $this->collectSource(
                 HtmlDocument::previousTranslationSource($html), $requestUrl, $targetLanguage, $sourceLang
             );
-            // The browser-facing list must survive reprocessing even if
-            // the author explicitly set translate="yes" on the root.
-            if ($root && $root->hasAttribute('data-deepglot-stock-only')) {
-                $prior = json_decode($root->getAttribute('data-deepglot-stock-only'), true);
-                if (is_array($prior)) {
-                    $previous = array_diff($previous, array_filter($prior, 'is_string'));
-                }
-            }
             $stockOnly = array_values(array_diff($missing, $previous));
             $missing = array_values(array_intersect($missing, $previous));
             if ($stockOnly) {
@@ -318,7 +320,7 @@ class HtmlTranslator
                 ));
                 // A widget can be scanned on startup or moved later. Carry
                 // the exclusions through the link pass without editing JS.
-                if ($root) {
+                if ($root && $this->options->shouldTranslateDynamicContent()) {
                     $root->setAttribute('data-deepglot-stock-only', json_encode($stockOnly, JSON_HEX_TAG | JSON_HEX_AMP | JSON_INVALID_UTF8_SUBSTITUTE));
                 }
             }
@@ -493,6 +495,13 @@ class HtmlTranslator
         // language switch alone is worth one pass.
         if (!empty($jsonLdMutations)) {
             $this->jsonLd->apply($jsonLdMutations, $all, $targetLanguage);
+        }
+
+        if ($protected && $root) {
+            $root->setAttribute('data-deepglot-rendered', $targetLanguage);
+            if ($this->lastPendingSegmentCount) {
+                $root->setAttribute('data-deepglot-pending', (string) $this->lastPendingSegmentCount);
+            }
         }
 
         return [
@@ -1015,13 +1024,7 @@ class HtmlTranslator
             $this->collectMetadataAttributes($doc),
             $this->collectAccessibilityAttributes($doc)
         );
-        // OutputBuffer stamps the translated root. Reprocessing that page
-        // must not treat JSON_HEX_TAG escapes as a new, billable source.
-        $root = $doc->getElementsByTagName('html')->item(0);
-        $alreadyTranslated = $root
-            && $root->getAttribute('lang') === $targetLanguage
-            && ($root->getAttribute('translate') === 'no' || $root->hasAttribute('data-deepglot-stock-only'));
-        $jsonLdMutations = $alreadyTranslated ? [] : $this->jsonLd->collect($doc, $targetLanguage, $sourceLang);
+        $jsonLdMutations = $this->jsonLd->collect($doc, $targetLanguage, $sourceLang);
 
         // Deduplicate texts so we don't pay twice for the same string.
         $jsonLdStrings = [];
