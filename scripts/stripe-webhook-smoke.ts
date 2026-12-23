@@ -78,6 +78,7 @@ async function postSignedEvent(type: string, object: Record<string, unknown>) {
   const payload = JSON.stringify({
     id: `evt_${runId}_${type.replace(/\W/g, "")}`,
     object: "event",
+    livemode: false,
     api_version: "2026-02-25.clover",
     type,
     data: { object },

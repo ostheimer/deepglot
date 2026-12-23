@@ -67,7 +67,8 @@ export default async function PlanUebersichtPage({
   const statusBadge = STATUS_BADGE[status] ?? STATUS_BADGE.INACTIVE;
 
   const hasStripeCustomer = isRealStripeCustomerId(sub?.stripeCustomerId);
-  const billingInterval = sub?.stripePriceId === getStripePriceIdFromEnv(planKey, "yearly") ? "yearly" : "monthly";
+  const individual = sub?.initialWordsRemaining != null;
+  const billingInterval = individual || sub?.stripePriceId === getStripePriceIdFromEnv(planKey, "yearly") ? "yearly" : "monthly";
 
   // Next invoice date from Stripe (best effort — never blocks the page).
   let nextInvoiceDate: string | null = null;
@@ -168,8 +169,8 @@ export default async function PlanUebersichtPage({
         </div>
       </div>
 
-      <PlanSwitcher currentPlan={planKey} hasStripeCustomer={hasStripeCustomer} workspaceId={workspaceId} />
-      {org && membership?.role === "OWNER" && <AutoUpgradeToggle organizationId={org.id} currentPlan={planKey} initialInterval={billingInterval} locale={locale} />}
+      <PlanSwitcher individual={individual} currentPlan={planKey} hasStripeCustomer={hasStripeCustomer} workspaceId={workspaceId} />
+      {!individual && org && membership?.role === "OWNER" && <AutoUpgradeToggle organizationId={org.id} currentPlan={planKey} initialInterval={billingInterval} locale={locale} />}
     </div>
   );
 }

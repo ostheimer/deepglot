@@ -6,7 +6,7 @@ import { db } from "@/lib/db";
 import { authorizeBillingCommand } from "@/lib/billing-workspace";
 import { BILLING_PLANS, getEffectiveWordsLimit } from "@/lib/billing-plans";
 import { deleteProjectWithAiSpendGuard } from "@/lib/ai-budget-project-deletion";
-import { incrementUsageRecord } from "@/lib/translation-batches";
+import { OfferQuotaExceeded, incrementUsageRecord } from "@/lib/translation-batches";
 import { availableOffer, offerTerms, offerCheckout, matchesPaidOffer } from "@/lib/workspace-offer";
 
 test("workspace checkout, paid-only claim, quota carry and stale deliveries (mock Stripe, real PostgreSQL)", async (t) => {
@@ -15,7 +15,7 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
   process.env.STRIPE_SECRET_KEY = ["sk", "test", suffix].join("_");
   process.env.AUTH_URL = "http://localhost";
   const { stripe } = await import("@/lib/stripe");
-  const { redeemOffer, syncOfferSubscription } = await import("@/lib/workspace-offer-sync");
+  const { closeFailedOffer, redeemOffer, syncOfferSubscription } = await import("@/lib/workspace-offer-sync");
   const user = await db.user.create({ data: { email: `${suffix}@example.invalid` } });
   const workspace = async (slug: string) =>
     db.organization.create({
@@ -55,7 +55,21 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
       promotionId: "promo" + suffix,
       sessionId: "session" + suffix,
     };
-    const offer = await db.workspaceOffer.create({ data });
+    let competing!: ReturnType<typeof authorizeBillingCommand>;
+    const offer = await db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "Organization" WHERE id = ${organizationId} FOR UPDATE`;
+      competing = authorizeBillingCommand({ actorUserId: user.id, workspaceId: organizationId,
+        action: "CHECKOUT", priceId: data.annualPriceId });
+      for (let i = 0; ; i++) {
+        const [row] = await tx.$queryRaw<{ waiting: boolean }[]>`
+          SELECT EXISTS(SELECT FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))) AS waiting`;
+        if (row.waiting) break;
+        assert.ok(i < 100);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+      return tx.workspaceOffer.create({ data });
+    });
+    assert.equal(await competing, null);
     await assert.rejects(db.workspaceOffer.create({ data: { ...terms } }));
     const input = {
       actorUserId: user.id,
@@ -73,7 +87,9 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: new Date(0) } });
     assert.equal(await authorizeBillingCommand(input), null);
     assert.equal(await authorizeBillingCommand({ ...input, offerId: undefined }), null);
-    await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: offer.expiresAt } });
+    await db.workspaceOffer.update({ where: { organizationId }, data: { sessionId: null } });
+    assert.ok(await authorizeBillingCommand({ ...input, offerId: undefined }));
+    await db.workspaceOffer.update({ where: { organizationId }, data: { expiresAt: offer.expiresAt, sessionId: offer.sessionId } });
     const checkout = offerCheckout(offer);
     assert.deepEqual(checkout.discounts, [{ promotion_code: data.promotionId }]);
     assert.ok(checkout.automatic_tax?.enabled && checkout.tax_id_collection?.enabled);
@@ -146,6 +162,17 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     const remote = t.mock.method(stripe.subscriptions, "retrieve", async () => sub);
     t.mock.method(stripe.invoices, "retrieve", async () => invoice);
     await redeemOffer({ ...session, payment_status: "unpaid" });
+    session.payment_status = "unpaid";
+    await assert.rejects(closeFailedOffer(session), /settlement pending/);
+    assert.equal(await authorizeBillingCommand({ ...input, offerId: undefined }), null);
+    sub.status = "incomplete_expired";
+    await closeFailedOffer(session);
+    assert.ok(await authorizeBillingCommand({ ...input, offerId: undefined }));
+    await db.workspaceOffer.update({ where: { organizationId }, data: { expiredAt: null } });
+    sub.status = "active";
+    session.payment_status = "paid";
+    await closeFailedOffer(session);
+    assert.equal(await authorizeBillingCommand({ ...input, offerId: undefined }), null);
     await redeemOffer({ ...session, livemode: true });
     await redeemOffer({ ...session, customer: randomUUID() });
     assert.equal((await get()).plan, "FREE");
@@ -176,6 +203,7 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     assert.equal((await get()).initialWordsRemaining, base - 1);
     assert.equal(getEffectiveWordsLimit(await get(), 202701), base * 2);
     assert.equal(getEffectiveWordsLimit(await get(), 202702), base * 2 - 1);
+    process.env.DEEPGLOT_TEST_OFFERS = "false";
     sub.status = "past_due";
     await syncOfferSubscription(subId);
     assert.equal(getEffectiveWordsLimit(await get()), BILLING_PLANS.FREE.wordsLimit);
@@ -217,6 +245,7 @@ test("workspace checkout, paid-only claim, quota carry and stale deliveries (moc
     await syncOfferSubscription(subId);
     const results = await Promise.allSettled([consume(base * 2 - 1, 202702), consume(base * 2 - 1, 202702)]);
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+    assert.ok(results.some(r => r.status === "rejected" && r.reason instanceof OfferQuotaExceeded));
     assert.equal((await get()).initialWordsRemaining, 0);
     assert.equal(getEffectiveWordsLimit(await get(), 202703), base);
     await deleteProjectWithAiSpendGuard(org.projects[0].id, user.id);

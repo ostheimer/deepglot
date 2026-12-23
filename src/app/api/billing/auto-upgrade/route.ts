@@ -21,6 +21,9 @@ async function ownerContext(requestedWorkspaceId: string | null) {
     select: { role: true },
   });
   if (membership?.role !== "OWNER") return { error: NextResponse.json({ error: "Owner access required" }, { status: 403 }) };
+  const subscription = await db.subscription.findUnique({ where: { organizationId }, select: { initialWordsRemaining: true } });
+  if (subscription?.initialWordsRemaining != null)
+    return { error: NextResponse.json({ error: "An active eligible paid Stripe subscription is required" }, { status: 409 }) };
   return { userId: session.user.id, organizationId };
 }
 

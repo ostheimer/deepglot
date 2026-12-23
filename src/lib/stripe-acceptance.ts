@@ -58,6 +58,9 @@ const PRICE_INTERVAL: Record<(typeof PRICE_KEYS)[number], "month" | "year"> = {
 
 export const REQUIRED_STRIPE_WEBHOOK_EVENTS = [
   "checkout.session.completed",
+  "checkout.session.expired",
+  "checkout.session.async_payment_succeeded",
+  "checkout.session.async_payment_failed",
   "invoice.paid",
   "invoice.payment_failed",
   "customer.subscription.deleted",

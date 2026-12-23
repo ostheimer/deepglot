@@ -33,6 +33,7 @@ import { germanToEnglish, prepareTranslationBatch, usableSavedText } from "@/lib
 import {
   getUsageMonthKey,
   incrementUsageRecord,
+  OfferQuotaExceeded,
   recordTranslationBatch,
   upsertTranslatedUrlHit,
 } from "@/lib/translation-batches";
@@ -1366,6 +1367,10 @@ export async function executeAuthenticatedTranslateRequest(
       ...(mixed ? { unresolved_indices: [...withheld].sort((a, b) => a - b) } : {}),
     });
   } catch (error) {
+    if (error instanceof OfferQuotaExceeded) {
+      return apiProblem({ status: 402, title: "Quota exhausted", detail: "Monatliches Wortlimit erreicht",
+        code: "quota_exhausted", instance: "/api/translate", extensions: { used: error.used, limit: error.limit } });
+    }
     if (error instanceof AiBudgetError) {
       const german = req.headers.get("accept-language")?.toLowerCase().startsWith("de") ?? false;
       const details: Record<string, [string, string]> = {

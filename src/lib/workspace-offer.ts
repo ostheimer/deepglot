@@ -28,11 +28,12 @@ export function testOffersEnabled(env: Record<string, string | undefined> = proc
 }
 
 type OfferEnv = Record<string, string | undefined>;
-export function offerMode(env: OfferEnv = process.env): "live" | "test" | null {
-  if (testOffersEnabled(env)) return "test";
+// Existing checkout sessions and subscriptions must keep reconciling even
+// when issuance stops or another workspace is selected.
+export function reconciliationMode(env: OfferEnv = process.env): "live" | "test" | null {
+  if (testOffersEnabled({ ...env, DEEPGLOT_TEST_OFFERS: "true" })) return "test";
   if (
-    env.DEEPGLOT_LIVE_OFFERS !== "enabled" || env.DEEPGLOT_TEST_OFFERS ||
-    env.VERCEL_ENV !== "production" || !env.DEEPGLOT_OFFER_WORKSPACE?.trim() ||
+    env.VERCEL_ENV !== "production" ||
     !/^(sk|rk)_live_.+$/.test(env.STRIPE_SECRET_KEY ?? "") ||
     !/^whsec_.+$/.test(env.STRIPE_WEBHOOK_SECRET ?? "") ||
     !/^https:\/\/(www\.)?deepglot\.ai\/?$/.test(env.AUTH_URL ?? "")
@@ -48,6 +49,13 @@ export function offerMode(env: OfferEnv = process.env): "live" | "test" | null {
   } catch {
     return null;
   }
+}
+
+export function offerMode(env: OfferEnv = process.env): "live" | "test" | null {
+  if (testOffersEnabled(env)) return "test";
+  if (env.DEEPGLOT_LIVE_OFFERS !== "enabled" || env.DEEPGLOT_TEST_OFFERS ||
+      !env.DEEPGLOT_OFFER_WORKSPACE?.trim()) return null;
+  return reconciliationMode(env) === "live" ? "live" : null;
 }
 
 export function offerEnabledFor(offer: Pick<WorkspaceOffer, "organizationId" | "livemode">, env: OfferEnv = process.env) {

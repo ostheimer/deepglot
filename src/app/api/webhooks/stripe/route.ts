@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
 import { stripe } from "@/lib/stripe";
-import { expireOffer, redeemOffer, syncOfferSubscription } from "@/lib/workspace-offer-sync";
+import { closeFailedOffer, expireOffer, redeemOffer, syncOfferSubscription } from "@/lib/workspace-offer-sync";
 import { db } from "@/lib/db";
 import {
   BILLING_PLANS,
@@ -84,6 +84,9 @@ export async function POST(req: NextRequest) {
 
   try {
     switch (event.type) {
+      case "checkout.session.async_payment_failed":
+        await closeFailedOffer(event.data.object);
+        break;
       case "checkout.session.expired":
         await expireOffer(event.data.object);
         break;
@@ -109,6 +112,7 @@ export async function POST(req: NextRequest) {
 
       case "customer.subscription.deleted": {
         const subscription = event.data.object as Stripe.Subscription;
+        await closeFailedOffer(subscription);
         await handleSubscriptionDeleted(subscription);
         break;
       }

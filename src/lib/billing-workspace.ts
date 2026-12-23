@@ -48,7 +48,8 @@ export async function authorizeBillingCommand(input: {
       if (input.offerId) {
         if (!offer || !offerEnabledFor(offer) || offer.id !== input.offerId || offer.redeemedAt || offer.expiredAt || offer.expiresAt <= new Date() ||
             offer.annualPriceId !== input.priceId) return null;
-      } else if (offer && !offer.redeemedAt && !offer.expiredAt) {
+      } else if (offer && !offer.redeemedAt && !offer.expiredAt &&
+          (offer.sessionId || offer.expiresAt > new Date())) {
         // Link expiry alone does not rule out an asynchronous payment.
         return null;
       }
@@ -65,5 +66,8 @@ export async function authorizeBillingCommand(input: {
       targetRef,
     } });
     return { commandId: command.id, organization: membership.organization, targetRef };
-  }, { isolationLevel: Prisma.TransactionIsolationLevel.Serializable });
+  // Take a fresh snapshot after the organization lock. Serializable can
+  // otherwise retain a pre-lock snapshot while an offer is being provisioned.
+  }, { isolationLevel: input.action === "CHECKOUT"
+    ? Prisma.TransactionIsolationLevel.ReadCommitted : Prisma.TransactionIsolationLevel.Serializable });
 }
