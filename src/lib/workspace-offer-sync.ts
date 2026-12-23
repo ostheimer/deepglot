@@ -1,3 +1,4 @@
+import { isManagedOffer, offerOwnerMatches, PaidOfferNeedsReview } from "./managed-offer";
 import type Stripe from "stripe";
 import { db } from "./db";
 import { stripe } from "./stripe";
@@ -75,6 +76,11 @@ export async function redeemOffer(event: Stripe.Checkout.Session, retry = true):
       data: { redeemedAt: new Date(), redeemedSubscriptionId: sub.id },
     });
     if (!claimed.count) return false;
+    if (isManagedOffer(offer.id)) {
+      // Account deletion can cascade independently of the workspace lock.
+      await tx.$queryRaw`SELECT id FROM "OrganizationMember" WHERE "organizationId" = ${offer.organizationId} FOR SHARE`;
+      if (!(await offerOwnerMatches(tx, offer, null))) throw new PaidOfferNeedsReview();
+    }
     const updated = await tx.subscription.updateMany({
       where: { organizationId: offer.organizationId, stripeSubscriptionId: null, plan: "FREE" },
       data: {

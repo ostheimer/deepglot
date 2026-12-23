@@ -1,5 +1,6 @@
 import { auth } from "@/lib/auth";
 import { resolveBillingWorkspaceId, workspaceIdFromSearchParams } from "@/lib/billing-workspace";
+import { hasActiveManagedSubscription } from "@/lib/managed-offer";
 import { isRealStripeCustomerId } from "@/lib/billing";
 import { db } from "@/lib/db";
 import { redirect } from "next/navigation";
@@ -37,7 +38,7 @@ const STATUS_BADGE: Record<
 };
 
 type PlanUebersichtPageProps = {
-  searchParams: LocaleSearchParams;
+  searchParams: Promise<Awaited<LocaleSearchParams>>;
 };
 
 export default async function PlanUebersichtPage({
@@ -53,7 +54,10 @@ export default async function PlanUebersichtPage({
     where: { userId_organizationId: { userId: session.user.id, organizationId: workspaceId } },
     include: {
       organization: {
-        include: { subscription: true },
+        include: {
+          subscription: true,
+          workspaceOffer: { select: { id: true, redeemedAt: true, redeemedSubscriptionId: true } },
+        },
       },
     },
   });
@@ -107,6 +111,16 @@ export default async function PlanUebersichtPage({
             {locale === "de" ? statusBadge.de : statusBadge.en}
           </Badge>
         </div>
+
+        {hasActiveManagedSubscription(sub, org?.workspaceOffer) && (
+          <p className="text-sm text-gray-600 mt-3">
+            {uiText(
+              locale,
+              "We manage your website in our account. That’s why it doesn’t appear in your project list. You can manage your subscription and invoices here.",
+              "Wir betreuen deine Website in unserem Konto. Deshalb erscheint sie nicht in deiner Projektliste. Hier verwaltest du dein Abo und deine Rechnungen."
+            )}
+          </p>
+        )}
 
         {nextInvoiceDate && (
           <p className="text-sm text-gray-600 mt-3">

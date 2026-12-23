@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { PaidOfferNeedsReview } from "@/lib/managed-offer";
 import { stripe } from "@/lib/stripe";
 import { closeFailedOffer, expireOffer, redeemOffer, syncOfferSubscription } from "@/lib/workspace-offer-sync";
 import { db } from "@/lib/db";
@@ -141,7 +142,13 @@ export async function POST(req: NextRequest) {
     }
 
     return NextResponse.json({ received: true });
-  } catch {
+  } catch (error) {
+    if (error instanceof PaidOfferNeedsReview) {
+      // Surface a paid but unassigned subscription to the operator in the
+      // failed delivery. Do not expose identifiers or acknowledge settlement.
+      console.error("[Stripe Webhook] Paid offer requires manual review");
+      return NextResponse.json({ error: "paid_offer_review_required" }, { status: 500 });
+    }
     console.error("[Stripe Webhook] Verarbeitungsfehler", event.type);
     return NextResponse.json({ error: "Webhook-Verarbeitungsfehler" }, { status: 500 });
   }

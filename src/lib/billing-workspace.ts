@@ -1,3 +1,4 @@
+import { offerOwnerMatches } from "@/lib/managed-offer";
 import { offerEnabledFor } from "@/lib/workspace-offer";
 import { db } from "@/lib/db";
 import { Prisma } from "@prisma/client";
@@ -47,7 +48,7 @@ export async function authorizeBillingCommand(input: {
       const offer = await tx.workspaceOffer.findUnique({ where: { organizationId: input.workspaceId } });
       if (input.offerId) {
         if (!offer || !offerEnabledFor(offer) || offer.id !== input.offerId || offer.redeemedAt || offer.expiredAt || offer.expiresAt <= new Date() ||
-            offer.annualPriceId !== input.priceId) return null;
+            offer.annualPriceId !== input.priceId || !(await offerOwnerMatches(tx, offer, input.actorUserId))) return null;
       } else if (offer && !offer.redeemedAt && !offer.expiredAt &&
           (offer.sessionId || offer.expiresAt > new Date())) {
         // Link expiry alone does not rule out an asynchronous payment.
