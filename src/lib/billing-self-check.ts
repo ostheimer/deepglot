@@ -35,7 +35,7 @@ export function checkWindow(env: Env, bearer: string | null, now: number) {
       ![origin, origin + "/", wwwOrigin, wwwOrigin + "/"].includes(env.AUTH_URL ?? "")) return false;
   const [title, ...body] = (env.VERCEL_GIT_COMMIT_MESSAGE ?? "").split(/\r?\n/);
   if (body.some(line => line.includes("Abrechnungsprüfung im Betriebsfenster"))) return false;
-  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-23T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#[1-9]\d*\)$/u
+  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-23T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#471\)$/u
     .exec(title)?.[1];
   if (!slot) return false;
   const start = Date.parse(slot);

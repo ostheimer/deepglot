@@ -16,7 +16,7 @@ const make = () => {
   const expected = fingerprint(account);
   const env: Record<string, string> = {
     NODE_ENV: "production", VERCEL_ENV: "production", VERCEL_GIT_COMMIT_REF: "main",
-    VERCEL_GIT_COMMIT_MESSAGE: "Abrechnungsprüfung im Betriebsfenster 2026-12-23T19:00Z (#123)",
+    VERCEL_GIT_COMMIT_MESSAGE: "Abrechnungsprüfung im Betriebsfenster 2026-12-23T19:00Z (#471)",
     AUTH_URL: origin, CRON_SECRET: secret,
     STRIPE_SECRET_KEY: ["rk", "live", randomUUID()].join("_"),
     NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ["pk", "live", randomUUID()].join("_"),
@@ -56,7 +56,8 @@ test("only the approved production cron slot can run, never an app session or a 
     assert.ok(checkWindow({ ...env, VERCEL_GIT_COMMIT_MESSAGE: title + suffix }, bearer, now));
   }
   for (const message of [title + " Entwurf", "Revert " + title, "\n" + title, title + "\n\n" + title,
-      title.replace("19:00", "18:59"), title.replace("23T", "24T"), title.split(" (#")[0]]) {
+      title.replace("19:00", "18:59"), title.replace("23T", "24T"), title.split(" (#")[0],
+      title.replace(/#\d+/, "#123")]) {
     assert.equal(checkWindow({ ...env, VERCEL_GIT_COMMIT_MESSAGE: message }, bearer, now), false);
   }
   for (const time of [now - 1, now + 5 * 60_000, now + 86400_000]) {
