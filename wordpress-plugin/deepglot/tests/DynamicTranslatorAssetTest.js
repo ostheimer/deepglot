@@ -156,6 +156,7 @@ function createHarness(fetchHandler, options = {}) {
   }
 
   const document = {
+    documentElement: new FakeElement('html'),
     body: new FakeElement('body'),
     createElement: (tagName) => new FakeElement(tagName),
     createTextNode: (data) => new FakeText(data),
@@ -185,6 +186,7 @@ function createHarness(fetchHandler, options = {}) {
     },
   };
 
+  if (options.stockOnly) document.documentElement.setAttribute('data-deepglot-stock-only', JSON.stringify(options.stockOnly));
   const window = {
     deepglotDynamic: {
       endpoint: '/wp-json/deepglot/v1/translate-dynamic',
@@ -730,8 +732,26 @@ async function testParallelRateLimitsKeepTheLongestBackoff() {
   );
 }
 
+async function testRepairMissIsNotResubmitted() {
+  const harness = createHarness(async texts => translationResponse(texts, { Normal: 'OK' }), {
+    initialDynamicSelectors: ['.cc-window[data-nosnippet="true"]'],
+    preexistingDynamicText: 'Folgetext',
+    stockOnly: ['Folgetext'],
+  });
+  await harness.runTimers();
+  assert.deepEqual(harness.fetchCalls, []);
+  const button = harness.document.createElement('button');
+  button.setAttribute('aria-label', 'Folgetext');
+  button.appendChild(harness.document.createTextNode(' Folgetext '));
+  button.appendChild(harness.document.createTextNode('Normal'));
+  harness.document.body.appendChild(button);
+  await harness.runTimers();
+  assert.deepEqual(harness.fetchCalls, [['Normal']]);
+}
+
 async function main() {
   const tests = [
+    testRepairMissIsNotResubmitted,
     testConfiguredPreexistingDynamicRootIsTranslated,
     testUnconfiguredPreexistingServerDomIsNotTranslated,
     testConfiguredPreexistingDynamicRootLocalizesInternalLinks,

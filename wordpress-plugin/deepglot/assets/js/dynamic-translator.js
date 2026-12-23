@@ -98,7 +98,20 @@
     OBSERVE.attributeFilter = attributeFilter;
   }
 
+  // A repaired source without a matching translation must not become
+  // new work when an existing widget is scanned or its nodes are moved.
+  var stockOnly = Object.create(null);
+  var protectedKeys = document.documentElement && document.documentElement.getAttribute('data-deepglot-stock-only');
+  if (protectedKeys) {
+    try {
+      JSON.parse(protectedKeys).forEach(function (text) { stockOnly[text.trim()] = true; });
+    } catch {
+      return; // Cannot safely determine which dynamic texts are eligible.
+    }
+  }
+
   function translatable(trimmed) {
+    if (stockOnly[trimmed]) return false;
     return trimmed.length >= minLength &&
       trimmed.length <= maxTextLength &&
       !NUMERIC_PUNCT.test(trimmed);
