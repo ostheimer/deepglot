@@ -99,7 +99,11 @@ test("complete positive evidence requires every configured month and year on the
     const rejected = await checkBilling({ ...env, ...change }, reader, expected);
     assert.ok(!rejected.prices && !rejected.configured);
   }
-  for (const change of [{ id: randomUUID() }, { active: false }, { livemode: false }]) {
+  const inactive = await checkBilling(env, {
+    ...reader, price: async id => ({ ...await reader.price(id), active: false }),
+  }, expected);
+  assert.ok(inactive.priceRead && !inactive.prices && inactive.mapped);
+  for (const change of [{ id: randomUUID() }, { livemode: false }]) {
     const price = async (id: string) => ({ ...await reader.price(id), ...change });
     const check = await checkBilling(env, { ...reader, price }, expected);
     assert.ok(!check.prices && !check.mapped);

@@ -99,7 +99,7 @@ async function checkPrices(ids: Map<string, PriceSpec>, reader: Reader) {
     priceTried: checks.length > 0,
     priceRead: checks.length > 0 && checks.every(row => row.read),
     prices: checks.length > 0 && checks.every(row => row.active),
-    mapped: checks.length > 0 && checks.every(row => row.active && row.aligned),
+    mapped: checks.length > 0 && checks.every(row => row.read && row.aligned),
     priceAuth: checks.some(row => row.failure?.auth),
     priceDenied: checks.some(row => row.failure?.denied),
     priceMissing: checks.some(row => row.failure?.missing),
