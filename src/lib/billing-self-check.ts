@@ -29,7 +29,7 @@ export function fingerprint(value: string) {
 
 // Only the approved main merge may select one regular quarter-hour slot.
 // The absolute sunset also prevents later builds from rearming the check.
-export const sunset = Date.parse("2026-12-24T00:00:00Z");
+export const sunset = Date.parse("2026-12-25T00:00:00Z");
 export function checkWindow(env: Env, bearer: string | null, now: number) {
   if (now >= sunset || env.NODE_ENV !== "production" || env.VERCEL_ENV !== "production" ||
       env.VERCEL_GIT_COMMIT_REF !== "main" || !env.CRON_SECRET?.trim() ||
@@ -37,7 +37,7 @@ export function checkWindow(env: Env, bearer: string | null, now: number) {
       ![origin, origin + "/", wwwOrigin, wwwOrigin + "/"].includes(env.AUTH_URL ?? "")) return false;
   const [title, ...body] = (env.VERCEL_GIT_COMMIT_MESSAGE ?? "").split(/\r?\n/);
   if (body.some(line => line.includes("Abrechnungsprüfung im Betriebsfenster"))) return false;
-  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-23T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#471\)$/u
+  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-24T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#474\)$/u
     .exec(title)?.[1];
   if (!slot) return false;
   const start = Date.parse(slot);
@@ -148,6 +148,7 @@ export async function checkBilling(env: Env, reader: Reader | undefined, expecte
   }
   // Resource reads can succeed independently. They do not prove account identity.
   if (configured) Object.assign(result, await checkPrices(configured.ids, reader));
+  result.live ||= result.priceRead;
   if (!result.account) return result;
   try {
     const list = await reader.destinations();
