@@ -18,7 +18,7 @@ const make = () => {
     NODE_ENV: "production", VERCEL_ENV: "production", VERCEL_GIT_COMMIT_REF: "main",
     VERCEL_GIT_COMMIT_MESSAGE: "Abrechnungsprüfung im Betriebsfenster 2026-12-23T19:00Z (#471)",
     AUTH_URL: origin, CRON_SECRET: secret,
-    STRIPE_SECRET_KEY: ["rk", "live", randomUUID()].join("_"),
+    STRIPE_SECRET_KEY: ["rk", "live", randomUUID().replaceAll("-", "")].join("_"),
     NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: ["pk", "live", randomUUID()].join("_"),
     STRIPE_WEBHOOK_SECRET: ["whsec", randomUUID()].join("_"),
   };
@@ -77,7 +77,10 @@ test("complete positive evidence requires every configured month and year on the
   const { env, reader, expected, periods } = make();
   const seen: string[] = [];
   const ok = await checkBilling(env, { ...reader, price: id => { seen.push(id); return reader.price(id); } }, expected);
-  assert.deepEqual(ok, { account: true, live: true, publicLive: true, prices: true, mapped: true, configured: true, secret: true, receiver: true, events: true });
+  assert.ok(ok.present && ok.liveFormat && !ok.testFormat && !ok.edgeSpace && !ok.testPrefix);
+  assert.ok(ok.tried && ok.answered && ok.read && ok.account && ok.live && ok.publicLive);
+  assert.ok(ok.priceTried && ok.priceRead && ok.prices && ok.mapped && ok.configured);
+  assert.ok(ok.secret && ok.receiver && ok.events && !ok.denied && !ok.auth && !ok.timeout);
   assert.equal(seen.length, periods.size);
   assert.deepEqual(new Set(seen), new Set(periods.keys()));
   const key = BILLING_PLANS.PRO.stripePriceIdEnvKeys.yearly!;
@@ -121,6 +124,7 @@ test("wrong account stops lookups, test credentials stop all network access", as
   const unapproved = await checkBilling(env, none, "");
   assert.ok(!unapproved.account && !unapproved.live);
   const mismatch = await checkBilling(env, { ...none, account: async () => ({ id: randomUUID() }) }, expected);
+  assert.ok(mismatch.read && mismatch.answered && !mismatch.priceTried);
   assert.ok(!mismatch.account && !mismatch.prices && !mismatch.receiver && !mismatch.events);
   assert.equal(calls, 0);
   const absent = await checkBilling({ ...env, STRIPE_WEBHOOK_SECRET: "", NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY: "" }, reader, expected);
@@ -152,7 +156,66 @@ test("even failures can only produce a fixed complete boolean report, never a re
   await publishCheck(fail, line => reports.push(line));
   await publishCheck(async () => ({ ...result, secret: undefined! }), line => reports.push(line));
   assert.equal(reports.length, 3);
-  assert.match(reports[0], /^dgprobeaccountja dgprobeliveja dgprobepublicliveja dgprobepricesnein dgprobemappednein dgprobeconfiguredja dgprobesecretja dgprobereceivernein dgprobeeventsnein dgprobecompleteja$/);
+  assert.equal(reports[0], Object.entries(result).map(([field, value]) =>
+    "dgprobe" + field.toLowerCase() + (value ? "ja" : "nein")).join(" ") + " dgprobecompleteja");
+  assert.ok(reports[0].length < 1000);
   assert.equal(reports[1], "dgprobecompletenein");
   assert.equal(reports[2], "dgprobecompletenein");
+});
+
+test("never normalize rejected credentials or send them to a reader", async () => {
+  const { env, expected } = make();
+  const live = env.STRIPE_SECRET_KEY;
+  const sandbox = live.replace("live", "test");
+  let calls = 0;
+  const fail = async () => { calls++; throw Error(); };
+  for (const key of ["", " ", sandbox, sandbox + "\n", " " + sandbox, "\t" + live, live + "\r\n",
+    live + "\n", live + "\r", live + " ", live + "\u00a0", live + "?", live + "\u0000",
+    live + " x", live.toUpperCase(), "x" + live, live.slice(0, live.lastIndexOf("_") + 1)]) {
+    const check = await checkBilling({ ...env, STRIPE_SECRET_KEY: key },
+      { account: fail, price: fail, destinations: fail }, expected);
+    assert.equal(check.present, !!key);
+    assert.equal(check.edgeSpace, key.trim() !== key);
+    assert.equal(check.testFormat, key === sandbox);
+    assert.equal(check.testPrefix, key.startsWith(sandbox));
+    assert.ok(!check.liveFormat && !check.tried && !check.answered && !check.read && !check.priceTried);
+  }
+  assert.equal(calls, 0);
+});
+
+test("separate account rejection, authentication, timeout and unsupported responses from price reads", async () => {
+  const { env, expected, reader, periods } = make();
+  for (const [failure, reason, answered] of [
+    [{ statusCode: 403 }, "denied", true],
+    [{ statusCode: 401 }, "auth", true],
+    [{ statusCode: 429 }, "other", true],
+    [{ statusCode: 500 }, "other", true],
+    [{ type: "StripeConnectionError", detail: { code: "ETIMEDOUT" } }, "timeout", false],
+    [{ type: "StripeConnectionError", detail: { code: "ECONNRESET" } }, "other", false],
+    [new Error(JSON.stringify(env)), "other", false],
+  ] as const) {
+    let calls = 0;
+    let receiver = false;
+    const result = await checkBilling(env, {
+      account: async () => { throw failure; },
+      price: async id => { calls++; return reader.price(id); },
+      destinations: async () => { receiver = true; return reader.destinations(); },
+    }, expected);
+    assert.equal(calls, periods.size);
+    assert.ok(result.tried && !result.read && !result.account && !receiver);
+    assert.equal(result.answered, answered);
+    for (const key of ["denied", "auth", "timeout", "other"] as const) assert.equal(result[key], key === reason);
+    assert.ok(result.configured && result.priceTried && result.priceRead && result.prices && result.mapped);
+  }
+  const empty = await checkBilling(env, { ...reader, account: async () => ({ id: "" }) }, expected);
+  assert.ok(empty.answered && empty.other && !empty.read && !empty.account && empty.prices);
+});
+
+test("unreadable prices are distinct from an inactive or incorrectly mapped price", async () => {
+  const { env, reader, expected } = make();
+  for (const [failure, reason] of [[{ statusCode: 401 }, "priceAuth"], [{ statusCode: 403 }, "priceDenied"],
+    [{ statusCode: 404 }, "priceMissing"], [{ type: "StripeConnectionError", detail: { code: "ETIMEDOUT" } }, "priceTimeout"]] as const) {
+    const result = await checkBilling(env, { ...reader, price: async () => { throw failure; } }, expected);
+    assert.ok(result[reason] && result.account && result.configured && !result.priceRead && !result.prices && !result.mapped);
+  }
 });
