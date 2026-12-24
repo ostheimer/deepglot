@@ -8,7 +8,9 @@ const expectedAccount: string = "6d87ab4575c33171d4505098bb7d14fd90cc655cd8324ee
 const origin = "https://" + CANONICAL_APP_HOST;
 const wwwOrigin = "https://www." + CANONICAL_APP_HOST;
 const destination = stripeWebhookUrl(origin);
-const liveKey = /^(?:sk|rk)_live_\S+$/;
+// Check only the original bytes. Never repair, trim or try an alternative credential.
+const liveKey = /^(?:sk|rk)_live_[A-Za-z0-9]+$/;
+const testKey = /^(?:sk|rk)_test_[A-Za-z0-9]+$/;
 
 type Env = Record<string, string | undefined>;
 export type Reader = {
@@ -27,7 +29,7 @@ export function fingerprint(value: string) {
 
 // Only the approved main merge may select one regular quarter-hour slot.
 // The absolute sunset also prevents later builds from rearming the check.
-export const sunset = Date.parse("2026-12-24T00:00:00Z");
+export const sunset = Date.parse("2026-12-25T00:00:00Z");
 export function checkWindow(env: Env, bearer: string | null, now: number) {
   if (now >= sunset || env.NODE_ENV !== "production" || env.VERCEL_ENV !== "production" ||
       env.VERCEL_GIT_COMMIT_REF !== "main" || !env.CRON_SECRET?.trim() ||
@@ -35,7 +37,7 @@ export function checkWindow(env: Env, bearer: string | null, now: number) {
       ![origin, origin + "/", wwwOrigin, wwwOrigin + "/"].includes(env.AUTH_URL ?? "")) return false;
   const [title, ...body] = (env.VERCEL_GIT_COMMIT_MESSAGE ?? "").split(/\r?\n/);
   if (body.some(line => line.includes("Abrechnungsprüfung im Betriebsfenster"))) return false;
-  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-23T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#471\)$/u
+  const slot = /^Abrechnungsprüfung im Betriebsfenster (2026-12-24T(?:[01]\d|2[0-3]):(?:00|15|30|45)Z) \(#474\)$/u
     .exec(title)?.[1];
   if (!slot) return false;
   const start = Date.parse(slot);
@@ -68,43 +70,87 @@ function configuredPrices(env: Env) {
   return { ids, complete: ids.size === required.size };
 }
 
+function failureFlags(error: unknown) {
+  // The installed Stripe client preserves the HTTP status and nests transport
+  // failures under detail. Never inspect, forward or log messages or payloads.
+  const e = error as { statusCode?: number; type?: string; detail?: { code?: string } } | null;
+  const status = e?.statusCode;
+  const answered = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599;
+  const denied = status === 403;
+  const auth = status === 401;
+  const timeout = !answered && e?.type === "StripeConnectionError" && e.detail?.code === "ETIMEDOUT";
+  return { answered, denied, auth, timeout, missing: status === 404, other: !denied && !auth && !timeout };
+}
+
 async function checkPrices(ids: Map<string, PriceSpec>, reader: Reader) {
-  if (!ids.size) return { prices: false, mapped: false };
   const checks = await Promise.all([...ids].map(async ([id, { plan, interval }]) => {
     try {
       const row = await reader.price(id);
-      const active = row.id === id && row.livemode === true && row.active === true;
+      const read = row.id === id && row.livemode === true;
+      const active = read && row.active === true;
       const aligned = row.recurring?.interval === interval && row.recurring.interval_count === 1 &&
         row.metadata?.deepglot_plan_key === plan && row.metadata?.deepglot_interval === interval + "ly";
-      return { active, aligned };
-    } catch {
-      return { active: false, aligned: false };
+      return { read, active, aligned };
+    } catch (error) {
+      return { read: false, active: false, aligned: false, failure: failureFlags(error) };
     }
   }));
   return {
-    prices: checks.every(row => row.active),
-    mapped: checks.every(row => row.active && row.aligned),
+    priceTried: checks.length > 0,
+    priceRead: checks.length > 0 && checks.every(row => row.read),
+    prices: checks.length > 0 && checks.every(row => row.active),
+    mapped: checks.length > 0 && checks.every(row => row.read && row.aligned),
+    priceAuth: checks.some(row => row.failure?.auth),
+    priceDenied: checks.some(row => row.failure?.denied),
+    priceMissing: checks.some(row => row.failure?.missing),
+    priceTimeout: checks.some(row => row.failure?.timeout),
   };
 }
 
-const fields = ["account", "live", "publicLive", "prices", "mapped", "configured", "secret", "receiver", "events"] as const;
+const fields = [
+  "present", "liveFormat", "testFormat", "testPrefix", "edgeSpace",
+  "tried", "answered", "read", "denied", "auth", "timeout", "other", "account",
+  "live", "publicLive", "configured", "priceTried", "priceRead", "prices", "mapped",
+  "priceAuth", "priceDenied", "priceMissing", "priceTimeout", "secret", "receiver", "events",
+] as const;
 type Result = Record<typeof fields[number], boolean>;
 
 export async function checkBilling(env: Env, reader: Reader | undefined, expected = expectedAccount): Promise<Result> {
   const configured = configuredPrices(env);
+  const key = env.STRIPE_SECRET_KEY ?? "";
   const result: Result = {
+    present: key.length > 0, liveFormat: liveKey.test(key), testFormat: testKey.test(key),
+    // Mirrors the mode guard in the webhook handler, even for trailing whitespace.
+    testPrefix: /^(?:sk|rk)_test_/.test(key), edgeSpace: /^\s|\s$/.test(key),
+    tried: false, answered: false, read: false, denied: false, auth: false, timeout: false, other: false,
+    account: false, live: false, publicLive: /^pk_live_\S+$/.test(env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ?? ""),
     configured: configured?.complete === true,
-    account: false, live: false, prices: false, mapped: false, receiver: false, events: false,
-    publicLive: /^pk_live_\S+$/.test(env.NEXT_PUBLIC_STRIPE_PUBLISHABLE_KEY ?? ""),
-    secret: /^whsec_\S+$/.test(env.STRIPE_WEBHOOK_SECRET ?? ""),
+    priceTried: false, priceRead: false, prices: false, mapped: false,
+    priceAuth: false, priceDenied: false, priceMissing: false, priceTimeout: false,
+    secret: /^whsec_\S+$/.test(env.STRIPE_WEBHOOK_SECRET ?? ""), receiver: false, events: false,
   };
-  if (!expected || !reader || !liveKey.test(env.STRIPE_SECRET_KEY ?? "")) return result;
+  if (!expected || !reader || !result.liveFormat) return result;
+  result.tried = true;
   try {
     const account = await reader.account();
-    result.live = !!account.id;
-    result.account = result.live && fingerprint(account.id) === expected;
-    if (!result.account) return result;
-    if (configured) Object.assign(result, await checkPrices(configured.ids, reader));
+    result.answered = true;
+    if (typeof account?.id === "string" && account.id.length > 0) {
+      result.read = true;
+      result.live = true;
+      result.account = fingerprint(account.id) === expected;
+      if (!result.account) return result;
+    } else {
+      result.other = true;
+    }
+  } catch (error) {
+    const { answered, denied, auth, timeout, other } = failureFlags(error);
+    Object.assign(result, { answered, denied, auth, timeout, other });
+  }
+  // Resource reads can succeed independently. They do not prove account identity.
+  if (configured) Object.assign(result, await checkPrices(configured.ids, reader));
+  result.live ||= result.priceRead;
+  if (!result.account) return result;
+  try {
     const list = await reader.destinations();
     if (list.has_more !== false) return result;
     const matches = list.data.filter(endpoint => endpoint.status === "enabled" && endpoint.livemode === true &&
