@@ -142,17 +142,6 @@ class OutputBuffer
         // only their locale-specific file names are replaced.
         $this->mediaRewriter?->rewrite($doc, $targetLanguage);
 
-        // Step 3: inject hreflang tags.
-        // Use the original (pre-rewrite) REQUEST_URI to get the canonical path.
-        $rawUri        = RequestInput::server('REQUEST_URI', '/');
-        $canonicalPath = $this->canonicalRequestLocation($rawUri);
-        $this->hreflangInjector->inject(
-            $doc,
-            $canonicalPath,
-            $targetLanguage,
-            $this->allowsFallbackCanonical()
-        );
-
         // Hidden targets remain reachable by a direct URL but are omitted
         // from discovery and explicitly excluded from search indexing.
         if (!in_array(strtolower($targetLanguage), $this->options->getVisibleTargetLanguages(), true)) {
@@ -167,6 +156,17 @@ class OutputBuffer
                 header('X-Robots-Tag: noindex, follow', false);
             }
         }
+
+        // Step 3: inject hreflang tags.
+        // Use the original (pre-rewrite) REQUEST_URI to get the canonical path.
+        $rawUri        = RequestInput::server('REQUEST_URI', '/');
+        $canonicalPath = $this->canonicalRequestLocation($rawUri);
+        $this->hreflangInjector->inject(
+            $doc,
+            $canonicalPath,
+            $targetLanguage,
+            $this->allowsFallbackCanonical()
+        );
 
         // Step 4: switch <html lang> to the target language and mark translate="no"
         // so browser extensions (Chrome auto-translate, etc.) don't double translate.

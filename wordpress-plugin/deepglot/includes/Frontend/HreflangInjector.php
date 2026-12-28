@@ -57,7 +57,7 @@ class HreflangInjector
         // Remove any existing hreflang tags to avoid duplicates.
         $this->removeExistingHreflang($head);
 
-        if ($allowFallbackCanonical) {
+        if ($allowFallbackCanonical && !$this->hasNoindex($head)) {
             $this->ensureCanonical(
                 $doc,
                 $head,
@@ -87,6 +87,22 @@ class HreflangInjector
         $link->setAttribute('href', $this->routing->buildUrlForLanguage($path, $language));
 
         return $link;
+    }
+
+    private function hasNoindex(\DOMElement $head): bool
+    {
+        foreach ($head->getElementsByTagName('meta') as $meta) {
+            if (strcasecmp(trim($meta->getAttribute('name')), 'robots') !== 0) {
+                continue;
+            }
+
+            // Any restrictive robots tag wins. "none" means noindex, nofollow.
+            if (preg_match('/(?:^|[,\s])(?:noindex|none)(?=$|[,\s])/i', $meta->getAttribute('content'))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function ensureCanonical(
