@@ -263,6 +263,7 @@ class SettingsSync
             : untrailingslashit($this->options->getApiBaseUrl());
 
         $identity = Client::configurationIdentityFor($fetchKey, $fetchBaseUrl);
+        $repaired = !class_exists(TranslationBlocks::class) || TranslationBlocks::repair();
         $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
         $cacheAfter = Client::cacheCursorFor($cursorRecord, $identity);
         $runtimeConfig = $this->client->fetchRuntimeConfig($apiKeyOverride, $baseUrlOverride);
@@ -325,7 +326,13 @@ class SettingsSync
             }
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
             $probe = $apiKeyOverride === null && $baseUrlOverride === null ? ($runtimeConfig['chainProbe'] ?? null) : null;
-            if (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
+            if (!$repaired) {
+                // This answer starts at the beginning of the feed.
+                $this->scheduleCacheInvalidationDrain($identity, 60);
+            } elseif (isset($cursorRecord['blockGeneration']) && TranslationBlocks::adoptable($cursorRecord, $identity)) {
+                // The answer belongs to another position. Without success the next run tries again.
+                $this->scheduleCacheInvalidationDrain($identity, TranslationBlocks::adopt($cursorRecord, $identity) ? 1 : 60);
+            } elseif (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
                 // A response in flight during a generation change must not
                 // repopulate the retired overlay. Refetch at the same cursor.
                 TranslationBlocks::retirePreviousGeneration($identity);
@@ -406,10 +413,22 @@ class SettingsSync
             return;
         }
         try {
+            if (!TranslationBlocks::repair()) {
+                // For example because a page was being stored. Never read the feed from the start instead.
+                $this->scheduleCacheInvalidationDrain($identity, 60);
+                return;
+            }
             for ($page = 0; $page < self::MAX_BACKGROUND_INVALIDATION_PAGES; $page++) {
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                 if (!is_array($record)) return;
+                if (TranslationBlocks::adoptable($record, $identity)) {
+                    if (!TranslationBlocks::adopt($record, $identity)) {
+                        $this->scheduleCacheInvalidationDrain($identity, 60);
+                        return;
+                    }
+                    $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+                }
                 if (isset($record['blockEpoch']) && !TranslationBlocks::retirePreviousGeneration($identity)) {
                     $this->scheduleCacheInvalidationDrain($identity, 60);
                     return;
@@ -519,9 +538,10 @@ class SettingsSync
                 $value = ($data['sourceLang'] ?? null) === 'de' ? $data['value'] : null;
                 $edits[$entry['cacheKey']] = [(int) $entry['id'], is_string($value) ? base64_encode($value) : false];
             }
+            $digests = array_column($batch['entries'], 'cacheKey');
+            if (!TranslationBlocks::announceEdits($prior, $digests)) return false;
             if (!TranslationEditions::edit($edits)) return false;
             $receipt = TranslationBlocks::markReplay($receipt);
-            $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
             if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {
@@ -529,7 +549,7 @@ class SettingsSync
                 // the old cursor until purge succeeds so a retry is harmless.
                 $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
-                if (isset($prior['blockGeneration'])) $receipt['blockGeneration'] = $prior['blockGeneration'];
+                foreach (['blockGeneration', 'service'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
                 $visible = $receipt;
                 $visible['cursor'] = $cursor;
                 return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);
