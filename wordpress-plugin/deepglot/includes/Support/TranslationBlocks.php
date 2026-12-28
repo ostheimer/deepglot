@@ -304,10 +304,13 @@ final class TranslationBlocks
             if (($paths && !(new TranslationPageCache($options))->purge($paths, true))
                 || ($select && !(self::announceOwner() && $select($prior)))
                 || !self::commit($switching, $visible)) {
-                unset($prior['switching']);
-                self::commit($switching, $prior);
-                // Not visible: a later loss must not bring this edition up.
-                if ($select && is_array($stored = self::currentRecord())) TranslationEditions::settle($stored);
+                // Not visible: a later loss must not bring this edition up. Until
+                // that is certain, the mark stays and Rocket stores no page.
+                $stored = self::currentRecord();
+                if (is_array($stored) && TranslationEditions::settle($stored)) {
+                    unset($prior['switching']);
+                    self::commit($switching, $prior);
+                }
                 return false;
             }
         }

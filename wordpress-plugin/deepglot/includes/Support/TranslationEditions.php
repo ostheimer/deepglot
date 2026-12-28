@@ -163,7 +163,9 @@ final class TranslationEditions
      * Selected editions, also while English is paused. A selection is stored
      * right before it becomes visible, together with the one it replaces
      * ("before"). It counts as soon as the feed position names its event. If
-     * that position is lost, it counts too: the page may have been seen.
+     * that position is lost, it counts too: the page may have been seen. A
+     * position that is still marked as switching says that it was not, also
+     * without an identity (first event) or after a new key.
      *
      * @return array<string, array>
      */
@@ -174,7 +176,10 @@ final class TranslationEditions
             if (array_key_exists('before', $entry)) {
                 $before = $entry['before'];
                 unset($entry['before']);
-                if (($record['selected'] ?? null) !== $entry['event'] && self::readable($record)) $entry = $before;
+                // This request may have found no position before the switch began.
+                if (!isset($record['switching']) && !self::readable($record)) $record = TranslationBlocks::currentRecord();
+                if (($record['selected'] ?? null) !== $entry['event']
+                    && (isset($record['switching']) || self::readable($record))) $entry = $before;
             }
             if (is_array($entry)) $entries[$path] = $entry;
         }

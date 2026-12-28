@@ -434,7 +434,15 @@ try {
                 }
                 $db = $kept;
                 if (!$ended) break;
+                checkEdition(!$visible || !isset(unserialize($db[CURSOR] ?? 'a:0:{}')['switching']), "$label: visible too early");
                 if (!$visible) {
+                    // Neither a missing copy nor a new key may bring it up.
+                    unset($db["deepglot_edition_$id"]);
+                    checkEdition($read() === $from, "$label: an intact page depends on the new copy");
+                    $db = $kept;
+                    elsewhere(static fn() => update_option(Options::OPTION_KEY, ['api_key' => 'renewed'] + $settings));
+                    checkEdition(!array_intersect($read(), $to), "$label: a new key selects the edition");
+                    $db = $kept;
                     // The service withdraws the event: the edition must not appear later on its own.
                     elsewhere(static fn() => $apply->invoke($sync, ['cacheInvalidations' => ['entries' => []]], $identity, (string) $cursor));
                     checkEdition($read() === $from, "$label: withdrawn switch changed the page");
@@ -470,15 +478,50 @@ try {
     unset($db[CURSOR]);
     checkEdition(!array_intersect($read(), $a), 'Another event activated the undecided selection');
 
-    // The commit that would make the edition visible fails.
-    $reset($old);
-    $foreign();
-    $accept($offer($idA, $a));
-    $failVisible = true;
-    checkEdition(!$run($switch(2, $a, $idA), '1') && $read() === $old, 'Failed commit changed the page');
-    $failVisible = false;
-    unset($db[CURSOR]);
-    checkEdition(!array_intersect($read(), $a), 'An edition that was never visible appears after a loss');
+    // The commit that would make the edition visible fails, also on the first
+    // event of a site and if the process ends before the selection is dropped.
+    foreach ([false, true] as $groups) {
+        foreach ([false, true] as $ends) {
+            $reset($old);
+            if ($groups) $foreign();
+            $accept($offer($idA, $a));
+            $failVisible = true;
+            $selected = 0;
+            if ($ends) $atWrite = static function (string $name) use (&$selected) {
+                if ($name === ACTIVE && ++$selected === 2) throw new DomainException('ended');
+            };
+            try { checkEdition(!$run($switch(2, $a, $idA), $groups ? '1' : '0'), 'Failed commit reported as done'); }
+            catch (DomainException $error) {}
+            $atWrite = null;
+            $failVisible = false;
+            checkEdition($read() === $old, 'Failed commit changed the page');
+            if ($ends) {
+                checkEdition($selected === 2 && isset(unserialize($db[CURSOR])['switching']), 'Rocket may store pages before the selection is dropped');
+                elsewhere(static fn() => $apply->invoke($sync, ['cacheInvalidations' => ['entries' => []]], $identity, $groups ? '1' : '0'));
+            }
+            unset($db[CURSOR]);
+            checkEdition(!array_intersect($read(), $a), 'An edition that was never visible appears after a loss');
+        }
+    }
+
+    // The position is lost. While a request renders A from its copy, the feed
+    // delivers B, but that switch ends before B is visible. Old single values
+    // are back, so the page has no gap that would make it read again.
+    $db = $state;
+    unset($db[CURSOR], $db['deepglot_switch_tokens']);
+    elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en'));
+    $memory = [];
+    $atRead = static function (string $name) use (&$atRead, &$atWrite, &$db, $run, $switch, $b, $idB) {
+        if (strpos($name, 'dgv1_') !== 0) return;
+        $atRead = null;
+        $atWrite = static function (string $name) use (&$db) {
+            if ($name === CURSOR && strpos($db[ACTIVE], '"before"') !== false) throw new DomainException('ended');
+        };
+        try { $run($switch(3, $b, $idB), '0'); } catch (DomainException $error) {}
+        $atWrite = null;
+    };
+    $page = $ordered((new TranslationCache())->getMany($source, 'de', 'en'));
+    checkEdition(strpos($db[ACTIVE], '"before"') !== false && $page === $a, 'A running request shows B too early');
 
     // B is interrupted right before it becomes visible, and the service
     // withdraws both. The copy of the visible A must stay.
