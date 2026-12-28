@@ -538,10 +538,10 @@ class SettingsSync
                 $value = ($data['sourceLang'] ?? null) === 'de' ? $data['value'] : null;
                 $edits[$entry['cacheKey']] = [(int) $entry['id'], is_string($value) ? base64_encode($value) : false];
             }
-            if (!TranslationEditions::edit($edits)) return false;
-            $receipt = TranslationBlocks::markReplay($receipt);
             $digests = array_column($batch['entries'], 'cacheKey');
             if (!TranslationBlocks::announceEdits($prior, $digests)) return false;
+            if (!TranslationEditions::edit($edits)) return false;
+            $receipt = TranslationBlocks::markReplay($receipt);
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
             if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {
