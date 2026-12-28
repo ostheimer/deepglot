@@ -265,6 +265,7 @@ class SettingsSync
         $identity = Client::configurationIdentityFor($fetchKey, $fetchBaseUrl);
         $repaired = !class_exists(TranslationBlocks::class) || TranslationBlocks::repair();
         $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
+        if (class_exists(TranslationBlocks::class) && TranslationBlocks::awaitsRepair($cursorRecord)) $repaired = false;
         $cacheAfter = Client::cacheCursorFor($cursorRecord, $identity);
         $runtimeConfig = $this->client->fetchRuntimeConfig($apiKeyOverride, $baseUrlOverride);
 
@@ -421,7 +422,10 @@ class SettingsSync
             for ($page = 0; $page < self::MAX_BACKGROUND_INVALIDATION_PAGES; $page++) {
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-                if (!is_array($record)) return;
+                if (TranslationBlocks::awaitsRepair($record)) {
+                    $this->scheduleCacheInvalidationDrain($identity, 60);
+                    return;
+                }
                 if (TranslationBlocks::adoptable($record, $identity)) {
                     if (!TranslationBlocks::adopt($record, $identity)) {
                         $this->scheduleCacheInvalidationDrain($identity, 60);
