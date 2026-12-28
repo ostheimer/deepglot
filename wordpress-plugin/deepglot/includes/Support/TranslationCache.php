@@ -33,11 +33,11 @@ class TranslationCache
 
     // 0.12.19 rewrites the cursor without editEpoch. After a downgrade,
     // a subsequent upgrade must never resurrect a superseded protected value.
-    private function editSuffix(): string
+    private function editSuffix(string $digest = ''): string
     {
         $record = $this->position();
-        // An interrupted edit may have replaced only the regular value yet.
-        return isset($record['editEpoch']) && !isset($record['announced']) ? '_edit_' . $record['editEpoch'] : '';
+        // An interrupted edit may have replaced only the regular value yet. All others stay protected.
+        return isset($record['editEpoch']) && !in_array($digest, (array) ($record['announced'] ?? []), true) ? '_edit_' . $record['editEpoch'] : '';
     }
 
     /** Position of this request, or its copy while it is lost. */
@@ -147,8 +147,8 @@ class TranslationCache
         [$envelopeKey, $binding, $epoch, $upgrade] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         // A provider response already in flight cannot overwrite an accepted
         // edit. Only a later event or a language generation change retires it.
-        $suffix = $this->editSuffix();
-        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        $digest = sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        $saved = $this->readEdit($digest, $targetLang, $this->editSuffix($digest));
         if ($saved !== null) return $saved;
         $value = get_transient($envelopeKey);
 
@@ -209,8 +209,8 @@ class TranslationCache
             return $this->readValue($text, $sourceLang, $targetLang, $blocks) === $translated;
         }
         [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
-        $suffix = $this->editSuffix();
-        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        $digest = sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        $saved = $this->readEdit($digest, $targetLang, $this->editSuffix($digest));
         if ($saved !== null) return $saved === $translated;
         $envelope = $this->encodeEnvelope($translated, $binding);
 

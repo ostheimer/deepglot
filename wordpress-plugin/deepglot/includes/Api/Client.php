@@ -410,6 +410,10 @@ class Client
         if ($cursor === '0' || !empty($record['replay']) || isset($record['copied'])) {
             $cursor = (string) max((int) $cursor, TranslationEditions::position());
         }
+        // Between becoming visible and its end, a switch already shows its event.
+        if (isset($record['selected']) && ($record['identity'] ?? '') === $identity) {
+            $cursor = (string) max((int) $cursor, (int) $record['selected']);
+        }
         return ['X-Deepglot-Cursor' => $cursor];
     }
 

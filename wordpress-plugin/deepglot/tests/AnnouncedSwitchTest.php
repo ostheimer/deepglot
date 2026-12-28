@@ -410,6 +410,99 @@ foreach ($reads as $what => $names) {
 checkLoss(isset($reads['nothing else'][ACTIVE], $reads['copy of the position']['deepglot_edition'],
     $reads['copy of the position']['_transient_dgv1']), 'Selection, edition and single value were not read: ' . json_encode($reads));
 
+// The switch to B was interrupted once B had been announced, then position and
+// copy are lost, so that visitors see B. While another request renders B, the
+// feed starts again: neither this request nor a later one shows A.
+$announce = static function (int $visible) use (&$db, &$atWrite, $prepare, $drain): void {
+    $prepare(33, 'edition');
+    $announced = 0;
+    $atWrite = static function (string $key) use (&$db, &$announced, $visible) {
+        if ($announced > $visible) throw new DomainException();
+        if ($announced || ($key === COPY && strpos($db[ACTIVE], '"before"') !== false)) $announced++;
+    };
+    try { $drain(); } catch (DomainException $error) {}
+    $atWrite = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    checkLoss(strpos($db[ACTIVE], '"before"') !== false && isset(unserialize($db[COPY])['selected'])
+        && isset(unserialize($db[CURSOR])['selected']) === (bool) $visible, 'Fixture was not interrupted there');
+};
+foreach ([0, 1] as $visible) {
+    for ($number = 1; ; $number++) {
+        $announce($visible);
+        unset($db[CURSOR], $db[COPY]);
+        checkLoss($read() === $b, 'B is not shown after the loss');
+        $count = 0;
+        $fired = null;
+        $atRead = static function (string $key) use (&$count, &$fired, &$atRead, $number, $drain) {
+            if (++$count !== $number) return;
+            $fired = $key;
+            $atRead = null;
+            $drain();
+        };
+        $page = $read();
+        $atRead = null;
+        if ($fired === null) break;
+        checkLoss($page === $b, "Repair at read $number ($fired): the running request shows " . json_encode(array_slice($page, 0, 2)));
+        checkLoss($read() === $b, "Repair at read $number ($fired): the next request differs");
+    }
+    checkLoss($number > 5, 'The fixture was never triggered');
+}
+
+// A new key without a successful poll: answers of the service are still remembered.
+$prepare(33, 'edition');
+$feed = [];
+elsewhere(static fn() => update_option(Options::OPTION_KEY, ['api_key' => 'renewed', 'target_language_generations' => []] + $settings));
+checkLoss($read() === [], 'A new key shows the edition before its first poll');
+elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $a), 'de', 'en'));
+checkLoss($read() === $a, 'Every request asks the service again after a new key');
+
+// A page tells the service which version it shows. Both come from the same source.
+$rendered = new ReflectionMethod(Client::class, 'renderedVersion');
+if (PHP_VERSION_ID < 80100) $rendered->setAccessible(true);
+$told = static fn(): string => elsewhere(static fn() => $rendered->invoke(new Client($config),
+    Client::configurationIdentityFor($config->getApiKey(), $config->getApiBaseUrl()))['X-Deepglot-Cursor']);
+foreach ([0, 1] as $visible) {
+    $announce($visible);
+    $kept = $db;
+    checkLoss([$read(), $told()] === ($visible ? [$b, '3'] : [$a, '2']), 'Intact position: page and service differ');
+    foreach ([[CURSOR], [CURSOR, ACTIVE], [CURSOR, COPY], [CURSOR, "deepglot_edition_$idB"]] as $names) {
+        $db = array_diff_key($kept, array_flip($names));
+        checkLoss([$read(), $told()] === [$b, '3'], implode(' and ', $names) . ' lost: the page tells the service ' . $told());
+        $down = true;
+        $refresh();
+        $down = false;
+        checkLoss([$read(), $told()] === [$b, '3'], implode(' and ', $names) . ' lost, repaired: the page tells the service ' . $told());
+    }
+}
+
+// One correction is confirmed, the next one is interrupted and the position is
+// lost. A late answer of a provider must not replace the confirmed one.
+$single = static fn(int $event, int $i): array => ['id' => (string) $event, 'targetLang' => 'en', 'cacheKey' => $key($source[$i]),
+    'replacement' => ['sourceLang' => 'de', 'value' => "Correction $event.", 'paths' => []]];
+for ($stop = 1, $at = ''; $at !== null; $stop++) {
+    $prepare(33, 'edition');
+    $feed = [3 => $single(3, 6)];
+    $drain();
+    checkLoss($read()[6] === 'Correction 3.', 'Correction not visible');
+    $feed[4] = $single(4, 7);
+    $at = $interrupt($stop, 'ended');
+    unset($db[CURSOR]);
+    elsewhere(static fn() => (new TranslationCache())->setMany([$source[6] => $old[6]], 'de', 'en'));
+    checkLoss(($read()[6] ?? '') === 'Correction 3.', "Correction ended at write $stop ($at): a late answer replaced the confirmed one");
+}
+
+// Position and one of the separate options of a large group are lost, then late answers arrive.
+$prepare(605, 'single values');
+$drain();
+checkLoss($read() === $a, 'Large fixture failed');
+unset($db[CURSOR]);
+$prefix = $key($source[0])[0];
+$slot = unserialize($db[COPY])['blocks']['pages'][$prefix]['slot'];
+unset($db["deepglot_group_{$prefix}_{$slot}_0"]);
+checkLoss($read() === $a, 'Group part lost: A is gone');
+elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en'));
+checkLoss($read() === $a, 'Group part lost: late answers replaced A');
+
 // A shared object cache still knows the position: visitors see the old version,
 // so the new one does not count as seen and is not brought up by any loss.
 foreach (['single values', 'group', 'edition'] as $start) {

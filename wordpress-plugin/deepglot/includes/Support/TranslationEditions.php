@@ -178,7 +178,11 @@ final class TranslationEditions
                 $before = $entry['before'];
                 unset($entry['before']);
                 // This request may have found no position before the switch began.
-                if (!isset($record['switching']) && !self::readable($record)) $record = TranslationBlocks::committed();
+                if (!isset($record['switching']) && !self::readable($record)) {
+                    $record = TranslationBlocks::committed();
+                    // Found now: it may be newer than the selections read before.
+                    if (isset($record['switching']) || self::readable($record)) return self::entries($record);
+                }
                 if (($record['selected'] ?? null) !== $entry['event']
                     && (isset($record['switching']) || self::readable($record))) $entry = $before;
             }
@@ -272,7 +276,9 @@ final class TranslationEditions
      */
     public static function trusted($record): ?int
     {
-        if (self::readable($record)) {
+        // The copy of a position may name groups that cannot be read anymore.
+        $lost = isset($record['copied']) && !empty($record['blocks']) && !TranslationBlocks::values($record);
+        if (!$lost && self::readable($record)) {
             // A switch that was becoming visible already holds the texts of its event.
             $known = max((int) $record['cursor'], (int) ($record['selected'] ?? 0));
             $behind = !empty($record['replay'])
@@ -299,8 +305,9 @@ final class TranslationEditions
         $latest = $pages = $values = $copies = [];
         if (TranslationBlocks::englishGeneration() === null) {
             // After a new key nothing proves yet that an edition belongs to this
-            // project. It is not shown, but neither is a text it has replaced.
-            foreach ($trusted === null ? [] : self::entries($record) as $entry) {
+            // project. It is not shown, but neither is a text it has replaced. A
+            // known position names the switch, so that no such text is read.
+            foreach ($trusted === null || isset($record['fence']) ? [] : self::entries($record) as $entry) {
                 foreach ($texts as $digest => $_) {
                     if ($entry['last'] > $trusted && self::contains($entry, (string) $digest)) $values[$digest] = null;
                 }
