@@ -17,7 +17,8 @@ class TranslationCache
     // Separate digest-addressed entries from ambiguous pre-0.12.18 keys.
     // The epoch itself is checked by the envelope checksum.
     private const EPOCH_SUFFIX = '_e';
-    private const TTL    = 30 * DAY_IN_SECONDS;
+    /** Longest lifetime of any single value, also of those from older plugin versions. */
+    public const TTL    = 30 * DAY_IN_SECONDS;
     /**
      * ASCII-only transient payload marker. Keeping this distinct from ordinary
      * translations lets existing plain-string cache entries remain readable.
@@ -85,7 +86,7 @@ class TranslationCache
 
     private function currentFences(): array
     {
-        return function_exists('get_option') && class_exists(TranslationBlocks::class) ? TranslationBlocks::fences() : [];
+        return function_exists('get_option') && class_exists(TranslationBlocks::class) ? (TranslationBlocks::fences() ?? []) : [];
     }
 
     /** Null when the committed selection cannot be read: an unverifiable write must be retried, not guessed. */
@@ -138,7 +139,7 @@ class TranslationCache
         }
 
         // Values without a token predate the switch of this text.
-        if ($this->fence(sha1($sourceLang . '|' . $targetLang . '|' . $text)) !== '') return null;
+        if ($this->fence(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang) !== '') return null;
 
         if ($epoch > 0 || $upgrade) {
             // Paused languages cannot warm on demand. Honor existing values
@@ -350,7 +351,7 @@ class TranslationCache
                 $keys[] = $base . $suffix;
                 $keys[] = $base . self::EPOCH_SUFFIX . $suffix;
             }
-            if (($fence = $this->fence($digest)) !== '') {
+            if (($fence = $this->fence($digest, 'en')) !== '') {
                 foreach ([$base, $base . self::EPOCH_SUFFIX] as $name) array_push($keys, $name . $fence, $name . $fence . $suffix);
             }
             // During migration the base key for literal "text|2" may be
@@ -407,19 +408,19 @@ class TranslationCache
         $epoch = $this->languageEpoch($targetLang);
         $key = self::ENVELOPE_KEY_PREFIX . $digest;
         $upgrade = function_exists('get_option') ? (array) get_option(self::UPGRADE_OPTION, []) : [];
-        $fence = $this->fence($digest);
+        $fence = $this->fence($digest, $targetLang);
         if ($epoch === 0 && !$upgrade) return [$key . $fence, $key . $fence, 0, []];
 
         $key .= self::EPOCH_SUFFIX . $fence;
         return [$key, $key . '|' . $epoch, $epoch, $upgrade];
     }
 
-    private function fence(string $digest): string
+    private function fence(string $digest, string $targetLang): string
     {
         $this->fences ??= $this->currentFences();
         if (!$this->fences) return '';
-        $token = $this->fences[TranslationBlocks::fenceKey($digest)] ?? null;
-        return $token === null ? '' : '_g' . $token;
+        $token = TranslationBlocks::fenceToken($this->fences, $digest, strtolower($targetLang));
+        return $token === '' ? '' : '_g' . $token;
     }
 
     private function languageEpoch(string $targetLang): int

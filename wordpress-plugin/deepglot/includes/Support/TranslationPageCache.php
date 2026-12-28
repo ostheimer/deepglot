@@ -104,22 +104,34 @@ final class TranslationPageCache
 
         $newest = 0;
         foreach ($trees as $base => $certain) {
-            $directories = [$base . $path];
-            $variants = [[$base . $path, '']];
-            if ($path !== '') $variants[] = [dirname($base . $path), rawurldecode(basename($path))];
-            foreach ($variants as [$within, $page]) {
-                if (!is_dir($within)) continue;
-                $names = $this->listings[$within] ??= $this->listing($within) ?? false;
-                if ($names === false) return null;
-                foreach ($names as $name) {
-                    // The same address may be stored with other escapes.
-                    $end = strpos($name, '#');
-                    if ($page === '' ? $end === 0 : rawurldecode(substr($name, 0, $end === false ? null : $end)) === $page) {
-                        $directories[] = $within . '/' . $name;
+            $directories = [$base];
+            // Rocket stores every spelling of an address on its own ("/%66lowers/").
+            $segments = $path === '' ? [] : explode('/', rawurldecode(substr($path, 1)));
+            foreach ($segments as $depth => $segment) {
+                $parents = $directories;
+                $directories = [];
+                foreach ($parents as $parent) {
+                    // Everything but the last part must be a directory without a query.
+                    if (!is_dir($parent)) continue;
+                    $names = $this->names($parent);
+                    if ($names === null) return null;
+                    foreach ($names as $name) {
+                        $end = $depth === count($segments) - 1 ? strpos($name, '#') : false;
+                        if (rawurldecode($end === false ? $name : substr($name, 0, $end)) === $segment) {
+                            $directories[] = $parent . '/' . $name;
+                        }
                     }
                 }
             }
-            foreach (array_unique($directories) as $directory) {
+            foreach ($directories as $directory) {
+                if (!is_dir($directory)) continue;
+                $names = $this->names($directory);
+                if ($names === null) return null;
+                foreach ($names as $name) {
+                    if ($name[0] === '#') $directories[] = $directory . '/' . $name;
+                }
+            }
+            foreach ($directories as $directory) {
                 $removed = $this->removeRocketFiles($directory, $certain);
                 if ($removed === null) return null;
                 $newest = max($newest, $removed);
@@ -142,27 +154,32 @@ final class TranslationPageCache
     {
         if (!is_dir(WP_ROCKET_CACHE_PATH)) return [];
         $root = realpath(WP_ROCKET_CACHE_PATH);
-        $names = $root ? scandir($root, SCANDIR_SORT_NONE) : false;
-        if ($names === false) return [null];
+        $names = $root ? $this->scan($root) : null;
+        if ($names === null) return [null];
         $config = defined('WP_ROCKET_CONFIG_PATH') && is_dir(WP_ROCKET_CONFIG_PATH)
-            ? scandir(WP_ROCKET_CONFIG_PATH, SCANDIR_SORT_NONE) : [];
-        if ($config === false) return [null];
+            ? $this->scan(WP_ROCKET_CONFIG_PATH) : [];
+        if ($config === null) return [null];
         $folder = apply_filters('rocket_url_no_dots', false)
             ? static fn($value) => str_replace('.', '_', $value) : static fn($value) => $value;
 
+        $prefix = $folder($host) . '-';
         $secrets = $others = [];
         foreach ($config as $file) {
             if (!str_ends_with($file, '.php')) continue;
             $site = strtolower(substr($file, 0, -4));
-            if ($site === $host || str_starts_with($site, $host . '.')) {
-                $code = file_get_contents(rtrim(WP_ROCKET_CONFIG_PATH, '/\\') . '/' . $file);
-                if ($code === false) return [null];
-                if (preg_match('/\$rocket_secret_cache_key\s*=\s*\'([a-z0-9_-]+)\'/', $code, $match)) $secrets[$match[1]] = true;
+            $own = $site === $host || str_starts_with($site, $host . '.');
+            if (!$own && !str_starts_with($folder($site), $prefix)) continue;
+            $secret = $this->rocketSecret(rtrim(WP_ROCKET_CONFIG_PATH, '/\\') . '/' . $file);
+            if ($own) {
+                // Rocket may be writing this file right now. Without the secret,
+                // user copies of this page could remain unnoticed.
+                if ($secret === null && preg_grep('/^' . preg_quote($prefix, '/') . '/', $names)) return [null];
+                if ((string) $secret !== '') $secrets[$secret] = true;
+                continue;
             }
             // "<host>.<directory>.php" does not mark where the host ends.
             for ($end = strlen($site); $end; $end = (int) strrpos(substr($site, 0, $end), '.')) {
-                $other = $folder(substr($site, 0, $end));
-                if (str_starts_with($other, $folder($host) . '-')) $others[$other] = true;
+                $others[$folder(substr($site, 0, $end))][$secret ?? '*'] = true;
             }
         }
 
@@ -172,9 +189,12 @@ final class TranslationPageCache
             foreach ($certain ? [] : array_keys($secrets) as $secret) {
                 $user = $this->rocketUser($name, $folder($host), (string) $secret);
                 if ($user === null) continue;
-                $foreign = array_filter(array_map(
-                    fn($other) => $this->rocketUser($name, (string) $other, (string) $secret), array_keys($others)
-                ), 'is_string');
+                $foreign = [];
+                foreach ($others as $other => $known) {
+                    if (!isset($known[$secret]) && !isset($known['*'])) continue;
+                    $foreign[] = $this->rocketUser($name, (string) $other, (string) $secret);
+                }
+                $foreign = array_filter($foreign, 'is_string');
                 // One installation can hold "a.example" and "a.example-b.example".
                 // An account that does not exist cannot be the owner here.
                 if ($foreign && !$this->rocketUserExists($user)) continue;
@@ -192,6 +212,13 @@ final class TranslationPageCache
         return $trees;
     }
 
+    /** Null if the file cannot be read completely. Empty if Rocket has no secret. */
+    private function rocketSecret(string $file): ?string
+    {
+        $code = is_readable($file) ? @file_get_contents($file) : false;
+        return $code !== false && preg_match('/\$rocket_secret_cache_key\s*=\s*\'([a-z0-9_-]*)\'\s*;/', $code, $match) ? $match[1] : null;
+    }
+
     /** User part of "<host>-<user>-<secret>". Null if the name has another form. */
     private function rocketUser(string $name, string $host, string $secret): ?string
     {
@@ -207,12 +234,25 @@ final class TranslationPageCache
             || (bool) get_user_by('login', rawurldecode($user));
     }
 
+    /** Names for finding copies. The files themselves are always listed again. */
+    private function names(string $directory): ?array
+    {
+        if (!array_key_exists($directory, $this->listings)) $this->listings[$directory] = $this->listing($directory);
+        return $this->listings[$directory];
+    }
+
     private function listing(string $directory): ?array
     {
         $real = realpath($directory);
         // Elsewhere than named means a link. Windows returns other separators.
         if (!$real || str_replace('\\', '/', $real) !== str_replace('\\', '/', $directory)) return null;
-        $names = scandir($directory, SCANDIR_SORT_NONE);
+        return $this->scan($directory);
+    }
+
+    /** A warning would write the path, and with it the secret of a user tree, into the error log. */
+    private function scan(string $directory): ?array
+    {
+        $names = is_readable($directory) ? @scandir($directory, SCANDIR_SORT_NONE) : false;
         return $names === false ? null : $names;
     }
 
@@ -228,7 +268,7 @@ final class TranslationPageCache
             if (!preg_match('/^index(?:-[^\/]*)?\.html(?:_gzip)?$/D', $name)) continue;
             $file = $directory . '/' . $name;
             if (!$certain || is_link($file) || !is_file($file)) return null;
-            $newest = max($newest, (int) filemtime($file));
+            $newest = max($newest, (int) @filemtime($file));
             wp_delete_file_from_directory($file, $directory);
             clearstatcache(true, $file);
             if (file_exists($file)) return null;

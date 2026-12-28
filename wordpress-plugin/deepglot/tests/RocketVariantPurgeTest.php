@@ -10,8 +10,8 @@ require_once __DIR__ . '/../includes/Autoloader.php';
 define('WP_ROCKET_CACHE_PATH', realpath(sys_get_temp_dir()) . '/dg-variants-' . bin2hex(random_bytes(6)) . '/');
 define('WP_ROCKET_CONFIG_PATH', rtrim(WP_ROCKET_CACHE_PATH, '/') . '-config/');
 function get_user_by($field, $login) { return in_array($login, $GLOBALS['accounts'], true) ? (object) [] : false; }
-function get_site_url() { return 'https://example.invalid'; }
-function apply_filters($hook, $value) { return $value; }
+function get_site_url() { return $GLOBALS['siteUrl'] ?? 'https://example.invalid'; }
+function apply_filters($hook, $value) { return $hook === 'rocket_url_no_dots' ? !empty($GLOBALS['noDots']) : $value; }
 function do_action($hook, $url = null) {}
 function wp_delete_file_from_directory($file, $dir) {
     return empty($GLOBALS['failDelete']) && dirname($file) === $dir && unlink($file);
@@ -122,6 +122,83 @@ try {
     symlink(WP_ROCKET_CACHE_PATH . 'memory', WP_ROCKET_CACHE_PATH . 'example.invalid');
     $write([$variant]);
     checkVariant($purge('/en/flowers/') && $left([$variant]) === [], 'Linked host tree kept an old copy');
+
+    // Every spelling of the same address is stored on its own.
+    $clean();
+    $spellings = ['example.invalid/en/%67arden/flowers/index.html', 'example.invalid/en/garden/%66lowers/#lang=en/index.html',
+        'example.invalid/%65n/garden/flowers#lang=en/index.html', 'example.invalid/en/garden/flowers/index.html'];
+    $near = ['example.invalid/en/%67arden/flowers/roses/index.html', 'example.invalid/en/%67ardens/flowers/index.html',
+        'example.invalid/en/garden%23x/flowers/index.html'];
+    $write([...$spellings, ...$near]);
+    checkVariant($purge('/en/garden/flowers/') && $left($spellings) === [] && $left($near) === $near, 'Spelling missed or too wide');
+
+    // Rocket keeps one configuration per directory of a multisite.
+    $clean();
+    $configure(['example.invalid.shop' => '5f1c']);
+    $user = ['example.invalid-loggedin-5f1c/en/flowers/index.html'];
+    $write($user);
+    checkVariant($purge('/en/flowers/') && $left($user) === [], 'Configuration of a directory ignored');
+
+    // A neighbour with its own secret can never own a tree with this one.
+    $clean();
+    $configure(['example.invalid' => '5f1c', 'example.invalid-sibling.invalid' => '77aa']);
+    $write($unclear);
+    checkVariant($purge('/en/flowers/') && $left($unclear) === [], 'A neighbour with another secret prevented the receipt');
+
+    // While Rocket rewrites its file, user copies cannot be recognised.
+    $write($user);
+    file_put_contents(WP_ROCKET_CONFIG_PATH . 'example.invalid.php', "<?php\n\$rocket_sec");
+    checkVariant(!$purge('/en/flowers/') && $left($user) === $user, 'Acknowledged without the secret');
+    $configure(['example.invalid' => '5f1c']);
+    checkVariant($purge('/en/flowers/'), 'Retry failed');
+
+    // Nothing may write the secret into a log, even if a directory is unreadable.
+    $write($user);
+    $directory = dirname(WP_ROCKET_CACHE_PATH . $user[0]);
+    $messages = [];
+    set_error_handler(static function ($level, $message) use (&$messages) {
+        if (error_reporting() & $level) $messages[] = $message;
+        return true;
+    });
+    foreach ([$directory, dirname($directory), WP_ROCKET_CONFIG_PATH . 'example.invalid.php'] as $unreadable) {
+        $mode = fileperms($unreadable) & 0777;
+        chmod($unreadable, 0);
+        if (!is_readable($unreadable)) checkVariant(!$purge('/en/flowers/'), 'Acknowledged with an unreadable path');
+        chmod($unreadable, $mode);
+    }
+    restore_error_handler();
+    checkVariant($messages === [], 'A warning reveals the path of a user copy');
+
+    // Optional folder names without dots.
+    $noDots = true;
+    $dotless = ['example_invalid/en/flowers/index.html', 'example_invalid-loggedin-5f1c/en/flowers/index.html'];
+    $write([...$dotless, 'example_invalid-sibling_invalid/en/flowers/index.html']);
+    checkVariant($purge('/en/flowers/') && $left($dotless) === []
+        && $left(['example_invalid-sibling_invalid/en/flowers/index.html']), 'Folder names without dots');
+    $configure(['example.invalid-sibling.invalid' => '5f1c']);
+    $shared = ['example_invalid-sibling_invalid-ann%40b.test-5f1c/en/flowers/index.html'];
+    $write($shared);
+    checkVariant($purge('/en/flowers/') && $left($shared) === $shared, 'Neighbour without dots lost its user copy');
+    $noDots = false;
+
+    // A language on its own host stores the page without the language prefix.
+    $clean();
+    $mapped = new class extends Options {
+        public function getSourceLanguage(): string { return 'de'; }
+        public function getTargetLanguages(): array { return ['en']; }
+        public function getRoutingMode(): string { return 'SUBDOMAIN'; }
+        public function getDomainMappings(): array { return ['en' => 'en.example.invalid']; }
+        public function getUrlSlugMappings(): array { return []; }
+    };
+    $write(['en.example.invalid/flowers/index.html', 'example.invalid/flowers/index.html']);
+    checkVariant((new TranslationPageCache($mapped))->purge(['en' => ['/en/flowers/']], true)
+        && $left(['en.example.invalid/flowers/index.html', 'example.invalid/flowers/index.html'])
+        === ['example.invalid/flowers/index.html'], 'Own language host');
+
+    // A host that cannot name a directory must not be acknowledged.
+    $siteUrl = 'https://[::1]';
+    checkVariant(!$purge('/en/flowers/'), 'Unnameable host acknowledged');
+    unset($siteUrl);
 
     // One wait covers all pages, also with timestamps ahead of this clock.
     $pages = [];
