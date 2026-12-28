@@ -5,6 +5,7 @@ import { safeValue, sourceDisplayAllowed } from "./translation-reversal";
 import { canonicalSiteIdentity, hasRuntimeSyncDomainConflict } from "./plugin-settings-sync";
 import { computeTranslationHash } from "./translation-hash";
 import { wordpressCacheKey } from "./url-operations";
+import { confirmSwitches, parseEditionReceipts } from "./translation-edition";
 
 export const blockPrefix = "block1:";
 const scope = "wordpress-block-ack-v1";
@@ -36,6 +37,8 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const installation = z.object({
   install: hash, generation: z.string().min(1).max(128),
   view: hash.nullable(), context: hash.nullable(),
+  // Editions this installation has stored and just read back.
+  editions: z.array(z.string().max(140)).max(8).default([]),
 });
 export type ChainClient = z.infer<typeof installation>;
 export type BlockClient = { chain?: ChainClient; identity: string; site: string; synced: boolean; retireOnly?: boolean; pausedGeneration?: string };
@@ -108,6 +111,7 @@ export async function acknowledgePage(
       install: digest([client.site, english.id, id]), generation: english.id,
       view: hash.safeParse(query.get("chain_view")).data ?? null,
       context: hash.safeParse(query.get("chain_context")).data ?? null,
+      editions: query.get("cache_editions") === "1" ? parseEditionReceipts(query.get("edition_receipts")) : [],
     } : undefined;
   const fields = {
     responseBody: chain ? JSON.stringify(chain) : null,
@@ -117,6 +121,7 @@ export async function acknowledgePage(
   await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
   });
+  if (chain) await confirmSwitches(db, key.projectId, chain, cursor);
   return { ...client, chain };
 }
 
@@ -181,7 +186,8 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
 
 const manifest = z.object({
   chain: z.object({ install: hash, generation: z.string().min(1).max(128), context: hash }).optional(),
-  stage: z.enum(["prepare", "edit", "restore"]),
+  stage: z.enum(["prepare", "edit", "restore", "editorial"]),
+  edition: hash.optional(),
   path: z.string().max(2048),
   ids: z.array(z.string().max(128)).min(1).max(128),
   versions: z.array(z.string().length(64)).min(1).max(128),
@@ -236,7 +242,7 @@ async function snapshot(
     const [revision] = row.contentRevisions;
     if (plan.versions && version !== plan.versions[index] && !(
       row.isManual && row.source === "MANUAL" && revision?.actorUserId &&
-      !revision.id.startsWith("correct2_") && revision.afterText === row.translatedText
+      !/^(?:correct2|edition1)_/.test(revision.id) && revision.afterText === row.translatedText
     )) return null;
     versions.push(version);
     const cacheKey = wordpressCacheKey("de", "en", row.originalText);
@@ -257,7 +263,7 @@ export async function publishBlock(
 ) {
   // Under the project lock, reserve each changed member for one group.
   // Two groups may share an unchanged control, never a write.
-  if (plan.stage === "prepare") {
+  if (plan.stage === "prepare" || plan.stage === "editorial") {
     const overlap = await tx.$queryRaw<{ id: bigint }[]>`
       SELECT id FROM "UrlCacheInvalidation"
       WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
@@ -342,6 +348,7 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
     cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
     block: { version: plan.chain ? 2 : 1, sourceLang: "de", receipt,
       ...(plan.chain ? { generation: plan.chain.generation, parts } : {}),
+      ...(plan.edition ? { edition: plan.edition } : {}),
       count: current.members.length, members: current.members },
   };
 }

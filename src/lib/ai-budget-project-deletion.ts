@@ -3,6 +3,7 @@ import { appendProjectAuditEvent } from "@/lib/audit-events";
 import { lockAiSpendScope } from "@/lib/ai-budget";
 import { AiBudgetError } from "@/lib/ai-budget-math";
 import { canManageProject } from "@/lib/project-access-policy";
+import { editionScope, editionSwitchScope } from "@/lib/translation-edition";
 import { professionalOrderLifecycleState } from "@/lib/professional-order-lifecycle";
 
 /** Deletion must share admission's Organization→Project lock order. */
@@ -41,6 +42,10 @@ export async function deleteProjectWithAiSpendGuard(projectId: string, userId: s
       FROM "UsageRecord" u WHERE u."projectId" = ${projectId}
         AND u."organizationId" = s."organizationId" AND u.month = s."initialWordsMonth"
         AND s."initialWordsDebited" > 0`;
+    // Stored editions contain page texts and have no project FK.
+    await tx.apiIdempotencyRecord.deleteMany({ where: {
+      scope: { in: [editionScope(projectId), editionSwitchScope(projectId)] },
+    } });
     await tx.project.delete({ where: { id: projectId } });
     // AiSpendReservation.projectId is immutable historical text, without a
     // live Project FK; settled organization spend survives this deletion.

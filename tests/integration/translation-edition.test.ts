@@ -1,0 +1,295 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { test, type TestContext } from "node:test";
+import { NextRequest } from "next/server";
+import { resolveDatabaseUrl } from "@/lib/database-url";
+import { computeTranslationHash } from "@/lib/translation-hash";
+
+const options = { skip: !resolveDatabaseUrl() };
+const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
+const path = "/en/flowers/";
+const source = [" Die Rose", "Die Tulpe", "Das Blatt", "Der Kleber", "Am Rand"];
+const old = ["The tulip", "The leaf", "The rose", "Take __DEEPGLOT_GLOSSARY_0__", "At the edge"];
+const first = ["The rose", "The tulip", "The leaf", "The glue", "At the edge"];
+const second = ["A rose", "The tulip", "The leaf", "Some glue", "At the edge"];
+const order = [0, 1, 2, 0, 3, 4];
+// The leaked placeholder is never shown, the page falls back to the source.
+const shownOld = [" The tulip", "The leaf", "The rose", "Der Kleber", "At the edge"];
+const shownFirst = [" The rose", ...first.slice(1)];
+
+/** A project and an installation that behaves like the plugin. */
+async function fixture(t: TestContext) {
+  const { db } = await import("@/lib/db");
+  const { digest } = await import("@/lib/wordpress-block");
+  const { editionPatchSchema, updateEdition } = await import("@/lib/translation-edition");
+  const { generateApiKey } = await import("@/lib/api-keys");
+  const { GET } = await import("@/app/api/plugin/runtime-config/route");
+  const { POST } = await import("@/app/api/translate/route");
+  const id = crypto.randomUUID();
+  const user = await db.user.create({ data: { email: id + "@example.test" } });
+  const org = await db.organization.create({ data: { name: "Test", slug: id, members: { create: { userId: user.id, role: "OWNER" } } } });
+  const project = await db.project.create({ data: { name: "Test", domain: id + ".example.test", organizationId: org.id,
+    originalLang: "de", languages: { create: { langCode: "en" } } }, include: { languages: true } });
+  const projectId = project.id;
+  t.after(async () => {
+    await db.apiIdempotencyRecord.deleteMany({ where: { OR: [{ scope: { endsWith: projectId } }, { keyHash: digest(projectId) }] } });
+    await db.organization.delete({ where: { id: org.id } });
+    await db.user.delete({ where: { id: user.id } });
+  });
+  await db.glossaryRule.create({ data: { projectId, langFrom: "de", langTo: "en", originalTerm: "Kleber", translatedTerm: "glue" } });
+  for (const [i, originalText] of source.entries()) await db.translation.create({ data: {
+    projectId, originalText, translatedText: old[i], originalHash: computeTranslationHash(originalText, "de", "en"),
+    source: "OPENAI", langFrom: "de", langTo: "en", wordCount: 2,
+    ...(i === 1 ? { contexts: { create: { urlPath: path } } } : {}),
+    ...(i === 4 ? { contexts: { create: [{ urlPath: path }, { urlPath: "/en/other/" }] } } : {}),
+  } });
+  const rows = async () => {
+    const all = await db.translation.findMany({ where: { projectId } });
+    return source.map(s => all.find(row => row.originalText === s)!);
+  };
+  const { rawKey } = await generateApiKey({ projectId, name: "Fixture" });
+  const installation = crypto.randomUUID();
+  const context = digest("neighbors");
+  const state = { cursor: "0", receipt: "", shown: shownOld, copies: new Map<string, string>(), answer: {} as Record<string, string> };
+  const keys = source.map(s => createHash("sha1").update("de|en|" + s).digest("hex"));
+  type Copy = { id: string; count: number; checksum: string; order: number[]; members: { cacheKey: string; text: string }[] };
+  const poll = async (extra: Record<string, string> = {}) => {
+    const query = new URLSearchParams({ cache_after: state.cursor, cache_values: "1", cache_host: project.domain, cache_blocks: "1",
+      cache_ack: "1", cache_chains: "2", chain_install: sha256(installation), chain_generation: project.languages[0].id,
+      block_receipt: state.receipt, cache_editions: "1", edition_receipts: [...state.copies.values()].join(","), ...state.answer, ...extra });
+    const response = await GET(new NextRequest("https://example.test/?" + query, { headers: { authorization: "Bearer " + rawKey } }));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const store = (copy: Copy) => state.copies.set(copy.id, [copy.id, copy.count,
+    digest(copy.order.map(i => [copy.members[i].cacheKey, sha256(copy.members[i].text)]))].join(":"));
+  const receive = async () => {
+    for (let copy: Copy | undefined; (copy = (await poll()).editions?.copy);) store(copy);
+    await poll();
+  };
+  /** Poll the question, render the page, poll the answer. */
+  const render = async (shown = state.shown) => {
+    state.answer = {};
+    const { chainProbe } = await poll();
+    assert.ok(chainProbe, "no question");
+    state.answer = { chain_view: digest([chainProbe.nonce, order.map(i => [keys[i], sha256(shown[i])])]), chain_context: context };
+    await poll();
+  };
+  /** Apply the next event as the plugin does: values and position together. */
+  const apply = async (shown: string[]) => {
+    state.answer = {};
+    const [entry] = (await poll()).cacheInvalidations.entries;
+    Object.assign(state, { cursor: entry.id, receipt: entry.block.receipt, shown });
+    return entry;
+  };
+  const anchor = (await rows())[0].id;
+  const send = (edition: object) => updateEdition(projectId, anchor, user.id,
+    editionPatchSchema.parse({ edition: { installation, context, ...edition } }).edition) as Promise<Copy & Record<string, unknown>>;
+  const page = async (step: string, target: string[], previous?: string) => {
+    const current = await rows();
+    return send({ step, path, order, previous, items: current.map((row, i) => ({
+      translationId: row.id, originalHash: row.originalHash, expectedText: row.translatedText, expectedUpdatedAt: row.updatedAt.toISOString(),
+      ...(i === 4 ? { control: true, paths: ["/en/other/", path] } : { translatedText: target[i],
+        ...(row.translatedText.includes("__DEEPGLOT") ? { shown: "source" } : {}) }),
+    })) });
+  };
+  const stageBoth = async () => {
+    await poll();
+    await page("observe", first);
+    await render();
+    const a = (await page("stage", first)).edition as string;
+    const b = (await page("stage", second, a)).edition as string;
+    return { a, b };
+  };
+  const activate = async (edition: string) => {
+    await send({ step: "observe", edition });
+    await render();
+    return send({ step: "activate", edition });
+  };
+  const denied = (action: Promise<unknown>) => assert.rejects(action, { code: "INVALID_TRANSITION" });
+  const translate = async (cursor: string | null, texts = source) => {
+    const response = await POST(new NextRequest("https://example.test/api/translate", { method: "POST",
+      headers: { authorization: "Bearer " + rawKey, ...(cursor === null ? {} : { "X-Deepglot-Cursor": cursor }) },
+      body: JSON.stringify({ l_from: "de", l_to: "en", words: texts.map(w => ({ w, t: 1 })) }) }));
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  return { db, projectId, org, user, state, rows, poll, store, receive, render, apply, send, page, stageBoth, activate, denied, translate, digest };
+}
+
+test("the first edition waits for durable copies of both, the second for the confirmed first", options, async t => {
+  const f = await fixture(t);
+  const { a, b } = await f.stageBoth();
+  const initial = await f.rows();
+  assert.deepEqual(initial.map(row => row.translatedText), old, "staging must stay hidden");
+  assert.equal(await f.db.urlCacheInvalidation.count({ where: { projectId: f.projectId } }), 0);
+
+  // Both copies arrive one by one, with a checksum over all occurrences.
+  const one = (await f.poll()).editions;
+  assert.deepEqual(one.open, [a, b]);
+  assert.equal(one.copy.id, a);
+  assert.equal(one.copy.count, order.length);
+  assert.deepEqual(one.copy.members.map((m: { text: string }) => m.text), shownFirst);
+  await f.denied(f.activate(a));
+  f.store(one.copy);
+  const two = (await f.poll()).editions;
+  assert.equal(two.copy.id, b);
+  await f.denied(f.send({ step: "observe", edition: a }));
+  // A damaged copy has another checksum, a foreign one another name.
+  f.state.copies.set(b, `${b}:${order.length}:${"0".repeat(64)}`);
+  assert.equal((await f.poll()).editions.copy.id, b);
+  await f.denied(f.send({ step: "observe", edition: a }));
+  f.store(two.copy);
+  assert.equal((await f.poll()).editions.copy, undefined);
+
+  await f.send({ step: "observe", edition: a });
+  await f.denied(f.send({ step: "activate", edition: a }));
+  await f.render([...shownOld.slice(0, 4), "Changed"]);
+  await f.denied(f.send({ step: "activate", edition: a }));
+  await f.denied(f.send({ step: "observe", edition: b }));
+  // The receipts must still be there at the moment of the switch.
+  await f.send({ step: "observe", edition: a });
+  await f.render();
+  const kept = new Map(f.state.copies);
+  f.state.copies.delete(b);
+  await f.poll();
+  await f.denied(f.send({ step: "activate", edition: a }));
+  f.state.copies = kept;
+  await f.poll();
+  assert.equal((await f.poll({ chain_install: sha256("other") })).editions, undefined, "another installation received a copy");
+  await f.denied(f.send({ step: "activate", edition: a }));
+  await f.db.apiIdempotencyRecord.updateMany({ where: { scope: "wordpress-chain-presence-v2", keyHash: f.digest(f.projectId) },
+    data: { leaseExpiresAt: new Date(0) } });
+  await f.poll();
+  assert.deepEqual(await f.rows(), initial);
+
+  const both = await Promise.allSettled([f.send({ step: "activate", edition: a }), f.send({ step: "activate", edition: a })]);
+  assert.ok(both.every(r => r.status === "fulfilled"));
+  assert.equal(await f.db.urlCacheInvalidation.count({ where: { projectId: f.projectId } }), 1);
+  const active = await f.rows();
+  assert.deepEqual(active.map(row => row.translatedText), first);
+  assert.deepEqual(active[4], initial[4], "a control was written");
+  assert.equal(await f.db.translationContentRevision.count({ where: { translation: { projectId: f.projectId } } }), 4);
+
+  // Not yet switched on the site: old texts or nothing, never a provider.
+  const waiting = await f.translate("0");
+  assert.deepEqual(waiting.to_words, [...old.slice(0, 3), "Der Kleber", "At the edge"]);
+  assert.equal(waiting.cache_only, true);
+  assert.deepEqual((await f.translate(null)).to_words, first);
+  // The second edition cannot overtake the unconfirmed first one.
+  await f.denied(f.activate(b));
+  assert.equal((await f.send({ step: "status", edition: a })).state, "active");
+
+  const entry = await f.apply(shownFirst);
+  assert.equal(entry.block.edition, a);
+  assert.deepEqual(entry.block.members.map((m: { value: string }) => m.value), first);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+  await f.poll();
+  assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
+  assert.deepEqual((await f.rows()).map(row => row.translatedText), first, "the second edition followed by itself");
+  // An installation that lost its state must not get the replaced text back.
+  assert.deepEqual((await f.translate("0")).to_words, source);
+
+  await f.activate(b);
+  assert.deepEqual((await f.rows()).map(row => row.translatedText), second);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+  await f.send({ step: "activate", edition: a });
+  assert.deepEqual((await f.rows()).map(row => row.translatedText), second, "a repeated request went back");
+  const late = f.state.cursor;
+  await f.apply([" A rose", ...second.slice(1)]);
+  await f.poll();
+  assert.deepEqual((await f.translate(late)).to_words, first, "a reply to an older page mixed editions");
+  await f.db.apiIdempotencyRecord.updateMany({ where: { scope: `wordpress-edition-switch-v1:${f.projectId}` }, data: { leaseExpiresAt: new Date(0) } });
+  assert.deepEqual((await f.translate(late)).to_words, source);
+  assert.deepEqual((await f.poll()).editions, { open: [b] });
+  assert.equal(await f.db.usageRecord.count({ where: { projectId: f.projectId } }), 0, "a provider was used");
+});
+
+test("changed texts, contexts, rules and copies keep the old state", options, async t => {
+  const f = await fixture(t);
+  await f.poll();
+  await f.page("observe", first);
+  await f.render();
+  await f.denied(f.page("stage", first.with(3, "The adhesive")));
+  await f.denied(f.page("stage", first.with(3, "The __DEEPGLOT_GLOSSARY_0__")));
+  await f.denied(f.page("stage", old.with(3, "Take __DEEPGLOT_GLOSSARY_0__")));
+  await f.denied(f.page("stage", second, "e".repeat(64)));
+  const { a, b } = await f.stageBoth();
+  assert.deepEqual([(await f.page("stage", first)).edition, (await f.page("stage", second, a)).edition], [a, b], "repetition");
+  await f.receive();
+  const ready = async () => { await f.send({ step: "observe", edition: a }); await f.render(); };
+  await ready();
+  const activate = () => f.send({ step: "activate", edition: a });
+  const initial = await f.rows();
+  const [row] = initial;
+  const put = (data: object) => f.db.translation.update({ where: { id: row.id }, data: { updatedAt: row.updatedAt, ...data } });
+  for (const [change, undo] of [
+    [{ translatedText: "Other" }, { translatedText: old[0] }],
+    [{ isManual: true, source: "MANUAL" }, { isManual: false, source: "OPENAI" }],
+    [{ workflowStatus: "APPROVED" }, { workflowStatus: "MACHINE" }],
+    [{ updatedAt: new Date() }, {}],
+  ]) {
+    await put(change);
+    await f.denied(activate());
+    await put(undo);
+  }
+  const elsewhere = { translationId: row.id, urlPath: "/en/other/" };
+  await f.db.translationContext.create({ data: elsewhere });
+  await f.denied(activate());
+  await f.db.translationContext.deleteMany({ where: elsewhere });
+  const rule = await f.db.glossaryRule.create({ data: { projectId: f.projectId, langFrom: "de", langTo: "en", originalTerm: "Rose", translatedTerm: "peony" } });
+  await f.denied(activate());
+  await f.db.glossaryRule.delete({ where: { id: rule.id } });
+  const copy = await f.db.apiIdempotencyRecord.findFirstOrThrow({ where: { keyHash: b } });
+  await f.db.apiIdempotencyRecord.update({ where: { id: copy.id }, data: { responseBody: copy.responseBody!.replace("A rose", "B rose") } });
+  await f.denied(activate());
+  await f.db.apiIdempotencyRecord.update({ where: { id: copy.id }, data: { responseBody: copy.responseBody } });
+  // Another event needs a new observation of the page.
+  const event = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, urlPath: "/en/other/", cacheKey: "f".repeat(40) } });
+  await f.denied(activate());
+  Object.assign(f.state, { cursor: String(event.id), answer: {} });
+  await f.poll();
+  await f.denied(activate());
+  assert.deepEqual(await f.rows(), initial);
+  await ready();
+
+  // A failure after the rows were written leaves nothing behind.
+  await f.db.$executeRawUnsafe(`CREATE OR REPLACE FUNCTION edition_stop() RETURNS trigger AS $$ BEGIN
+    IF NEW."projectId" = '${f.projectId}' THEN RAISE EXCEPTION 'stop'; END IF; RETURN NEW; END $$ LANGUAGE plpgsql`);
+  await f.db.$executeRawUnsafe(`CREATE TRIGGER edition_stop BEFORE INSERT ON "UrlCacheInvalidation" FOR EACH ROW EXECUTE FUNCTION edition_stop()`);
+  try {
+    await assert.rejects(activate());
+  } finally {
+    await f.db.$executeRawUnsafe(`DROP TRIGGER edition_stop ON "UrlCacheInvalidation"`);
+    await f.db.$executeRawUnsafe(`DROP FUNCTION edition_stop()`);
+  }
+  assert.deepEqual(await f.rows(), initial);
+  assert.equal((await f.send({ step: "status", edition: a })).state, "staged");
+  await activate();
+  await f.apply(shownFirst);
+  await f.poll();
+
+  // A manual correction made after the first edition is never overwritten.
+  const { updateProjectTranslationContent } = await import("@/lib/translation-workflow");
+  const [edited] = await f.rows();
+  await updateProjectTranslationContent({ projectId: f.projectId, translationId: edited.id, translatedText: "One rose", actorUserId: f.user.id,
+    actor: { canManage: true, projectMemberId: null, langCode: null }, expectedUpdatedAt: edited.updatedAt });
+  await f.denied(f.activate(b));
+  assert.equal((await f.rows())[0].translatedText, "One rose");
+});
+
+test("a corrected copy replaces the waiting one, and project deletion removes every copy", options, async t => {
+  const f = await fixture(t);
+  const { a, b } = await f.stageBoth();
+  await f.receive();
+  const c = (await f.page("stage", second.with(0, "Our rose"), a)).edition as string;
+  assert.equal((await f.send({ step: "status", edition: b })).state, "withdrawn");
+  await f.denied(f.send({ step: "observe", edition: a }));
+  assert.equal((await f.poll()).editions.copy.id, c);
+  const d = (await f.page("stage", first.with(0, "Every rose"))).edition as string;
+  assert.deepEqual((await f.poll()).editions.open, [d]);
+  await f.denied(f.send({ step: "observe", edition: a }));
+  const { deleteProjectWithAiSpendGuard } = await import("@/lib/ai-budget-project-deletion");
+  await deleteProjectWithAiSpendGuard(f.projectId, f.user.id);
+  assert.equal(await f.db.apiIdempotencyRecord.count({ where: { scope: { endsWith: f.projectId } } }), 0);
+});

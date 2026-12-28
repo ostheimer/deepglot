@@ -7,6 +7,7 @@ import { reserveAiSpend, settleAiSpend } from "@/lib/ai-budget";
 import { preflightTranslationAction } from "@/lib/ai-action-preflight";
 import { currentAiBudgetEnforcementState, selectAiBudgetSpendControl } from "@/lib/ai-budget-enforcement";
 import { validateTranslationProviderConfig } from "@/lib/translation-config";
+import { textsBeforeSwitch } from "@/lib/translation-edition";
 import { recordTranslationContexts } from "@/lib/translation-context";
 import { encodeWordpressCacheInvalidationKey, glossaryDispatchFingerprint, glossaryRuleVersion } from "@/lib/url-operations";
 import { buildTranslationContext } from "@/lib/translation-context-settings";
@@ -335,6 +336,10 @@ export async function executeAuthenticatedTranslateRequest(
         originalHash: { in: hashes.filter(Boolean) },
       },
     });
+    // Only after the rows were read, see textsBeforeSwitch().
+    const beforeSwitch = !forceRetranslate && l_from.toLowerCase() === "de" && l_to.toLowerCase() === "en"
+      ? await textsBeforeSwitch(db, project.id, targetLanguage?.id, req.headers.get("X-Deepglot-Cursor"), texts)
+      : new Map<string, string | null>();
     if (forceRetranslate) {
       for (const cached of cachedTranslations) {
         if (!forceRetranslate.hashes.has(cached.originalHash)) continue;
@@ -400,6 +405,15 @@ export async function executeAuthenticatedTranslateRequest(
 
       const hash = hashes[index];
       const cached = cachedByHash.get(hash);
+      // This page is rendered with an older edition. Never add a part of the
+      // current one, and never ask a provider for it.
+      const earlier = beforeSwitch.get(text);
+      if (earlier !== undefined) {
+        if (earlier === null) withheld.add(index);
+        else cachedWords += wordCount;
+        translatedTexts[index] = earlier ?? text;
+        continue;
+      }
       // Withhold suspect machine hits without turning a read into paid work.
       if (cached && !forceRetranslate?.hashes.has(hash) && !usableSavedText(cached)) {
         withheld.add(index);
