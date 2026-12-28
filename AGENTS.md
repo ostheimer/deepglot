@@ -9,9 +9,10 @@ its main client. Setup and product documentation are in `README.md`; operations 
 Claude Code and Codex both work on this project, independently and at the same time, on different
 issues. (Owner's decision, 2026-12-28; replaces the Codex-only assignment of 2026-12-09)
 
-- **One lead:** the PM in Claude Code decides priorities and resolves conflicts. Once a Claude Code
-  project with its own coordinator exists for Deepglot, the coordinator takes over the lead and this
-  section is updated. Codex has its own PM, who runs the Codex work independently.
+- **One lead:** the PM in Claude Code (chat "PM deepglot" on the owner's Mac) decides priorities and
+  resolves conflicts. Once a Claude Code project with its own coordinator exists for Deepglot, the
+  coordinator takes over the lead and this section is updated. Codex has its own PM (chat
+  "PM deepglot" in Codex), who runs the Codex work independently.
 - **One program per issue:** set `bearbeitung:claude` or `bearbeitung:codex` on the issue before
   starting. Never start on an issue that carries the other label. Without a label an issue belongs to
   the lead; the Codex PM may claim it by setting `bearbeitung:codex` first. Remove the label when done.
