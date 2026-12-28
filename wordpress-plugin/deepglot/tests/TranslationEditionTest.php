@@ -376,6 +376,11 @@ try {
     }
     checkEdition(!isset(unserialize($db[CURSOR])['replay']), 'Replay never ends');
 
+    // The copy of B is lost, too: the replay must not show A again meanwhile.
+    unset($db[CURSOR], $db["deepglot_edition_$idB"]);
+    checkEdition($run($switch(2, $a, $idA), '0'), 'Replay without the copy failed');
+    checkEdition($read() === [$final[1]], 'A replaced edition is shown while the copy of B is missing');
+
     // Matrix: every order of up to four events on two pages that share a
     // text. Whatever is lost afterwards, and at every step of the replay with
     // or without the values of single edits, the latest event decides.

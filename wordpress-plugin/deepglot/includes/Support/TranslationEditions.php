@@ -269,6 +269,8 @@ final class TranslationEditions
             } else {
                 $copies[$path] ??= self::copy($active[$path]['id']) ?? [];
                 if (isset($copies[$path]['texts'][$digest])) $values[$digest] = $copies[$path]['texts'][$digest];
+                // Without its copy the text is unknown, but the replayed one is outdated.
+                elseif ($trusted !== null && $event > $trusted) $values[$digest] = null;
             }
         }
         return $values;
