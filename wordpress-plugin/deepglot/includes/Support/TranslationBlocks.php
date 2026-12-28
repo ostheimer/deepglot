@@ -294,7 +294,7 @@ final class TranslationBlocks
             // Rocket serves a stored page before WordPress starts. Remove the old
             // copies while every request still renders the old group. A failure
             // or an interruption up to here leaves one version everywhere.
-            $switching = ['switching' => $token] + $prior;
+            $switching = ['switching' => true] + $prior;
             if (!self::commit($prior, $switching)) return false;
             if (($paths && !(new TranslationPageCache($options))->purge($paths, true))
                 || !self::commit($switching, $visible)) {
