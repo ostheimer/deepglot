@@ -15,21 +15,6 @@ jobs:
     # Playwright 1.58.2 in the lockfile has browser builds through Ubuntu 24.04.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    services:
-      postgres:
-        # Docker Hub's anonymous pull limit can block CI before checkout.
-        image: public.ecr.aws/docker/library/postgres:16
-        env:
-          POSTGRES_USER: ci
-          POSTGRES_PASSWORD: ci
-          POSTGRES_DB: deepglot
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U ci -d deepglot"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
     env:
       NEXT_TELEMETRY_DISABLED: "1"
       PLAYWRIGHT_WEB_SERVER_COMMAND: "npm run start -- --hostname 127.0.0.1 --port 3000"
@@ -57,6 +42,19 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
+
+      # PostgreSQL 16 ships with the runner image. A service container has to be
+      # pulled first, and anonymous registry limits block CI before checkout.
+      - name: Start PostgreSQL
+        run: |
+          sudo systemctl start postgresql.service
+          timeout 60 bash -c 'until pg_isready -q -h 127.0.0.1 -p 5432; do sleep 1; done'
+          sudo -u postgres psql -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE ci LOGIN SUPERUSER PASSWORD 'ci'" \
+            -c "CREATE DATABASE deepglot OWNER ci"
+          version="$(psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -Atc 'SHOW server_version_num')"
+          echo "PostgreSQL $version"
+          test "${version%????}" = 16
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
