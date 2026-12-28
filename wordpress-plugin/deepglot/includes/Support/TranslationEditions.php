@@ -37,12 +37,21 @@ final class TranslationEditions
         return hash('sha256', (string) preg_replace('~^https?://~i', '', get_site_url()));
     }
 
-    /** Write to the database even if an object cache still knows a lost row. */
-    private static function write(string $name, $value): bool
+    /**
+     * Write to the database even if an object cache still knows a lost row.
+     *
+     * @param callable|null $current Only while this holds. Nothing else is read between check and write.
+     */
+    private static function write(string $name, $value, ?callable $current = null): bool
     {
         TranslationCache::forget($name);
+        $before = $current ? get_option($name, null) : null;
+        if ($current && !$current()) return false;
         update_option($name, $value, false);
-        return TranslationBlocks::stored($name) === $value;
+        if (TranslationBlocks::stored($name) !== $value) return false;
+        if (!$current || $current()) return true;
+        update_option($name, $before, false);
+        return false;
     }
 
     private static function remove(string $id): void
@@ -195,7 +204,10 @@ final class TranslationEditions
     public static function settle($record): bool
     {
         foreach (self::rows() as $entry) {
-            if (array_key_exists('before', $entry)) return self::write(self::ACTIVE, self::entries($record));
+            if (!array_key_exists('before', $entry)) continue;
+            // If the position is lost since it was read, pages may show the new selection by now.
+            return self::write(self::ACTIVE, self::entries($record),
+                $record ? static fn(): bool => TranslationBlocks::currentRecord() === $record : null);
         }
         return true;
     }

@@ -90,9 +90,10 @@ function delete_option($key)
     unset($GLOBALS['db'][$key], $GLOBALS['memory'][$key]);
     return true;
 }
-function wp_cache_get($key, $group)
+function wp_using_ext_object_cache() { return $GLOBALS['shared']; }
+function wp_cache_get($key, $group, $force = false)
 {
-    return $key === 'notoptions' ? array_fill_keys(array_keys($GLOBALS['memory'], null, true), true) : false;
+    return $key === 'notoptions' ? array_fill_keys(array_keys($GLOBALS['memory'], null, true), true) : ($GLOBALS['memory'][$key] ?? false);
 }
 function wp_cache_set($key, $value, $group)
 {

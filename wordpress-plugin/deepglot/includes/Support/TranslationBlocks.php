@@ -287,10 +287,46 @@ final class TranslationBlocks
             if (!flock($writer, LOCK_EX | LOCK_NB)) return false;
             $prior = get_option(self::CURSOR, []);
             return is_array($prior) && self::matchesStorage($prior)
-                && TranslationEditions::settle($prior) && $apply();
+                && self::alignCopy($prior) && TranslationEditions::settle($prior) && $apply();
         } finally {
             fclose($writer);
         }
+    }
+
+    /**
+     * Lost after repair() has looked: pages already show the copy. The next
+     * run brings it back. Until then the feed must not start from the beginning.
+     *
+     * @param mixed $record What this request has read as the position.
+     */
+    public static function awaitsRepair($record): bool
+    {
+        if ($record !== []) return !is_array($record);
+        $copy = self::stored(self::COPY);
+        return is_array($copy) && self::reach($copy) > 0;
+    }
+
+    /** Before a writer decides anything, the copy names the same state as the intact position. */
+    private static function alignCopy(array $prior): bool
+    {
+        global $wpdb;
+        if (!$prior || !isset($wpdb->options) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'update')) return true;
+        $copy = self::stored(self::COPY);
+        // Announced edits stay known until the position names them.
+        if (is_array($copy)) unset($copy['announced']);
+        return $copy === $prior || self::saveCopy($prior, static fn(): bool => self::matchesStorage($prior));
+    }
+
+    /**
+     * The position a persistent object cache still gives to every visitor. What
+     * only this request remembers says nothing about them: they may have seen a
+     * later state since it was read.
+     */
+    private static function sharedRecord(): array
+    {
+        if (!function_exists('wp_using_ext_object_cache') || !wp_using_ext_object_cache()) return [];
+        $record = maybe_unserialize(wp_cache_get(self::CURSOR, 'options', true));
+        return is_array($record) ? $record : [];
     }
 
     /**
@@ -299,9 +335,10 @@ final class TranslationBlocks
      * from the start and pages would show older texts meanwhile.
      *
      * What a shared object cache still knows is what visitors see right now.
-     * Otherwise the copy holds the same state. Only if neither exists does the
-     * feed start again. A running writer is never disturbed: it holds the
-     * lock, and a row is only replaced if it still has the damaged content.
+     * Otherwise they see the copy, whatever this request has read before. Only
+     * if neither exists does the feed start again. A running writer is never
+     * disturbed: it holds the lock, and a row is only replaced if it still has
+     * the damaged content.
      *
      * @return bool False if the position is still lost or damaged. No event may be read then.
      */
@@ -329,8 +366,7 @@ final class TranslationBlocks
                 self::keepCopy($record);
                 return true;
             }
-            $cached = get_option(self::CURSOR, []);
-            $cached = is_array($cached) ? $cached : [];
+            $cached = self::sharedRecord();
             $copy = self::stored(self::COPY);
             // Not readable right now. A damaged copy, however, never becomes readable again.
             if ($copy === false && self::raw(self::COPY) === false) return false;
@@ -347,7 +383,7 @@ final class TranslationBlocks
             if ($known) {
                 $known = self::markReplay($known + ['cursor' => '0']);
                 // Pages use the copy until the position is back, and after another loss.
-                if (!self::saveCopy($known)) return false;
+                if (!self::saveCopy($known, $cached ? static fn(): bool => self::sharedRecord() === $cached : null)) return false;
             }
             if ($raw !== null) {
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
@@ -377,10 +413,7 @@ final class TranslationBlocks
             if (get_option(self::CURSOR, []) === $record) self::commit($record, $record + ['service' => self::service()]);
             return;
         }
-        $copy = self::stored(self::COPY);
-        // Announced edits stay known until the position names them.
-        if (is_array($copy)) unset($copy['announced']);
-        if ($copy !== $record) self::saveCopy($record);
+        self::alignCopy($record);
     }
 
     private static function serviceUrl(): string
@@ -395,11 +428,32 @@ final class TranslationBlocks
         return Client::configurationIdentityFor('any key', self::serviceUrl());
     }
 
-    private static function saveCopy(array $record): bool
+    /**
+     * While the position is lost, pages show the copy. It must then not go back
+     * to a state that was read before the loss.
+     *
+     * @param callable|null $current Whether visitors still see the state this record is based on.
+     */
+    private static function saveCopy(array $record, ?callable $current = null): bool
     {
         TranslationCache::forget(self::COPY);
+        // Read now, so that nothing else is read between the check and the write.
+        $before = get_option(self::COPY, null);
+        if ($current && !$current()) return false;
         update_option(self::COPY, $record, false);
-        return self::stored(self::COPY) === $record;
+        if (self::stored(self::COPY) !== $record) return false;
+        // Lost at exactly this moment: the later state may have been seen.
+        if ($current && is_array($before) && self::reach($before) > self::reach($record) && !$current()) {
+            update_option(self::COPY, $before, false);
+            return false;
+        }
+        return true;
+    }
+
+    /** Last event whose texts a page shows with this record. */
+    private static function reach(array $record): int
+    {
+        return max((int) ($record['cursor'] ?? 0), (int) ($record['selected'] ?? 0));
     }
 
     /**
@@ -439,7 +493,7 @@ final class TranslationBlocks
     {
         global $wpdb;
         if (!$prior || !isset($wpdb->options) || !method_exists($wpdb, 'update')) return true;
-        return self::saveCopy(['announced' => $digests] + $prior);
+        return self::saveCopy(['announced' => $digests] + $prior, static fn(): bool => self::matchesStorage($prior));
     }
 
     /** @return array|null Null if a replaced value could not be removed. */
@@ -581,9 +635,9 @@ final class TranslationBlocks
             // write, the copy is never older than what a visitor has seen.
             $before = self::stored(self::COPY);
             $announced = is_array($before) && isset($before['announced']) ? ['announced' => $before['announced']] : [];
-            if (!self::saveCopy($next)) return false;
+            if (!self::saveCopy($next, static fn(): bool => self::matchesStorage($prior))) return false;
             if (!$prior && get_option(self::CURSOR, false) === false) {
-                if (!add_option(self::CURSOR, $next, '', false)) return false;
+                $changed = add_option(self::CURSOR, $next, '', false);
             } else {
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Compare the complete prior receipt in the same write.
                 $changed = $wpdb->update($wpdb->options,
@@ -592,14 +646,15 @@ final class TranslationBlocks
                     ['%s'], ['%s', '%s']
                 );
                 wp_cache_delete(self::CURSOR, 'options');
-                if ((int) $changed !== 1) {
-                    // The copy must not get ahead of the stored state. If that is
-                    // still the prior one, edits announced for it stay known.
-                    if (is_array($current = self::currentRecord()) && $current) {
-                        self::saveCopy(($current === $prior ? $announced : []) + $current);
-                    }
-                    return false;
+            }
+            if ((int) $changed !== 1) {
+                // The copy must not get ahead of the stored state. If that is
+                // still the prior one, edits announced for it stay known.
+                if (is_array($stored = self::currentRecord()) && $stored) {
+                    self::saveCopy(($stored === $prior ? $announced : []) + $stored,
+                        static fn(): bool => self::matchesStorage($stored));
                 }
+                return false;
             }
         } else {
             if (get_option(self::CURSOR, []) !== $prior) return false;
