@@ -6,9 +6,23 @@ its main client. Setup and product documentation are in `README.md`; operations 
 
 ## Program for this project
 
-This project runs in **Codex**: the PM chat and all work chats live there. No work on this project is
-started from Claude Code. Overlaps with other projects are coordinated through a GitHub issue.
-(Owner's decision, 2026-12-09)
+Claude Code and Codex both work on this project, independently and at the same time, on different
+issues. (Owner's decision, 2026-12-28; replaces the Codex-only assignment of 2026-12-09)
+
+- **One lead:** the PM in Claude Code decides priorities and resolves conflicts. Once a Claude Code
+  project with its own coordinator exists for Deepglot, the coordinator takes over the lead and this
+  section is updated. Codex has its own PM, who runs the Codex work independently.
+- **One program per issue:** set `bearbeitung:claude` or `bearbeitung:codex` on the issue before
+  starting. Never start on an issue that carries the other label. Without a label an issue belongs to
+  the lead; the Codex PM may claim it by setting `bearbeitung:codex` first. Remove the label when done.
+- **Coordination** between the two PMs goes through the GitHub issue or directly from chat to chat.
+  Decisions and evidence always go into the issue. Each work chat uses its own worktree.
+- **Production writes:** only one chat at a time, across both programs. Announce the access in the
+  issue, check the other labelled issues for an open access first, and record the end.
+- **Mac or cloud:** production, database and schema changes, plugin releases, websites and credentials
+  are handled on the owner's Mac only. Cloud sessions take work that can be fully tested inside this
+  repository.
+- Overlaps with other projects are coordinated through a GitHub issue.
 
 ## Stack
 
