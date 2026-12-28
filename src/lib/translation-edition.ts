@@ -51,11 +51,12 @@ const control = z.object({
 }).strict();
 const publicPath = /^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/;
 const internalPath = /^\/en\/wp-(?:admin|includes|json|content)(?:\/|$)/i;
+export const editionPath = z.string().max(2048).regex(publicPath).refine(path => !internalPath.test(path));
 const site = { installation: z.string().uuid(), context: hash };
 
 const pageSchema = z.object({
   step: z.enum(["observe", "stage"]), ...site,
-  path: z.string().max(2048).regex(publicPath).refine(path => !internalPath.test(path)),
+  path: editionPath,
   // Every occurrence on the page in reading order, including repetitions.
   order: z.array(z.number().int().min(0).max(127)).min(1).max(256),
   previous: hash.optional(),
@@ -385,7 +386,7 @@ async function checkObservation(tx: Prisma.TransactionClient, projectId: string,
   if (probe.after !== String(client.head?.id ?? 0) || client.chain.view !== digest([probe.nonce, shown])) reject();
 }
 
-const editionKey = (projectId: string, path: string) => blockPrefix + digest(["edition1", projectId, path]);
+export const editionKey = (projectId: string, path: string) => blockPrefix + digest(["edition1", projectId, path]);
 type Client = Awaited<ReturnType<typeof openInstallation>>;
 
 async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserId: string, client: Client, input: Page) {
