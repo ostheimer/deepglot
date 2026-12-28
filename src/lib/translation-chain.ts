@@ -15,32 +15,34 @@ type Write = {
   row: Translation; target: string; plan: NonNullable<ReturnType<typeof reversalFor>>;
 };
 
-function reject(): never {
+export function reject(): never {
   throw new TranslationWorkflowError("INVALID_TRANSITION", "The page, receipt or checked selection no longer matches.");
 }
 
 // Match HtmlTranslator::withSourceSpacing. Only hashes of rendered strings
 // cross the observation boundary. Repeated positions are not deduplicated.
-export function displayHash(source: string, value: string) {
+export function displayText(source: string, value: string) {
   const edge = /(^[\p{Z}\t-\r\u0085]+|[\p{Z}\t-\r\u0085]+$)/gu;
   const core = value.replace(edge, "");
-  const display = source === value || !core ? source :
+  return source === value || !core ? source :
     (source.match(/^[\p{Z}\t-\r\u0085]*/u)?.[0] ?? "") + core +
     (source.match(/[\p{Z}\t-\r\u0085]*$/u)?.[0] ?? "");
-  return createHash("sha256").update(display).digest("hex");
+}
+export function displayHash(source: string, value: string) {
+  return createHash("sha256").update(displayText(source, value)).digest("hex");
 }
 
 // Only for the unassigned machine subset checked below. Lock once and
 // record the same per-item history, manual counters and audit attribution
 // without multiplying database round trips by the number of segments.
-async function saveChain(tx: Prisma.TransactionClient, projectId: string, organizationId: string,
-  actorUserId: string, writes: Write[], undo: boolean) {
+export async function saveRows(tx: Prisma.TransactionClient, projectId: string, organizationId: string,
+  actorUserId: string, writes: Write[], isManual: boolean, kind: string) {
   const values = writes.map(({ row, target, plan }) => Prisma.sql`(
     ${row.id}, ${target}, ${plan.source}::"TranslationSource", ${row.updatedAt}::timestamp
   )`);
   const changed = await tx.$queryRaw<Translation[]>`
     UPDATE "Translation" AS t
-    SET "translatedText" = v.target, "isManual" = ${!undo}, source = v.provider,
+    SET "translatedText" = v.target, "isManual" = ${isManual}, source = v.provider,
         "updatedAt" = greatest(t."updatedAt" + interval '1 millisecond', clock_timestamp() AT TIME ZONE 'UTC')
     FROM (VALUES ${Prisma.join(values)}) AS v(id, target, provider, previous)
     WHERE t.id = v.id AND t."projectId" = ${projectId} AND t."updatedAt" = v.previous
@@ -58,9 +60,32 @@ async function saveChain(tx: Prisma.TransactionClient, projectId: string, organi
   })) });
   await tx.auditEvent.createMany({ data: saved.map(row => ({
     organizationId, projectId, projectIdSnapshot: projectId, actorUserId, category: "translation",
-    action: "translation.content_updated", metadata: { affectedId: row.id, kind: undo ? "restored" : "reversible" },
+    action: "translation.content_updated", metadata: { affectedId: row.id, kind },
   })) });
   return saved.map(row => ({ translationId: row.id, updatedAt: row.updatedAt }));
+}
+
+/** Lock the project and accept only the one installation that has applied the latest event. */
+export async function openInstallation(
+  tx: Prisma.TransactionClient, projectId: string, actorUserId: string, installation: string,
+) {
+  if (!actorUserId || !await canManageProjectForWrite(tx, actorUserId, projectId))
+    throw new TranslationWorkflowError("FORBIDDEN", "A current project manager is required.");
+  if (!await lockAndValidateProjectLanguageWrite(tx, {
+    projectId, sourceLanguages: ["de"], targetLanguages: ["en"],
+  })) reject();
+  const client = await acknowledgedHead(tx, projectId);
+  if (!client?.chain) reject();
+  const { chain } = client;
+  // The manager obtains this public installation identifier independently
+  // on the site. Runtime requests only disclose its one-way digest.
+  const expected = createHash("sha256").update(installation).digest("hex");
+  if (chain.install !== digest([client.site, chain.generation, expected])) reject();
+  const language = await tx.projectLanguage.findFirst({ where: {
+    projectId, id: chain.generation, langCode: "en", isActive: true, isVisible: true,
+  } });
+  if (!language || await tx.webhookEndpoint.findFirst({ where: { projectId, enabled: true }, select: { id: true } })) reject();
+  return { ...client, chain };
 }
 
 export async function updateChain(projectId: string, anchor: string, actorUserId: string, input: Input) {
@@ -69,22 +94,8 @@ export async function updateChain(projectId: string, anchor: string, actorUserId
   if (block[0].translationId !== anchor || !("translatedText" in block[0])) reject();
   const undo = !!block[0].undoRevisionId;
   return db.$transaction(async tx => {
-    if (!actorUserId || !await canManageProjectForWrite(tx, actorUserId, projectId))
-      throw new TranslationWorkflowError("FORBIDDEN", "A current project manager is required.");
-    if (!await lockAndValidateProjectLanguageWrite(tx, {
-      projectId, sourceLanguages: ["de"], targetLanguages: ["en"],
-    })) reject();
-    const client = await acknowledgedHead(tx, projectId);
-    if (!client?.chain) reject();
+    const client = await openInstallation(tx, projectId, actorUserId, input.chain.installation);
     const { install, generation, view, context } = client.chain;
-    // The manager obtains this public installation identifier independently
-    // on the site. Runtime requests only disclose its one-way digest.
-    const expected = createHash("sha256").update(input.chain.installation).digest("hex");
-    if (install !== digest([client.site, generation, expected])) reject();
-    const language = await tx.projectLanguage.findFirst({ where: {
-      projectId, id: generation, langCode: "en", isActive: true, isVisible: true,
-    } });
-    if (!language || await tx.webhookEndpoint.findFirst({ where: { projectId, enabled: true }, select: { id: true } })) reject();
     const ids = block.map(item => item.translationId);
     const locked = await tx.$queryRaw<{ id: string }[]>`
       SELECT id FROM "Translation" WHERE "projectId" = ${projectId} AND id IN (${Prisma.join(ids)})
@@ -178,7 +189,7 @@ export async function updateChain(projectId: string, anchor: string, actorUserId
     if (step === "edit" && missing.length) {
       await tx.translationContext.createMany({ data: missing.map(translationId => ({ translationId, urlPath: path })) });
     }
-    const changes = step === "prepare" ? [] : await saveChain(tx, projectId, org, actorUserId, writes, undo);
+    const changes = step === "prepare" ? [] : await saveRows(tx, projectId, org, actorUserId, writes, !undo, undo ? "restored" : "reversible");
     if (!await publishBlock(tx, projectId, cacheKey, {
       stage: step, client: client.identity, site: client.site, chain: { install, generation, context },
       writes: writes.map(w => w.row.id), ids, path, intent,

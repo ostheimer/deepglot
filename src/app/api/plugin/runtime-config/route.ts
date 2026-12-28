@@ -12,6 +12,7 @@ import { MAX_RUNTIME_MEDIA_REPLACEMENTS } from "@/lib/media-replacements";
 import { apiProblem } from "@/lib/problem-details";
 import { buildProjectRuntimeSettings } from "@/lib/project-general-settings";
 import { acknowledgePage, activeProbe } from "@/lib/wordpress-block";
+import { pendingEdition } from "@/lib/translation-edition";
 import { wordpressCacheEvents } from "@/lib/wordpress-cache-events";
 import {
   PLUGIN_RATE_LIMIT_SCOPE,
@@ -191,6 +192,8 @@ export async function GET(request: NextRequest) {
     return NextResponse.json({
       chainProbe: await activeProbe(db, apiKey.projectId, acceptsBlocks, position),
       cacheInvalidations,
+      editions: query.get("cache_editions") === "1"
+        ? await pendingEdition(db, apiKey.projectId, acceptsBlocks) : undefined,
       exclusions,
       mediaReplacements,
       pageViewsEnabled:

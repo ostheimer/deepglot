@@ -5,6 +5,7 @@ import { safeValue, sourceDisplayAllowed } from "./translation-reversal";
 import { canonicalSiteIdentity, hasRuntimeSyncDomainConflict } from "./plugin-settings-sync";
 import { computeTranslationHash } from "./translation-hash";
 import { wordpressCacheKey } from "./url-operations";
+import { confirmSwitches, editionContent, parseEditionReceipts } from "./translation-edition";
 
 export const blockPrefix = "block1:";
 const scope = "wordpress-block-ack-v1";
@@ -36,6 +37,8 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const installation = z.object({
   install: hash, generation: z.string().min(1).max(128),
   view: hash.nullable(), context: hash.nullable(),
+  // Editions this installation has stored and just read back.
+  editions: z.array(z.string().max(140)).default([]),
 });
 export type ChainClient = z.infer<typeof installation>;
 export type BlockClient = { chain?: ChainClient; identity: string; site: string; synced: boolean; retireOnly?: boolean; pausedGeneration?: string };
@@ -108,6 +111,7 @@ export async function acknowledgePage(
       install: digest([client.site, english.id, id]), generation: english.id,
       view: hash.safeParse(query.get("chain_view")).data ?? null,
       context: hash.safeParse(query.get("chain_context")).data ?? null,
+      editions: query.get("cache_editions") === "1" ? parseEditionReceipts(query.get("edition_receipts")) : [],
     } : undefined;
   const fields = {
     responseBody: chain ? JSON.stringify(chain) : null,
@@ -117,6 +121,7 @@ export async function acknowledgePage(
   await db.apiIdempotencyRecord.upsert({
     where: { scope_keyHash: identity }, create: { ...identity, ...fields }, update: fields,
   });
+  if (chain) await confirmSwitches(db, key.projectId, cursor);
   return { ...client, chain };
 }
 
@@ -181,7 +186,8 @@ export async function acknowledgedHead(tx: Prisma.TransactionClient, projectId: 
 
 const manifest = z.object({
   chain: z.object({ install: hash, generation: z.string().min(1).max(128), context: hash }).optional(),
-  stage: z.enum(["prepare", "edit", "restore"]),
+  stage: z.enum(["prepare", "edit", "restore", "editorial"]),
+  edition: hash.optional(),
   path: z.string().max(2048),
   ids: z.array(z.string().max(128)).min(1).max(128),
   versions: z.array(z.string().length(64)).min(1).max(128),
@@ -195,6 +201,7 @@ const manifest = z.object({
   [m.contexts, m.versions, m.keys].every(list => list.length === m.ids.length));
 type Event = { id: bigint; cacheKey: string; urlPath: string };
 type Reader = Pick<Prisma.TransactionClient, "translation" | "$queryRaw">;
+type FeedReader = Reader & Pick<Prisma.TransactionClient, "apiIdempotencyRecord" | "translationContext">;
 function pageProof(event: Event) {
   return digest([String(event.id), event.cacheKey, event.urlPath]);
 }
@@ -236,7 +243,7 @@ async function snapshot(
     const [revision] = row.contentRevisions;
     if (plan.versions && version !== plan.versions[index] && !(
       row.isManual && row.source === "MANUAL" && revision?.actorUserId &&
-      !revision.id.startsWith("correct2_") && revision.afterText === row.translatedText
+      !/^(?:correct2|edition1)_/.test(revision.id) && revision.afterText === row.translatedText
     )) return null;
     versions.push(version);
     const cacheKey = wordpressCacheKey("de", "en", row.originalText);
@@ -251,23 +258,28 @@ async function snapshot(
   return { versions, members };
 }
 
+/** Two groups may share an unchanged control, never a write. */
+export async function blockOverlap(
+  tx: Prisma.TransactionClient, projectId: string, cacheKey: string, writes: string[], ids: string[],
+) {
+  const overlap = await tx.$queryRaw<{ id: bigint }[]>`
+    SELECT id FROM "UrlCacheInvalidation"
+    WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
+      AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
+        ("urlPath"::jsonb->'ids') ?| ${writes}::text[] OR
+        ("urlPath"::jsonb->'writes') ?| ${ids}::text[]
+      ELSE false END LIMIT 1
+  `;
+  return overlap.length > 0;
+}
+
 export async function publishBlock(
   tx: Prisma.TransactionClient, projectId: string, cacheKey: string,
   plan: Omit<z.infer<typeof manifest>, "versions" | "keys">,
 ) {
   // Under the project lock, reserve each changed member for one group.
-  // Two groups may share an unchanged control, never a write.
-  if (plan.stage === "prepare") {
-    const overlap = await tx.$queryRaw<{ id: bigint }[]>`
-      SELECT id FROM "UrlCacheInvalidation"
-      WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
-        AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
-          ("urlPath"::jsonb->'ids') ?| ${plan.writes}::text[] OR
-          ("urlPath"::jsonb->'writes') ?| ${plan.ids}::text[]
-        ELSE false END LIMIT 1
-    `;
-    if (overlap.length) return false;
-  }
+  if ((plan.stage === "prepare" || plan.stage === "editorial") &&
+      await blockOverlap(tx, projectId, cacheKey, plan.writes, plan.ids)) return false;
   const current = await snapshot(tx, projectId, plan);
   if (!current) return false;
   const urlPath = JSON.stringify({ ...plan, versions: current.versions, keys: current.members.map(member => member.cacheKey) });
@@ -294,7 +306,42 @@ async function removedGeneration(db: Reader, projectId: string, event: Event, id
   return !!retired;
 }
 
-export async function blockPage(db: Reader, projectId: string, event: Event, client: BlockClient) {
+function chainParts(event: Event, path: string, receipt: string, generation: string,
+  members: { cacheKey: string; value?: string; useSource?: true }[]) {
+  const parts: string[] = [];
+  for (let i = 0; i < members.length; i += 16) {
+    const part = members.slice(i, i + 16).map(m => [m.cacheKey, m.useSource ? "source" :
+      createHash("sha256").update(m.value!).digest("hex")]);
+    parts.push(digest([String(event.id), path, receipt, generation, members.length, i / 16, part]));
+  }
+  return parts;
+}
+
+// An activated edition belongs to the page, not only to the installation that
+// confirmed it. A rebuilt site of the same project may receive it as a whole.
+async function editionPage(db: FeedReader, projectId: string, event: Event, client: BlockClient,
+  plan: z.infer<typeof manifest>, edition: string) {
+  if (!sameClient(plan, client)) return null;
+  if (await removedGeneration(db, projectId, event, plan.ids)) return "retired" as const;
+  if (client.pausedGeneration) return { pausedGeneration: client.pausedGeneration };
+  const generation = plan.chain?.generation;
+  if (!generation || client.chain?.generation !== generation) return null;
+  const content = await editionContent(db, projectId, edition);
+  if (!content) return null;
+  const { otherPaths } = content;
+  const members: { cacheKey: string; value?: string; useSource?: true }[] = content.members;
+  const receipt = pageProof(event);
+  return {
+    id: String(event.id), urlPath: plan.path, targetLang: "en",
+    cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
+    block: { version: 2, sourceLang: "de", receipt, generation, edition, otherPaths,
+      parts: chainParts(event, plan.path, receipt, generation, members), count: members.length, members },
+  };
+}
+
+export async function blockPage(db: FeedReader, projectId: string, event: Event, client: BlockClient) {
+  const own = readManifest(event);
+  if (own?.edition) return editionPage(db, projectId, event, client, own, own.edition);
   const [latest] = await db.$queryRaw<Event[]>`
     SELECT id, "cacheKey", "urlPath" FROM "UrlCacheInvalidation"
     WHERE "projectId" = ${projectId} AND "cacheKey" = ${event.cacheKey}
@@ -329,19 +376,12 @@ export async function blockPage(db: Reader, projectId: string, event: Event, cli
     return deleted ? "deleted" as const : null;
   }
   const receipt = pageProof(event);
-  const parts: string[] = [];
-  if (plan.chain) {
-    for (let i = 0; i < current.members.length; i += 16) {
-      const part = current.members.slice(i, i + 16).map(m => [m.cacheKey, m.useSource ? "source" :
-        createHash("sha256").update(m.value!).digest("hex")]);
-      parts.push(digest([String(event.id), plan.path, receipt, plan.chain.generation, current.members.length, i / 16, part]));
-    }
-  }
   return {
     id: String(event.id), urlPath: plan.path, targetLang: "en",
     cacheKey: wordpressCacheKey("de", "en", event.cacheKey),
     block: { version: plan.chain ? 2 : 1, sourceLang: "de", receipt,
-      ...(plan.chain ? { generation: plan.chain.generation, parts } : {}),
+      ...(plan.chain ? { generation: plan.chain.generation,
+        parts: chainParts(event, plan.path, receipt, plan.chain.generation, current.members) } : {}),
       count: current.members.length, members: current.members },
   };
 }
