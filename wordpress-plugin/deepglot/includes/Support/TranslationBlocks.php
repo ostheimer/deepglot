@@ -135,7 +135,7 @@ final class TranslationBlocks
     }
 
     /** get_option may still hold the state before another request committed. */
-    private static function stored(string $name)
+    public static function stored(string $name)
     {
         global $wpdb;
         if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var')) return get_option($name, null);
@@ -277,7 +277,7 @@ final class TranslationBlocks
      * hazard: a lost or damaged group must become a miss, never an old text.
      */
     public static function publish(
-        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = []
+        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = [], ?callable $select = null
     ): bool {
         $known = self::fences();
         // Groups stored by an older plugin version have no token yet, even if a list exists.
@@ -311,8 +311,10 @@ final class TranslationBlocks
             update_option(Client::BLOCK_OWNER, $owner, false);
             if (get_option(Client::BLOCK_OWNER, null) !== $owner) return false;
         }
+        TranslationCache::forget(self::FENCE_COPY);
         update_option(self::FENCE_COPY, $fence, false);
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
+        if ($select && !$select()) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
@@ -405,6 +407,7 @@ final class TranslationBlocks
             unset($next['blockReceipt'], $next['switching']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
+            $next = self::markReplay($next);
             if (($fence = self::fences()) !== null) $next['fence'] = $fence;
             return self::commit($prior, $next);
         }
@@ -439,6 +442,14 @@ final class TranslationBlocks
             }
         }
         if ($chain && !self::completeChain($block, $id, $path)) return false;
+        $edition = $block['edition'] ?? null;
+        if ($edition !== null && (!$chain || !is_string($edition) || !preg_match('/^[a-f0-9]{64}$/D', $edition))) return false;
+        $paths = [$path];
+        foreach ($edition !== null ? (array) ($block['otherPaths'] ?? []) : [] as $other) {
+            // Hints only: the page of the edition is always purged.
+            if (count($paths) <= 100 && is_string($other) && strlen($other) <= 2048
+                && preg_match('~^/en/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9_-]*$~D', $other)) $paths[] = $other;
+        }
         $existing = self::values($next);
         if (!empty($next['blocks']) && !$existing) return false;
         // Keep the old cursor until the exact page has been invalidated. An
@@ -448,9 +459,23 @@ final class TranslationBlocks
         $next['blockGeneration'] = self::englishGeneration();
         unset($next['resumeGeneration']);
         unset($next['blockReceipt'], $next['switching']);
+        $digests = array_map('strval', array_keys($changes));
+        if ($edition === null && !TranslationEditions::edit(
+            array_map(static fn($value) => [(int) $id, $value], $changes)
+        )) return false;
+        $next = self::markReplay(['cursor' => $id] + $next);
         $finished = $next;
-        $finished['cursor'] = $id;
+        $next['cursor'] = $cursor;
         $finished['blockReceipt'] = $block['receipt'];
-        return self::publish($prior, $next, $finished, $options, ['en' => [$path]], array_map('strval', array_keys($changes)));
+        return self::publish($prior, $next, $finished, $options, ['en' => array_values(array_unique($paths))], $digests,
+            $edition === null ? null : static fn() => TranslationEditions::select($edition, $path, (int) $id, $digests));
+    }
+
+    /** Until a replay has caught up, readers use the copies of the selected editions. */
+    public static function markReplay(array $record): array
+    {
+        unset($record['replay']);
+        if (TranslationEditions::position() > (int) $record['cursor']) $record['replay'] = true;
+        return $record;
     }
 }

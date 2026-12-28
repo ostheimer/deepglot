@@ -105,6 +105,7 @@ namespace {
     require_once __DIR__ . '/../includes/Config/Options.php';
     require_once __DIR__ . '/../includes/Api/Client.php';
     require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+    require_once __DIR__ . '/../includes/Support/TranslationEditions.php';
 
     use Deepglot\Api\Client;
     use Deepglot\Config\Options;

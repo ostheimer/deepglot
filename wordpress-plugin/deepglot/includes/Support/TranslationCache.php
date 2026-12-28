@@ -81,7 +81,21 @@ class TranslationCache
 
     public static function forgetCursor(): void
     {
-        wp_cache_delete(self::CURSOR_OPTION, 'options');
+        self::forget(self::CURSOR_OPTION);
+    }
+
+    /** Read this option from the database next time. */
+    public static function forget(string $name): void
+    {
+        if (!function_exists('wp_cache_delete')) return;
+        wp_cache_delete($name, 'options');
+        // The first group of a site creates the option while this request
+        // still remembers that it does not exist.
+        $absent = function_exists('wp_cache_get') ? wp_cache_get('notoptions', 'options') : null;
+        if (is_array($absent) && isset($absent[$name])) {
+            unset($absent[$name]);
+            wp_cache_set('notoptions', $absent, 'options');
+        }
     }
 
     private function currentFences(): array
@@ -209,6 +223,36 @@ class TranslationCache
      * @return array<string, string>
      */
     public function getMany(array $texts, string $sourceLang, string $targetLang): array
+    {
+        if ($sourceLang !== 'de' || $targetLang !== 'en' || !function_exists('get_option')
+            || !class_exists(TranslationBlocks::class)) return $this->readMany($texts, $sourceLang, $targetLang);
+        // Single values are read one after the other. If their texts become a
+        // group meanwhile, the remaining ones are gone. Only then, and for a
+        // page with new texts, look once for a later selection and read the
+        // whole page again from it. A complete page costs no additional query.
+        for ($attempt = 0; ; $attempt++) {
+            $record = get_option(self::CURSOR_OPTION, []);
+            $hits = $this->readMany($texts, $sourceLang, $targetLang);
+            $missing = [];
+            foreach ($texts as $text) if (!isset($hits[$text])) $missing[sha1('de|en|' . $text)] = true;
+            if (!$missing || $attempt === 3) break;
+            $current = TranslationBlocks::currentRecord();
+            if (!is_array($current) || $current === $record) break;
+            self::forgetCursor();
+        }
+        $trusted = TranslationEditions::trusted($record);
+        if ($missing || $trusted !== null) {
+            $sources = [];
+            foreach ($texts as $text) $sources[sha1('de|en|' . $text)] = (string) $text;
+            foreach (TranslationEditions::values($sources, $missing, $trusted) as $digest => $value) {
+                if ($value === null) unset($hits[$sources[$digest]]);
+                else $hits[$sources[$digest]] = $value;
+            }
+        }
+        return $hits;
+    }
+
+    private function readMany(array $texts, string $sourceLang, string $targetLang): array
     {
         $hits = [];
         // Pin one version for the entire DOM, even with a shared object cache.

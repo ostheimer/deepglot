@@ -8,6 +8,7 @@ use Deepglot\Support\TranslationWarmer;
 use Deepglot\Support\TranslationCache;
 use Deepglot\Support\TranslationBlocks;
 use Deepglot\Support\TranslationChain;
+use Deepglot\Support\TranslationEditions;
 use Deepglot\Support\TranslationPageCache;
 
 class SettingsSync
@@ -318,6 +319,10 @@ class SettingsSync
         }
 
         if ($applied) {
+            if ($apiKeyOverride === null && $baseUrlOverride === null && isset($runtimeConfig['editions'])
+                && TranslationEditions::accept($runtimeConfig['editions'])) {
+                $this->scheduleCacheInvalidationDrain($identity);
+            }
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
             $probe = $apiKeyOverride === null && $baseUrlOverride === null ? ($runtimeConfig['chainProbe'] ?? null) : null;
             if (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
@@ -413,11 +418,15 @@ class SettingsSync
                 if (preg_match('/^\d{1,20}$/D', $cursor) !== 1) return;
                 $runtimeConfig = $this->client->fetchRuntimeConfig();
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
+                // Confirm a new copy with the next poll of this run.
+                $copied = is_array($runtimeConfig) && isset($runtimeConfig['editions'])
+                    && TranslationEditions::accept($runtimeConfig['editions']);
                 if (is_wp_error($runtimeConfig) || !is_array($runtimeConfig)
                     || !$this->applyCacheInvalidations($runtimeConfig, $identity, $cursor)) {
                     $this->scheduleCacheInvalidationDrain($identity, 60);
                     return;
                 }
+                if ($copied) continue;
                 if (empty($runtimeConfig['cacheInvalidations']['hasMore'])
                     && !isset($runtimeConfig['cacheInvalidations']['entries'][0]['block'])) return;
                 $advanced = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
@@ -502,6 +511,16 @@ class SettingsSync
                 $receipt['resumeGeneration'] = $prior['resumeGeneration'];
             }
             if (($fence = TranslationBlocks::fences()) !== null) $receipt['fence'] = $fence;
+            $edits = [];
+            foreach ($batch['entries'] as $entry) {
+                if (($entry['targetLang'] ?? 'en') !== 'en') continue;
+                // Also while English is paused: its editions return unchanged.
+                $data = $entry['replacement'] ?? [];
+                $value = ($data['sourceLang'] ?? null) === 'de' ? $data['value'] : null;
+                $edits[$entry['cacheKey']] = [(int) $entry['id'], is_string($value) ? base64_encode($value) : false];
+            }
+            if (!TranslationEditions::edit($edits)) return false;
+            $receipt = TranslationBlocks::markReplay($receipt);
             $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;

@@ -13,7 +13,7 @@ final class TranslationChain
     public const PROBE = 'deepglot_chain_probe';
     private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
 
-    private static function instance(bool $create = false): string
+    public static function instance(bool $create = false): string
     {
         $uuid = get_option(self::INSTALL, '');
         if ($uuid === '' && $create && function_exists('wp_generate_uuid4') && function_exists('add_option')) {
@@ -26,7 +26,7 @@ final class TranslationChain
 
     private static function binding(string $identity, string $instance): string
     {
-        return hash('sha256', $identity . '|' . $instance . '|' . get_site_url());
+        return hash('sha256', $identity . '|' . $instance . '|' . TranslationEditions::site());
     }
 
     public static function query(string $identity, string $cursor): string
