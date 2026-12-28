@@ -49,16 +49,18 @@ async function fixture(t: TestContext) {
     ...(i === 4 ? { contexts: { create: [{ urlPath: path }, { urlPath: "/en/other/" }] } } : {}),
   } }); };
   await translations();
+  /** The page all following steps are about. */
+  let article = { path, source, order };
   const rows = async () => {
     const all = await db.translation.findMany({ where: { projectId } });
-    return source.map(s => all.find(row => row.originalText === s)!);
+    return article.source.map(s => all.find(row => row.originalText === s)!);
   };
   const { rawKey } = await generateApiKey({ projectId, name: "Fixture" });
   let installation = crypto.randomUUID();
   let generation = project.languages[0].id;
   const context = digest("neighbors");
   const state = { cursor: "0", receipt: "", shown: shownOld, copies: new Map<string, string>(), answer: {} as Record<string, string> };
-  const keys = source.map(s => createHash("sha1").update("de|en|" + s).digest("hex"));
+  const key = (index: number) => createHash("sha1").update("de|en|" + article.source[index]).digest("hex");
   type Copy = { id: string; count: number; checksum: string; order: number[]; members: { cacheKey: string; text: string }[] };
   const poll = async (extra: Record<string, string> = {}) => {
     const query = new URLSearchParams({ cache_after: state.cursor, cache_values: "1", cache_host: project.domain, cache_blocks: "1",
@@ -79,7 +81,7 @@ async function fixture(t: TestContext) {
     state.answer = {};
     const { chainProbe } = await poll();
     assert.ok(chainProbe, "no question");
-    state.answer = { chain_view: digest([chainProbe.nonce, order.map(i => [keys[i], sha256(shown[i])])]), chain_context: context };
+    state.answer = { chain_view: digest([chainProbe.nonce, article.order.map(i => [key(i), sha256(shown[i])])]), chain_context: context };
     await poll();
   };
   /** Apply the next event as the plugin does: values and position together. */
@@ -93,7 +95,7 @@ async function fixture(t: TestContext) {
     editionPatchSchema.parse({ edition: { installation, context, ...edition } }).edition) as Promise<Copy & Record<string, unknown>>;
   const page = async (step: string, target: string[], previous?: string) => {
     const current = await rows();
-    return send({ step, path, order, previous, items: current.map((row, i) => ({
+    return send({ step, path: article.path, order: article.order, previous, items: current.map((row, i) => ({
       translationId: row.id, originalHash: row.originalHash, expectedText: row.translatedText, expectedUpdatedAt: row.updatedAt.toISOString(),
       ...(i === 4 ? { control: true, paths: ["/en/other/", path] } : { translatedText: target[i],
         ...(row.translatedText.includes("__DEEPGLOT") ? { shown: "source" } : {}) }),
@@ -120,6 +122,14 @@ async function fixture(t: TestContext) {
     assert.equal(response.status, 200);
     return response.json();
   };
+  /** Continue with another page that has texts of its own. */
+  const openArticle = async (next: typeof article, texts: string[]) => {
+    article = next;
+    for (const [i, originalText] of next.source.entries()) await db.translation.create({ data: {
+      projectId, originalText, translatedText: texts[i], originalHash: computeTranslationHash(originalText, "de", "en"),
+      source: "OPENAI", langFrom: "de", langTo: "en", wordCount: 2 } });
+    Object.assign(state, { shown: texts, answer: {} });
+  };
   /** The site was rebuilt: new identifier, no position, no copies. */
   const rebuild = async () => {
     installation = crypto.randomUUID();
@@ -136,7 +146,7 @@ async function fixture(t: TestContext) {
     Object.assign(state, { receipt: "", shown: shownOld.with(3, "Der Kleber"), copies: new Map(), answer: {} });
     await db.apiIdempotencyRecord.updateMany({ where: { keyHash: digest(projectId) }, data: { leaseExpiresAt: new Date(0), expiresAt: new Date(0) } });
   };
-  return { recreate, rebuild, db, projectId, org, user, state, rows, poll, store, receive, render, apply, send, page, stageBoth, activate, denied, translate, digest };
+  return { recreate, rebuild, openArticle, db, projectId, org, user, state, rows, poll, store, receive, render, apply, send, page, stageBoth, activate, denied, translate, digest };
 }
 
 test("the first edition waits for durable copies of both, the second for the confirmed first", options, async t => {
@@ -483,4 +493,119 @@ test("texts of an earlier group are refused before anything is stored", options,
   await f.denied(f.page("observe", first));
   await f.db.urlCacheInvalidation.delete({ where: { id: group.id } });
   await f.page("observe", first);
+});
+
+test("an installation that loses its state before the first confirmation never gets the replaced text back", options, async t => {
+  const f = await fixture(t);
+  const { updateProjectTranslationContent } = await import("@/lib/translation-workflow");
+  await f.poll();
+  // Two ordinary single events before the edition, the last one right before it.
+  const row = (await f.rows())[1];
+  const base = { projectId: f.projectId, translationId: row.id, actorUserId: f.user.id,
+    actor: { canManage: true, projectMemberId: null, langCode: null } };
+  const saved = await updateProjectTranslationContent({ ...base, translatedText: "Temporary", expectedUpdatedAt: row.updatedAt,
+    reversible: { originalHash: row.originalHash, paths: [path] } });
+  const revision = await f.db.translationContentRevision.findFirstOrThrow({ where: { translationId: row.id }, orderBy: { createdAt: "desc" } });
+  await updateProjectTranslationContent({ ...base, translatedText: row.translatedText, expectedUpdatedAt: saved.updatedAt, undoRevisionId: revision.id });
+  const singles = (await f.poll()).cacheInvalidations.entries as { id: string; replacement?: object }[];
+  assert.equal(singles.length, 2);
+  assert.ok(singles.every(entry => entry.replacement));
+  const [early, head] = singles.map(entry => entry.id);
+  Object.assign(f.state, { cursor: head, receipt: "", answer: {} });
+
+  const { a } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  const before = [...old.slice(0, 3), "Der Kleber", "At the edge"];
+  // Nobody has received the edition yet, so every older page is still right.
+  for (const cursor of ["0", early, head]) assert.deepEqual((await f.translate(cursor)).to_words, before);
+  await f.apply(shownFirst);
+  // Pages that were started right before the switch are finished as a whole.
+  assert.deepEqual((await f.translate(head)).to_words, before);
+
+  // Shown, not confirmed, everything lost. The new identifier is not accepted at first.
+  const presence = { scope: "wordpress-chain-presence-v2", keyHash: f.digest(f.projectId) };
+  const lease = await f.db.apiIdempotencyRecord.findFirstOrThrow({ where: presence });
+  await f.rebuild();
+  await f.db.apiIdempotencyRecord.updateMany({ where: presence, data: { leaseExpiresAt: lease.leaseExpiresAt, expiresAt: lease.expiresAt } });
+  for (const cursor of ["0", early]) assert.deepEqual((await f.translate(cursor)).to_words, source);
+  const replayed = (await f.poll()).cacheInvalidations.entries;
+  assert.deepEqual(replayed.map((entry: { id: string }) => entry.id), [early, head]);
+  assert.ok(replayed.every((entry: object) => !("replacement" in entry)), "a single event brought the replaced text back");
+  for (const cursor of [early, head]) assert.deepEqual((await f.translate(cursor)).to_words, source);
+
+  // Caught up and confirmed: a page from the time of the replay stays without the replaced text.
+  await f.rebuild();
+  f.state.cursor = head;
+  assert.equal((await f.apply(shownFirst)).block.edition, a);
+  await f.poll();
+  assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
+  assert.deepEqual((await f.translate(head)).to_words, source);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+});
+
+test("the first event of a project: the replaced text ends when the edition is handed out", options, async t => {
+  const f = await fixture(t);
+  const { a } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  assert.deepEqual((await f.translate("0")).to_words, [...old.slice(0, 3), "Der Kleber", "At the edge"]);
+  await f.apply(shownFirst);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+  await f.rebuild();
+  assert.deepEqual((await f.translate("0")).to_words, source);
+  assert.equal((await f.apply(shownFirst)).block.edition, a);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+});
+
+test("each page with a first edition of its own keeps its replaced text away after a loss", options, async t => {
+  const f = await fixture(t);
+  const one = await f.stageBoth();
+  await f.receive();
+  await f.activate(one.a);
+  await f.apply(shownFirst);
+  await f.poll();
+  const atFirst = f.state.cursor;
+
+  const texts = ["Der Baum", "Die Wurzel"], wrong = ["The root", "The tree"], right = ["The tree", "The root"];
+  await f.openArticle({ path: "/en/trees/", source: texts, order: [0, 1] }, wrong);
+  await f.page("observe", right);
+  await f.render();
+  const a = (await f.page("stage", right)).edition as string;
+  await f.page("stage", ["A tree", "A root"], a);
+  await f.receive();
+  await f.activate(a);
+  // The other page is long confirmed, this one was not handed out yet.
+  assert.deepEqual((await f.translate("0", texts)).to_words, wrong);
+  assert.deepEqual((await f.translate("0")).to_words, source);
+  await f.apply(right);
+  assert.deepEqual((await f.translate(atFirst, texts)).to_words, wrong, "a running page lost its texts");
+
+  await f.rebuild();
+  assert.deepEqual((await f.translate("0", texts)).to_words, texts);
+  assert.equal((await f.apply(shownFirst)).block.edition, one.a);
+  assert.equal(f.state.cursor, atFirst);
+  assert.deepEqual((await f.translate(atFirst)).to_words, first);
+  assert.deepEqual((await f.translate(atFirst, texts)).to_words, texts);
+  assert.equal((await f.apply(right)).block.edition, a);
+  assert.deepEqual((await f.translate(f.state.cursor, texts)).to_words, right);
+});
+
+test("a stored switch that does not name its start never brings the replaced text back", options, async t => {
+  const f = await fixture(t);
+  const earlier = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, urlPath: "/en/other/", cacheKey: "f".repeat(40) } });
+  f.state.cursor = String(earlier.id);
+  const { a } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  const where = { scope: `wordpress-edition-switch-v1:${f.projectId}` };
+  const record = await f.db.apiIdempotencyRecord.findFirstOrThrow({ where });
+  const stored = JSON.parse(record.responseBody!);
+  delete stored.after;
+  await f.db.apiIdempotencyRecord.updateMany({ where, data: { responseBody: JSON.stringify(stored) } });
+  for (const cursor of ["0", String(earlier.id)]) assert.deepEqual((await f.translate(cursor)).to_words, source);
+  await f.apply(shownFirst);
+  await f.poll();
+  assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
 });
