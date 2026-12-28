@@ -22,6 +22,7 @@ final class TranslationEditions
     private const INDEX = 'deepglot_editions';
     /** Path => selected edition, its last event and the later single edits. */
     private const ACTIVE = 'deepglot_active_editions';
+    private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
     private const LIMIT = 24;
     private const MAX_BYTES = 1024 * 1024;
     private const ID = '/^[a-f0-9]{64}$/D';
@@ -103,7 +104,8 @@ final class TranslationEditions
         $index = self::index();
         // Forget what the service has withdrawn. The visible edition stays
         // until the event of its successor has been applied here.
-        $visible = array_column(self::entries(), 'id');
+        $visible = [];
+        foreach (self::rows() as $entry) array_push($visible, $entry['id'], $entry['before']['id'] ?? $entry['id']);
         foreach (array_diff($index, $open, $visible) as $id) self::remove($id);
         $kept = array_intersect($index, array_merge($open, $visible));
         $copy = is_array($offer['copy'] ?? null) ? $offer['copy'] : null;
@@ -148,33 +150,68 @@ final class TranslationEditions
         return null;
     }
 
-    /** @return array<string, array> Selected editions of this site, also while English is paused. */
-    private static function entries(): array
+    /** @return array<string, array> Stored selections of this site, also one that is not visible yet. */
+    private static function rows(): array
     {
-        $entries = TranslationBlocks::stored(self::ACTIVE);
-        if (!is_array($entries) || !$entries) return [];
+        $rows = TranslationBlocks::stored(self::ACTIVE);
+        if (!is_array($rows) || !$rows) return [];
         $site = self::site();
-        return array_filter($entries, static fn($entry) => is_array($entry) && ($entry['site'] ?? null) === $site);
+        return array_filter($rows, static fn($entry) => is_array($entry) && ($entry['site'] ?? null) === $site);
+    }
+
+    /**
+     * Selected editions, also while English is paused. A selection is stored
+     * right before it becomes visible, together with the one it replaces
+     * ("before"). It counts as soon as the feed position names its event. If
+     * that position is lost, it counts too: the page may have been seen.
+     *
+     * @return array<string, array>
+     */
+    private static function entries($record): array
+    {
+        $entries = [];
+        foreach (self::rows() as $path => $entry) {
+            if (array_key_exists('before', $entry)) {
+                $before = $entry['before'];
+                unset($entry['before']);
+                if (($record['selected'] ?? null) !== $entry['event'] && self::readable($record)) $entry = $before;
+            }
+            if (is_array($entry)) $entries[$path] = $entry;
+        }
+        return $entries;
+    }
+
+    /** Drop the undecided part of an interrupted or finished switch. Only for the owner of the writer lock. */
+    public static function settle($record): bool
+    {
+        foreach (self::rows() as $entry) {
+            if (array_key_exists('before', $entry)) return self::write(self::ACTIVE, self::entries($record));
+        }
+        return true;
     }
 
     /** @return array<string, array> Those of the current language generation. */
-    private static function active(): array
+    private static function active($record): array
     {
-        $entries = self::entries();
+        $entries = self::entries($record);
         $generation = $entries ? TranslationBlocks::englishGeneration() : null;
         return $generation ? array_filter($entries, static fn($entry) => ($entry['generation'] ?? null) === $generation) : [];
     }
 
-    /** Remember the edition an event has just made visible. A replayed older event changes nothing. */
-    public static function select(string $id, string $path, int $event, array $digests): bool
+    /**
+     * Store the edition an event is about to make visible. It has no effect
+     * before the commit that names the event. A replayed older event changes nothing.
+     */
+    public static function select(string $id, string $path, int $event, array $digests, array $record): bool
     {
-        $active = self::active();
+        $active = self::active($record);
         if (($active[$path]['event'] ?? 0) >= $event) return true;
         // The copy also holds the texts of the page that did not change.
         $copy = self::copy($id);
         $keys = array_unique(array_map('strval', array_merge($digests, array_keys($copy['texts'] ?? []))));
         $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site(),
-            'generation' => TranslationBlocks::englishGeneration(), 'keys' => implode('', $keys), 'edits' => []];
+            'generation' => TranslationBlocks::englishGeneration(), 'keys' => implode('', $keys), 'edits' => [],
+            'before' => $active[$path] ?? null];
         return self::write(self::ACTIVE, $active);
     }
 
@@ -186,7 +223,7 @@ final class TranslationEditions
      */
     public static function edit(array $edits): bool
     {
-        $entries = $next = self::entries();
+        $entries = $next = self::entries(get_option(self::CURSOR, []));
         foreach ($next as $path => $entry) {
             foreach ($edits as $digest => [$event, $value]) {
                 [$last, $known] = $entry['edits'][$digest] ?? [0, false];
@@ -210,7 +247,17 @@ final class TranslationEditions
     /** Last event known for the selected editions, also if the position in the feed was lost. */
     public static function position(): int
     {
-        return (int) max(array_merge([0], array_column(self::active(), 'last')));
+        return (int) max(array_merge([0], array_column(self::active(get_option(self::CURSOR, [])), 'last')));
+    }
+
+    /** The feed position exists and belongs to the configured project. */
+    private static function readable($record): bool
+    {
+        $settings = get_option(Options::OPTION_KEY, []);
+        $identity = Client::configurationIdentityFor(
+            (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
+        );
+        return is_array($record) && $identity !== '' && ($record['identity'] ?? null) === $identity;
     }
 
     /**
@@ -219,13 +266,7 @@ final class TranslationEditions
      */
     public static function trusted($record): ?int
     {
-        $settings = get_option(Options::OPTION_KEY, []);
-        $identity = Client::configurationIdentityFor(
-            (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
-        );
-        if (is_array($record) && $identity !== '' && ($record['identity'] ?? null) === $identity) {
-            return empty($record['replay']) ? null : (int) $record['cursor'];
-        }
+        if (self::readable($record)) return empty($record['replay']) ? null : (int) $record['cursor'];
         return get_option(Client::BLOCK_OWNER, null) === null ? null : 0;
     }
 
@@ -238,12 +279,13 @@ final class TranslationEditions
      * @param array<string, string> $texts   Digest => source text of the page.
      * @param array<string, mixed>  $missing Digests without a value.
      * @param int|null $trusted See trusted().
+     * @param mixed    $record  Feed position this page is rendered with.
      * @return array<string, string|null> Digest => value, null if the stored value is outdated.
      */
-    public static function values(array $texts, array $missing, ?int $trusted): array
+    public static function values(array $texts, array $missing, ?int $trusted, $record): array
     {
         $latest = $pages = [];
-        $active = self::active();
+        $active = self::active($record);
         foreach ($active as $path => $entry) {
             foreach ($texts as $digest => $_) {
                 if (!self::contains($entry, (string) $digest)) continue;

@@ -244,7 +244,7 @@ class TranslationCache
         if ($missing || $trusted !== null) {
             $sources = [];
             foreach ($texts as $text) $sources[sha1('de|en|' . $text)] = (string) $text;
-            foreach (TranslationEditions::values($sources, $missing, $trusted) as $digest => $value) {
+            foreach (TranslationEditions::values($sources, $missing, $trusted, $record) as $digest => $value) {
                 if ($value === null) unset($hits[$sources[$digest]]);
                 else $hits[$sources[$digest]] = $value;
             }
