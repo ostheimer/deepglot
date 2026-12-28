@@ -5,6 +5,7 @@ namespace Deepglot\Api;
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationBlocks;
 use Deepglot\Support\TranslationChain;
+use Deepglot\Support\TranslationEditions;
 
 class Client
 {
@@ -630,7 +631,10 @@ class Client
                 . ($english ? '&cache_ack=1' : '&cache_retire=1');
             if ($english && class_exists(TranslationChain::class)) {
                 $chain = TranslationChain::query($identity, $cacheAfter);
-                $capability .= $chain . ($chain === '' ? '' : '&cache_editions=1');
+                if ($chain !== '') {
+                    $capability .= $chain . '&cache_editions=1&edition_receipts='
+                        . rawurlencode(TranslationEditions::receipts($identity, TranslationChain::instance()));
+                }
             }
             if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {
                 $capability .= '&block_receipt=' . rawurlencode((string) $cursorRecord['blockReceipt']);

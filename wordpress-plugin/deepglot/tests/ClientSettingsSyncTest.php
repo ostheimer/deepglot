@@ -343,6 +343,8 @@ settingsSyncCheck($legacyOptions->getVisibleTargetLanguages() === ['en']
     'A previously released SaaS runtime without lifecycle keys must retain legacy visible and automatic behavior.');
 
 require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+
+require_once __DIR__ . '/../includes/Support/TranslationEditions.php';
 require_once __DIR__ . '/../includes/Support/TranslationChain.php';
 $activeClient = new Client($legacyOptions);
 $record = ['identity' => Client::configurationIdentityForOptions($legacyOptions), 'cursor' => '91',

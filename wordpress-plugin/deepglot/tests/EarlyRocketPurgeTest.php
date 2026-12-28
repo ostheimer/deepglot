@@ -4,6 +4,7 @@ define('DAY_IN_SECONDS', 86400);
 /** WP Rocket exposes its purge entry point before loading the helpers it calls. */
 require_once __DIR__ . '/../includes/Support/TranslationCache.php';
 require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
+require_once __DIR__ . '/../includes/Support/TranslationEditions.php';
 require_once __DIR__ . '/../includes/Api/Client.php';
 require_once __DIR__ . '/../includes/Sync/SettingsSync.php';
 
