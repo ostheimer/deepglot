@@ -138,6 +138,13 @@ final class TranslationBlocks
         return $wpdb->last_error ? false : maybe_unserialize($raw);
     }
 
+    /** The committed selection, not the copy this request may have read before a switch. False when unreadable. */
+    public static function currentRecord()
+    {
+        $record = self::stored(self::CURSOR);
+        return $record === null ? [] : $record;
+    }
+
     public static function currentProbe()
     {
         return self::stored(TranslationChain::PROBE);
@@ -187,10 +194,16 @@ final class TranslationBlocks
         }, PHP_INT_MAX);
     }
 
-    /** Do not acknowledge a purge that an older Rocket writer could undo. */
-    public static function publish(array $prior, array $visible, array $finished, Options $options, array $paths): bool
-    {
+    /**
+     * Do not acknowledge a purge that an older Rocket writer could undo.
+     * Once the group is visible, its superseded single values are only a
+     * hazard: a lost or damaged group must become a miss, never an old text.
+     */
+    public static function publish(
+        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = []
+    ): bool {
         if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
+        if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths)) return false;
         return self::commit($visible, $finished);
     }
@@ -315,6 +328,6 @@ final class TranslationBlocks
         $finished = $next;
         $finished['cursor'] = $id;
         $finished['blockReceipt'] = $block['receipt'];
-        return self::publish($prior, $next, $finished, $options, ['en' => [$path]]);
+        return self::publish($prior, $next, $finished, $options, ['en' => [$path]], array_map('strval', array_keys($changes)));
     }
 }

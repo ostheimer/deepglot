@@ -74,6 +74,17 @@ class TranslationCache
         return TranslationBlocks::values($record, $keys);
     }
 
+    /** Null when the committed selection cannot be read: an unverifiable write must be retried, not guessed. */
+    private function committedBlockValues(string $source, string $target, array $texts): ?array
+    {
+        if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')
+            || !class_exists(TranslationBlocks::class)) return [];
+        $record = TranslationBlocks::currentRecord();
+        if (!is_array($record)) return null;
+        if (empty($record['blocks'])) return [];
+        return TranslationBlocks::values($record, array_map(static fn($text) => sha1('de|en|' . $text), $texts));
+    }
+
     public function get(string $text, string $sourceLang, string $targetLang): ?string
     {
         return $this->readValue($text, $sourceLang, $targetLang, $this->blockValues($sourceLang, $targetLang, [$text]));
@@ -139,11 +150,17 @@ class TranslationCache
      */
     public function set(string $text, string $sourceLang, string $targetLang, string $translated): bool
     {
-        if ($this->isBlank($translated)) {
+        return $this->write($text, $sourceLang, $targetLang, $translated,
+            $this->committedBlockValues($sourceLang, $targetLang, [$text]));
+    }
+
+    /** A request that began before a switch must not store the value it replaced. */
+    private function write(string $text, string $sourceLang, string $targetLang, string $translated, ?array $blocks): bool
+    {
+        if ($blocks === null || $this->isBlank($translated)) {
             return false;
         }
 
-        $blocks = $this->blockValues($sourceLang, $targetLang, [$text]);
         if (isset($blocks[sha1($sourceLang . '|' . $targetLang . '|' . $text)])) {
             return $this->readValue($text, $sourceLang, $targetLang, $blocks) === $translated;
         }
@@ -212,9 +229,10 @@ class TranslationCache
     public function setMany(array $translations, string $sourceLang, string $targetLang): array
     {
         $results = [];
+        $blocks = $this->committedBlockValues($sourceLang, $targetLang, array_map('strval', array_keys($translations)));
 
         foreach ($translations as $original => $translated) {
-            $results[$original] = $this->set($original, $sourceLang, $targetLang, $translated);
+            $results[$original] = $this->write((string) $original, $sourceLang, $targetLang, $translated, $blocks);
         }
 
         return $results;

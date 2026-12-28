@@ -72,14 +72,21 @@ final class TranslationPageCache
         if (!is_dir($directory) || realpath($directory) !== $directory) return true;
         $files = scandir($directory, SCANDIR_SORT_NONE);
         if ($files === false) return false;
+        $newest = 0;
         foreach ($files as $name) {
             if (!preg_match('/^index(?:-[^\/]*)?\.html(?:_gzip)?$/D', $name)) continue;
             $file = $directory . '/' . $name;
             if (is_link($file) || !is_file($file)) continue;
+            clearstatcache(true, $file);
+            $newest = max($newest, (int) filemtime($file));
             wp_delete_file_from_directory($file, $directory);
             clearstatcache(true, $file);
             if (file_exists($file)) return false;
         }
+        // Validators have a resolution of one second. A page written again in
+        // the same second would answer a conditional request for the removed
+        // page with 304. Bounded, for a clock ahead of this server.
+        for ($wait = 0; $newest >= time() && $wait < 20; $wait++) usleep(100000);
         return true;
     }
 }
