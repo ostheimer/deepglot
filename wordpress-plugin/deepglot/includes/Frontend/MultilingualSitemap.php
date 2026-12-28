@@ -101,7 +101,7 @@ class MultilingualSitemap
         }
 
         // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- XML document; every value is escaped via htmlspecialchars(ENT_XML1) in xmlEscape().
-        echo $this->buildXml($this->collectSourceEntries());
+        echo $this->buildXml($this->collectSitemapEntries());
         exit;
     }
 
@@ -113,6 +113,12 @@ class MultilingualSitemap
         );
     }
 
+    /** @return array<int,array{loc:string,lastmod?:string}> */
+    public function collectSitemapEntries(): array
+    {
+        return $this->collectEntries(null, new SitemapIndexability());
+    }
+
     /**
      * Collect public source URLs from WordPress itself.
      *
@@ -121,12 +127,21 @@ class MultilingualSitemap
      */
     public function collectSourceEntries(?int $limit = null): array
     {
+        // URL synchronization also needs translated slugs for noindex pages.
+        return $this->collectEntries($limit, null);
+    }
+
+    private function collectEntries(?int $limit, ?SitemapIndexability $seo): array
+    {
         $limit = $limit === null
             ? self::MAX_ENTRIES
             : max(1, min(self::MAX_ENTRIES, $limit));
         $entries = [];
 
-        $this->appendEntry($entries, home_url('/'));
+        $front = $seo && get_option('show_on_front') === 'page' ? (int) get_option('page_on_front') : 0;
+        if (!$front || $seo->allowsPost($front, 'page')) {
+            $this->appendEntry($entries, home_url('/'));
+        }
 
         $postTypes = function_exists('get_post_types')
             ? (array) get_post_types(['public' => true], 'objects')
@@ -154,7 +169,13 @@ class MultilingualSitemap
                 'suppress_filters' => false,
             ]);
 
+            if ($seo) {
+                $seo->primePosts((array) $postIds);
+            }
             foreach ((array) $postIds as $postId) {
+                if ($seo && !$seo->allowsPost((int) $postId, $postType)) {
+                    continue;
+                }
                 $lastmod = function_exists('get_post_modified_time')
                     ? (string) get_post_modified_time(DATE_W3C, true, $postId)
                     : '';
@@ -183,7 +204,13 @@ class MultilingualSitemap
                     continue;
                 }
 
+                if ($seo) {
+                    $seo->primeTerms((array) $terms);
+                }
                 foreach ((array) $terms as $term) {
+                    if ($seo && !$seo->allowsTerm($term, $taxonomy)) {
+                        continue;
+                    }
                     $termLink = get_term_link($term);
 
                     if (!is_wp_error($termLink)) {
