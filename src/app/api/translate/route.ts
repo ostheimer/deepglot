@@ -337,9 +337,11 @@ export async function executeAuthenticatedTranslateRequest(
       },
     });
     // Only after the rows were read, see textsBeforeSwitch().
-    const beforeSwitch = !forceRetranslate && l_from.toLowerCase() === "de" && l_to.toLowerCase() === "en"
-      ? await textsBeforeSwitch(db, project.id, targetLanguage?.id, req.headers.get("X-Deepglot-Cursor"), texts)
-      : new Map<string, string | null>();
+    const readBeforeSwitch = async (wanted: string[]) =>
+      !forceRetranslate && l_from.toLowerCase() === "de" && l_to.toLowerCase() === "en"
+        ? textsBeforeSwitch(db, project.id, targetLanguage?.id, req.headers.get("X-Deepglot-Cursor"), wanted)
+        : new Map<string, string | null>();
+    const beforeSwitch = await readBeforeSwitch(texts);
     if (forceRetranslate) {
       for (const cached of cachedTranslations) {
         if (!forceRetranslate.hashes.has(cached.originalHash)) continue;
@@ -382,6 +384,18 @@ export async function executeAuthenticatedTranslateRequest(
     }> = [];
 
     const withheld = new Set<number>();
+    // An edition may be activated while the provider is working. The rows then
+    // already contain it, but this page still shows the older one.
+    const keepRenderedEdition = async () => {
+      if (pendingTranslations.length === 0) return;
+      const switched = await readBeforeSwitch(pendingTranslations.map((item) => texts[item.index]));
+      for (const { index } of pendingTranslations) {
+        const earlier = switched.get(texts[index]);
+        if (earlier === undefined) continue;
+        if (earlier === null) withheld.add(index);
+        translatedTexts[index] = earlier ?? texts[index];
+      }
+    };
     let totalWords = 0;
     let cachedWords = 0;
     let manualWords = 0;
@@ -906,6 +920,7 @@ export async function executeAuthenticatedTranslateRequest(
           code: "project_language_configuration_changed", instance: "/api/translate",
         });
         console.warn("[translation] pairing_rejected");
+        await keepRenderedEdition();
         return NextResponse.json({
           l_from, l_to, request_url, title, bot, cache_only: true, from_words: texts,
           to_words: texts.map((text, index) => translatedTexts[index] ?? text),
@@ -1303,6 +1318,8 @@ export async function executeAuthenticatedTranslateRequest(
         console.error("[auto-upgrade] usage producer failed", error);
       }
     }
+
+    await keepRenderedEdition();
 
     // 8. Fallback for bots or empty untranslated strings.
     pendingTranslations.forEach((item) => {

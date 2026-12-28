@@ -16,7 +16,7 @@ test("checksum matches the neutral example agreed with the website side (#446)",
 test("receipts are complete or ignored", () => {
   const entry = "a".repeat(64) + ":39:" + "b".repeat(64);
   assert.deepEqual(parseEditionReceipts(`${entry},${entry}`), [entry, entry]);
-  for (const bad of [null, "", entry + ",x", entry.replace(":39:", ":039:"), Array(9).fill(entry).join(",")])
+  for (const bad of [null, "", entry + ",x", entry.replace(":39:", ":039:"), Array(25).fill(entry).join(",")])
     assert.deepEqual(parseEditionReceipts(bad), []);
 });
 
@@ -26,6 +26,10 @@ test("new texts keep every glossary term, only the first letter may adapt", () =
   assert.equal(keepsGlossary("Kleber auf Kleber", "Glue on it", rules), false);
   assert.equal(keepsGlossary("Kleber", "Adhesive", rules), false);
   assert.equal(keepsGlossary("Kleber", "GLUE", rules), false);
+  // One occurrence cannot serve two rules.
+  const both = [...rules, { originalTerm: "Leim", translatedTerm: "Glue", caseSensitive: false }];
+  assert.equal(keepsGlossary("Kleber und Leim", "Glue", both), false);
+  assert.equal(keepsGlossary("Kleber und Leim", "Glue and glue", both), true);
   assert.equal(keepsGlossary("Papier", "Paper", rules), true);
 });
 

@@ -23,7 +23,8 @@ import { acknowledgedHead, blockPrefix, digest, probeScope, publishBlock, type C
 const FAR = new Date("2999-01-01T00:00:00Z");
 /** Longer than any page render that began before the installation switched. */
 const GRACE_MS = 10 * 60_000;
-const MAX_OPEN = 8;
+/** Waiting and active copies of all pages. An installation confirms each of them with every poll. */
+const MAX_OPEN = 24;
 const MAX_BYTES = 256 * 1024;
 
 export const editionScope = (projectId: string) => `wordpress-edition-v1:${projectId}`;
@@ -48,12 +49,13 @@ const control = z.object({
   ...base, control: z.literal(true),
   paths: z.array(z.string().min(1).max(2048)).max(8).transform(paths => [...paths].sort()),
 }).strict();
+const publicPath = /^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/;
+const internalPath = /^\/en\/wp-(?:admin|includes|json|content)(?:\/|$)/i;
 const site = { installation: z.string().uuid(), context: hash };
 
 const pageSchema = z.object({
   step: z.enum(["observe", "stage"]), ...site,
-  path: z.string().max(2048).regex(/^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/)
-    .refine(path => !/^\/en\/wp-(?:admin|includes|json|content)(?:\/|$)/i.test(path)),
+  path: z.string().max(2048).regex(publicPath).refine(path => !internalPath.test(path)),
   // Every occurrence on the page in reading order, including repetitions.
   order: z.array(z.number().int().min(0).max(127)).min(1).max(256),
   previous: hash.optional(),
@@ -176,13 +178,41 @@ export async function pendingEdition(db: Records, projectId: string, client: { s
   };
 }
 
-/** The installation has moved past the switch. Replies to older pages end soon after. */
-export async function confirmSwitches(db: Records, projectId: string, chain: ChainClient, cursor: bigint) {
-  const scope = editionSwitchScope(projectId);
-  const open = await db.apiIdempotencyRecord.findMany({
-    where: { scope, status: "ACTIVE", requestHash: chain.install }, select: { id: true, ownerToken: true },
+/**
+ * The exact content of an activation event. Later edits and later editions
+ * have their own events, so the position of an installation always names the
+ * edition it shows. Nothing that happens to the rows can hold up the feed.
+ */
+export async function editionContent(
+  db: Records & Pick<Prisma.TransactionClient, "translationContext">, projectId: string, id: string,
+) {
+  const edition = await readEdition(db, projectId, id);
+  if (!edition) return null;
+  // A text may have been seen on another page since the activation.
+  const contexts = await db.translationContext.findMany({
+    where: { translationId: { in: edition.members.filter(m => m.value !== m.before).map(m => m.id) }, urlPath: { not: edition.path } },
+    distinct: ["urlPath"], orderBy: { urlPath: "asc" }, take: 100, select: { urlPath: true },
   });
-  const ids = open.filter(row => BigInt(row.ownerToken!) <= cursor).map(row => row.id);
+  return {
+    members: edition.members.map(({ cacheKey, value }) => ({ cacheKey, value })),
+    otherPaths: contexts.map(c => c.urlPath).filter(path => publicPath.test(path) && !internalPath.test(path)),
+  };
+}
+
+/** The installation has moved past the switch. Replies to older pages end soon after. */
+export async function confirmSwitches(db: Records, projectId: string, cursor: bigint) {
+  const scope = editionSwitchScope(projectId);
+  const all = await db.apiIdempotencyRecord.findMany({
+    where: { scope }, select: { id: true, ownerToken: true, status: true, leaseExpiresAt: true },
+  });
+  // It has lost its state and catches up. The older positions it reports from
+  // now on do not belong to a page from before the switch.
+  const now = new Date();
+  const lost = all.filter(row => row.status === "CONFIRMED" && BigInt(row.ownerToken!) > cursor && row.leaseExpiresAt > now);
+  if (lost.length) await db.apiIdempotencyRecord.updateMany({
+    where: { id: { in: lost.map(row => row.id) } }, data: { leaseExpiresAt: now },
+  });
+  const ids = all.filter(row => row.status === "ACTIVE" && BigInt(row.ownerToken!) <= cursor).map(row => row.id);
   if (ids.length) await db.apiIdempotencyRecord.updateMany({
     where: { id: { in: ids }, status: "ACTIVE" },
     data: { status: "CONFIRMED", leaseExpiresAt: new Date(Date.now() + GRACE_MS) },
@@ -209,8 +239,10 @@ export async function textsBeforeSwitch(
     const next = switches.find(s => s.event > cursor && s.hashes.includes(key));
     if (!next) continue;
     // An installation that lost its state after the switch also reports an
-    // older position. The replaced text would be wrong there.
-    if (next.confirmed && (cursor === BigInt(0) || next.graceUntil <= new Date())) {
+    // older position. The text from before the first edition would be wrong
+    // there. From the first edition on, a position names the edition it shows.
+    const edited = switches.some(s => s.path === next.path && s.event <= cursor);
+    if (!edited && next.confirmed && (cursor === BigInt(0) || next.graceUntil <= new Date())) {
       result.set(source, null);
       continue;
     }
@@ -224,14 +256,16 @@ export async function textsBeforeSwitch(
 /** Every protected term must appear in the new text as often as in the source. */
 export function keepsGlossary(original: string, value: string, rules: Parameters<typeof buildGlossaryProtection>[1]) {
   const { protectedText, replacements } = buildGlossaryProtection(original, rules);
+  // Only the first letter may follow the position in the sentence.
+  const lower = (term: string) => term.charAt(0).toLowerCase() + term.slice(1);
+  const upper = (term: string) => term.charAt(0).toUpperCase() + term.slice(1);
   const needed = new Map<string, number>();
   for (const { token, translatedTerm } of replacements) {
-    needed.set(translatedTerm, (needed.get(translatedTerm) ?? 0) + protectedText.split(token).length - 1);
+    const term = lower(translatedTerm);
+    needed.set(term, (needed.get(term) ?? 0) + protectedText.split(token).length - 1);
   }
-  // Only the first letter may follow the position in the sentence.
-  const flip = (term: string) => [term, term.charAt(0).toUpperCase() + term.slice(1), term.charAt(0).toLowerCase() + term.slice(1)];
   return [...needed].every(([term, count]) =>
-    [...new Set(flip(term))].reduce((sum, variant) => sum + value.split(variant).length - 1, 0) >= count);
+    [...new Set([term, upper(term)])].reduce((sum, variant) => sum + value.split(variant).length - 1, 0) >= count);
 }
 
 type Row = Prisma.TranslationGetPayload<{ include: typeof reversalInclude }> & { latestRevision?: string };
@@ -303,7 +337,8 @@ async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserI
   const ids = items.map(item => item.translationId);
   const rows = await lockRows(tx, projectId, ids);
   const rules = await tx.glossaryRule.findMany({ where: { projectId, langFrom: "de", langTo: "en" } });
-  const switches = (await readSwitches(tx, projectId)).filter(s => s.path === path);
+  // Editions of a removed language ended with its texts.
+  const switches = (await readSwitches(tx, projectId)).filter(s => s.path === path && s.generation === generation);
   const history = await readHistory(tx, projectId, switches);
   const active = history.at(-1);
   const previous = input.previous ? await readEdition(tx, projectId, input.previous) : null;
@@ -335,10 +370,12 @@ async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserI
       Buffer.byteLength(JSON.stringify(members.map(({ cacheKey, text }) => [cacheKey, text]))) > MAX_BYTES) reject();
   const shown = order.map((i): [string, string] => [members[i].cacheKey, members[i].shown]);
   const start = digest([shown, context]);
-  if (previous && (previous.path !== path || previous.install !== install || previous.generation !== generation ||
-      previous.site !== client.site || previous.context !== context || digest(previous.order) !== digest(order) ||
+  // An active edition may be followed on a rebuilt installation or after a
+  // change of the page. A waiting pair must share everything it is bound to.
+  if (previous && (previous.path !== path || previous.generation !== generation)) reject();
+  if (previous && !active && (previous.install !== install || previous.site !== client.site || previous.context !== context || digest(previous.order) !== digest(order) ||
       digest(previous.members.map(m => [m.id, m.paths])) !== digest(members.map(m => [m.id, m.paths])) ||
-      (!active && previous.start !== start))) reject();
+      previous.start !== start)) reject();
   // The same observation serves this edition and its successor.
   const intent = digest(["edition-stage", projectId, actorUserId, client.identity, install, generation, path, order, context,
     items.map(item => [item.translationId, item.originalHash, item.expectedText, Date.parse(item.expectedUpdatedAt),
@@ -353,7 +390,7 @@ async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserI
     previous: previous?.id ?? null, order, start, members };
   const id = digest(edition);
   const scope = editionScope(projectId);
-  const open = await openEditions(tx, projectId, await readSwitches(tx, projectId));
+  const open = (await openEditions(tx, projectId, await readSwitches(tx, projectId))).filter(other => other.generation === generation);
   // A corrected copy replaces the waiting one it was meant to replace. The
   // old copy keeps its content, but can neither be delivered nor activated.
   const withdrawn = open.filter(other => other.path === path && other.id !== id && other.id !== active?.id &&
@@ -380,7 +417,7 @@ async function activate(tx: Prisma.TransactionClient, projectId: string, organiz
   client: Client, edition: Loaded, input: z.infer<typeof storedSchema>) {
   const { path, order, members } = edition;
   const all = await readSwitches(tx, projectId);
-  const switches = all.filter(s => s.path === path);
+  const switches = all.filter(s => s.path === path && s.generation === edition.generation);
   const active = switches.at(-1);
   if (edition.status !== "STAGED" || edition.previous !== (active?.edition ?? null) || (active && !active.confirmed) ||
       edition.install !== client.chain.install || edition.generation !== client.chain.generation ||
@@ -402,9 +439,9 @@ async function activate(tx: Prisma.TransactionClient, projectId: string, organiz
     // A rule may have been added since the edition was staged.
     if (!member.paths && !keepsGlossary(rows[i].originalText, member.value, rules)) reject();
   });
-  const base = history.at(-1);
-  const shown = order.map((i): [string, string] =>
-    [members[i].cacheKey, base ? sha256(base.members[i].text) : members[i].shown]);
+  // A successor may have been staged before its predecessor was visible.
+  const base = new Map(history.at(-1)?.members.map(m => [m.id, sha256(m.text)]));
+  const shown = order.map((i): [string, string] => [members[i].cacheKey, base.get(members[i].id) ?? members[i].shown]);
   const intent = digest(["edition-activate", projectId, actorUserId, client.identity, edition.id]);
   if (input.step === "observe") return ask(tx, projectId, client, intent, path, members.map(m => m.cacheKey));
   await checkObservation(tx, projectId, client, intent, edition.context, shown);

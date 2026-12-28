@@ -10,7 +10,7 @@ type Event = { id: bigint; urlPath: string; cacheKey: string };
 // Keep the existing wire format for older clients. Resolve references at read
 // time so replay (including undo) never restores a historical translation.
 export async function wordpressCacheEvents(
-  db: Pick<Prisma.TransactionClient, "translation" | "$queryRaw">,
+  db: Pick<Prisma.TransactionClient, "translation" | "$queryRaw" | "apiIdempotencyRecord" | "translationContext">,
   projectId: string,
   rows: Event[],
   withReplacements: boolean,

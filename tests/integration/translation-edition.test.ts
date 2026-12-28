@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { test, type TestContext } from "node:test";
 import { NextRequest } from "next/server";
 import { resolveDatabaseUrl } from "@/lib/database-url";
@@ -16,6 +18,9 @@ const order = [0, 1, 2, 0, 3, 4];
 // The leaked placeholder is never shown, the page falls back to the source.
 const shownOld = [" The tulip", "The leaf", "The rose", "Der Kleber", "At the edge"];
 const shownFirst = [" The rose", ...first.slice(1)];
+
+const provider = (port: number) => ({ translationProvider: "openai-compatible", translationModel: "local-test",
+  translationBaseUrl: `http://127.0.0.1:${port}/v1` });
 
 /** A project and an installation that behaves like the plugin. */
 async function fixture(t: TestContext) {
@@ -37,25 +42,27 @@ async function fixture(t: TestContext) {
     await db.user.delete({ where: { id: user.id } });
   });
   await db.glossaryRule.create({ data: { projectId, langFrom: "de", langTo: "en", originalTerm: "Kleber", translatedTerm: "glue" } });
-  for (const [i, originalText] of source.entries()) await db.translation.create({ data: {
+  const translations = async () => { for (const [i, originalText] of source.entries()) await db.translation.create({ data: {
     projectId, originalText, translatedText: old[i], originalHash: computeTranslationHash(originalText, "de", "en"),
     source: "OPENAI", langFrom: "de", langTo: "en", wordCount: 2,
     ...(i === 1 ? { contexts: { create: { urlPath: path } } } : {}),
     ...(i === 4 ? { contexts: { create: [{ urlPath: path }, { urlPath: "/en/other/" }] } } : {}),
-  } });
+  } }); };
+  await translations();
   const rows = async () => {
     const all = await db.translation.findMany({ where: { projectId } });
     return source.map(s => all.find(row => row.originalText === s)!);
   };
   const { rawKey } = await generateApiKey({ projectId, name: "Fixture" });
-  const installation = crypto.randomUUID();
+  let installation = crypto.randomUUID();
+  let generation = project.languages[0].id;
   const context = digest("neighbors");
   const state = { cursor: "0", receipt: "", shown: shownOld, copies: new Map<string, string>(), answer: {} as Record<string, string> };
   const keys = source.map(s => createHash("sha1").update("de|en|" + s).digest("hex"));
   type Copy = { id: string; count: number; checksum: string; order: number[]; members: { cacheKey: string; text: string }[] };
   const poll = async (extra: Record<string, string> = {}) => {
     const query = new URLSearchParams({ cache_after: state.cursor, cache_values: "1", cache_host: project.domain, cache_blocks: "1",
-      cache_ack: "1", cache_chains: "2", chain_install: sha256(installation), chain_generation: project.languages[0].id,
+      cache_ack: "1", cache_chains: "2", chain_install: sha256(installation), chain_generation: generation,
       block_receipt: state.receipt, cache_editions: "1", edition_receipts: [...state.copies.values()].join(","), ...state.answer, ...extra });
     const response = await GET(new NextRequest("https://example.test/?" + query, { headers: { authorization: "Bearer " + rawKey } }));
     assert.equal(response.status, 200);
@@ -82,8 +89,7 @@ async function fixture(t: TestContext) {
     Object.assign(state, { cursor: entry.id, receipt: entry.block.receipt, shown });
     return entry;
   };
-  const anchor = (await rows())[0].id;
-  const send = (edition: object) => updateEdition(projectId, anchor, user.id,
+  const send = async (edition: object) => updateEdition(projectId, (await rows())[0].id, user.id,
     editionPatchSchema.parse({ edition: { installation, context, ...edition } }).edition) as Promise<Copy & Record<string, unknown>>;
   const page = async (step: string, target: string[], previous?: string) => {
     const current = await rows();
@@ -114,7 +120,23 @@ async function fixture(t: TestContext) {
     assert.equal(response.status, 200);
     return response.json();
   };
-  return { db, projectId, org, user, state, rows, poll, store, receive, render, apply, send, page, stageBoth, activate, denied, translate, digest };
+  /** The site was rebuilt: new identifier, no position, no copies. */
+  const rebuild = async () => {
+    installation = crypto.randomUUID();
+    Object.assign(state, { cursor: "0", receipt: "", copies: new Map(), answer: {} });
+    await db.apiIdempotencyRecord.updateMany({ where: { keyHash: digest(projectId) }, data: { leaseExpiresAt: new Date(0), expiresAt: new Date(0) } });
+  };
+  /** English is removed and added again, with new texts. */
+  const recreate = async () => {
+    const { previewTargetLanguageRemoval, removeTargetLanguage } = await import("@/lib/project-language-removal");
+    const preview = await previewTargetLanguageRemoval(db, projectId, "en");
+    assert.equal((await removeTargetLanguage(db, projectId, "en", preview!.confirmationToken, user.id)).kind, "removed");
+    generation = (await db.projectLanguage.create({ data: { projectId, langCode: "en" } })).id;
+    await translations();
+    Object.assign(state, { receipt: "", shown: shownOld.with(3, "Der Kleber"), copies: new Map(), answer: {} });
+    await db.apiIdempotencyRecord.updateMany({ where: { keyHash: digest(projectId) }, data: { leaseExpiresAt: new Date(0), expiresAt: new Date(0) } });
+  };
+  return { recreate, rebuild, db, projectId, org, user, state, rows, poll, store, receive, render, apply, send, page, stageBoth, activate, denied, translate, digest };
 }
 
 test("the first edition waits for durable copies of both, the second for the confirmed first", options, async t => {
@@ -200,7 +222,8 @@ test("the first edition waits for durable copies of both, the second for the con
   await f.poll();
   assert.deepEqual((await f.translate(late)).to_words, first, "a reply to an older page mixed editions");
   await f.db.apiIdempotencyRecord.updateMany({ where: { scope: `wordpress-edition-switch-v1:${f.projectId}` }, data: { leaseExpiresAt: new Date(0) } });
-  assert.deepEqual((await f.translate(late)).to_words, source);
+  assert.deepEqual((await f.translate(late)).to_words, first);
+  assert.deepEqual((await f.translate("0")).to_words, source);
   assert.deepEqual((await f.poll()).editions, { open: [b] });
   assert.equal(await f.db.usageRecord.count({ where: { projectId: f.projectId } }), 0, "a provider was used");
 });
@@ -292,4 +315,105 @@ test("a corrected copy replaces the waiting one, and project deletion removes ev
   const { deleteProjectWithAiSpendGuard } = await import("@/lib/ai-budget-project-deletion");
   await deleteProjectWithAiSpendGuard(f.projectId, f.user.id);
   assert.equal(await f.db.apiIdempotencyRecord.count({ where: { scope: { endsWith: f.projectId } } }), 0);
+});
+
+for (const [name, text] of [["accepted", "A __DEEPGLOT_GLOSSARY_1__"], ["rejected", "Provider text"]])
+test(`a provider reply (${name}) that arrives after the switch does not mix editions`, options, async t => {
+  const f = await fixture(t);
+  let started!: () => void, release!: () => void;
+  const running = new Promise<void>(resolve => { started = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const server = createServer(async (_request, response) => {
+    started();
+    await gate;
+    response.setHeader("Content-Type", "application/json");
+    response.end(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ translations: [{ text }] }) } }] }));
+  }).listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const prior = process.env.TRANSLATION_API_KEY;
+  process.env.TRANSLATION_API_KEY = "local-fixture-key";
+  t.after(() => {
+    release();
+    server.close();
+    if (prior === undefined) delete process.env.TRANSLATION_API_KEY; else process.env.TRANSLATION_API_KEY = prior;
+  });
+  const { a } = await f.stageBoth();
+  await f.receive();
+  // A rule younger than the machine text makes the route ask the provider.
+  await f.db.glossaryRule.create({ data: { projectId: f.projectId, langFrom: "de", langTo: "en", originalTerm: "Tulpe", translatedTerm: "tulip" } });
+  await f.db.projectSettings.upsert({ where: { projectId: f.projectId },
+    create: { projectId: f.projectId, ...provider(address.port) }, update: provider(address.port) });
+  await f.send({ step: "observe", edition: a });
+  await f.render();
+  const reply = f.translate("0", source.slice(0, 3));
+  await Promise.race([running, reply.then(() => assert.fail("the provider was not asked"))]);
+  await f.send({ step: "activate", edition: a });
+  release();
+  assert.deepEqual((await reply).to_words, old.slice(0, 3));
+  assert.deepEqual((await f.rows()).map(row => row.translatedText), first);
+});
+
+test("catching up, a visit elsewhere and a rebuilt site neither mix editions nor stop the feed", options, async t => {
+  const f = await fixture(t);
+  const earlier = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, urlPath: "/en/other/", cacheKey: "f".repeat(40) } });
+  f.state.cursor = String(earlier.id);
+  const { a, b } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  // Another page shows one of the texts before the installation has polled.
+  const [rose] = await f.rows();
+  await f.db.translationContext.create({ data: { translationId: rose.id, urlPath: "/en/other/" } });
+  const entry = await f.apply(shownFirst);
+  assert.deepEqual(entry.block.otherPaths, ["/en/other/"]);
+  await f.poll();
+  assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
+  await f.db.translationContext.deleteMany({ where: { translationId: rose.id, urlPath: "/en/other/" } });
+  await f.activate(b);
+  await f.apply([" A rose", ...second.slice(1)]);
+  await f.poll();
+
+  // The state is lost. Every older position withholds, none returns old texts.
+  await f.rebuild();
+  await f.poll();
+  assert.deepEqual((await f.translate("0")).to_words, source);
+  assert.deepEqual((await f.translate(String(earlier.id))).to_words, source);
+  f.state.cursor = String(earlier.id);
+  // The event of A brings A, not the texts of B under the position of A.
+  const replayed = await f.apply(shownFirst);
+  assert.deepEqual(replayed.block.members.map((m: { value: string }) => m.value), first);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
+  const last = await f.apply([" A rose", ...second.slice(1)]);
+  assert.equal(last.block.edition, b);
+  assert.deepEqual(last.block.members.map((m: { value: string }) => m.value), second);
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words, second);
+  await f.poll();
+  // The rebuilt installation can receive and confirm a successor.
+  await f.page("observe", second.with(0, "One rose"), b);
+  await f.render();
+  const c = (await f.page("stage", second.with(0, "One rose"), b)).edition as string;
+  await f.receive();
+  await f.activate(c);
+  assert.equal((await f.rows())[0].translatedText, "One rose");
+});
+
+test("a language that was removed and added again starts with a first edition", options, async t => {
+  const f = await fixture(t);
+  const old = await f.stageBoth();
+  await f.receive();
+  await f.activate(old.a);
+  await f.apply(shownFirst);
+  await f.poll();
+  await f.recreate();
+  assert.deepEqual((await f.translate(f.state.cursor)).to_words[0], "The tulip");
+  await assert.rejects(f.send({ step: "status", edition: old.a }), "an edition of the removed language is reachable");
+  const { a, b } = await f.stageBoth();
+  assert.deepEqual((await f.poll()).editions.open, [a, b]);
+  await f.receive();
+  await f.activate(a);
+  await f.apply(shownFirst);
+  await f.poll();
+  await f.activate(b);
+  assert.deepEqual((await f.rows()).map(row => row.translatedText), second);
 });
