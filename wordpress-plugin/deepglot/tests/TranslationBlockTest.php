@@ -83,12 +83,13 @@ foreach ([0, 2] as $epoch) foreach ([false, true] as $warm) {
     checkBlock(!$run($bad, 1), 'Mixed representation');
     foreach ([[2, $after, $before], [3, $before, $after]] as [$id, $next, $old]) {
         $prior = $opts[CURSOR];
-        foreach ([1, 2] as $failure) {
+        foreach ([1, 2, 3] as $failure) {
             $opts[CURSOR] = $prior;
             $writes = 0;
             checkBlock(!$run($page($id, $next), $id - 1), 'Failed write reported success');
-            checkBlock($read() === ($failure === 1 ? $old : $next), 'Partial visibility');
+            checkBlock($read() === ($failure < 3 ? $old : $next), 'Partial visibility');
             checkBlock($opts[CURSOR]['cursor'] === (string) ($id - 1), 'Premature acknowledgement');
+            checkBlock($failure === 3 || $opts[CURSOR] === $prior, 'A failed switch must leave the page cacheable');
         }
         $failure = 0;
         checkBlock($run($page($id, $next), $id - 1) && $read() === $next, 'Retry failed');
