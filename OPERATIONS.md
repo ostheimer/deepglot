@@ -533,7 +533,7 @@ make the fallback work.
    Existing API, velocity, monthly and any enabled tenant limits still apply.
    Never enable tenant enforcement as a substitute for this shared limit.
 
-### Non-renewing translation allowance
+### Translation allowance per billing period
 
 Keep the existing regular daily and minute settings. For a one-time bridge or
 one billing period, set **all four** values together on Production. Use only a
@@ -577,8 +577,8 @@ Do not allocate the same funds twice.
 4. At 75% of usable reservations or the first attempted overrun, one warning per
    allocation uses the existing operations email path. Verify receipt separately.
    A missing or unconfirmed receipt logs `allocation notification unavailable`.
-   Inspect remaining funds and the end date before any change. Warnings require
-   traffic and do not renew or raise the limit.
+   Inspect remaining funds and the end date before any change. These spend
+   warnings require traffic and do not renew or raise the limit.
 5. Keep conservative reservations, including timeouts and unknown outcomes.
    Token receipts alone cannot safely release funds. Any future settlement must
    match a unique attempt, confirmed model, complete billable usage and tariff,
@@ -609,13 +609,101 @@ At cutover, only a matching pre-recorded schedule can open the successor.
 Missing, late or conflicting settings keep new guarded work paused.
 Unused funds expire. Minute and daily limits continue independently.
 A queued call or fallback reserved under the old allowance cannot use that
-reservation after cutover. Each allowance has its own warning. The second
-end stops admission without a third window or automatic renewal.
+reservation after cutover. Each allowance has its own 75% warning. Without
+the renewal below, the second end stops admission without a third window.
+
+#### Automatic monthly renewal
+
+`TRANSLATION_ALLOCATION_RENEW` continues the allowance after the last explicit
+end: `TRANSLATION_ALLOCATION_NEXT_END` if scheduled, otherwise
+`TRANSLATION_ALLOCATION_END`. Keep all other allocation settings unchanged.
+
+| Value | Effect |
+| --- | --- |
+| `monthly` | Each following calendar month opens one new window with the share and reserve of the last explicit window |
+| `off` | An already open renewed window runs to its end within its remaining allowance. No further window opens |
+| missing | No renewal. A renewed window that is open stops with the deployment |
+| anything else | Same as missing |
+
+- The boundaries are counted in UTC from the last explicit end and keep its time
+  of day. If that end is on the 29th to 31st, a shorter month uses its last day
+  and the next longer month returns to the original day. For a billing day of
+  29 to 31, choose an explicit end in a month that has that day.
+- The usable limit of every window is the share minus the reserve. Unused funds
+  expire. Only the window containing the current instant can open, so idle
+  months grant nothing later. The single `translation:allocation` row keeps the
+  spend. Its window can only be replaced by one that starts at or after its end.
+- The renewal must be recorded **before** a window starts, as a
+  `translation:allocation:renewal` row. That row authorizes no spend by itself.
+  A guarded admission or the daily check below records it.
+- Changing the share, reserve or dates during a renewed window pauses new guarded
+  work until the next month boundary, then the new values apply. Restoring the
+  previous values resumes the same window with its bookings. Nothing is refilled.
+- Changing `NEXT_CENTS` or `NEXT_RESERVE_CENTS` before the successor has ended
+  invalidates the recorded successor. To renew with other amounts than
+  the successor, wait until the successor is running. Then move its start, end,
+  share and reserve, character by character, into the four current settings.
+  That keeps its booking. Schedule one adjacent allowance with the new amounts
+  and leave `TRANSLATION_ALLOCATION_RENEW=monthly` set.
+
+**Switching on.** Confirm first that the share and reserve of the last explicit
+window are the approved monthly amounts. While an explicit window is running, set
+`TRANSLATION_ALLOCATION_RENEW=monthly` on Production and redeploy.
+
+| Timing or mistake | Result |
+| --- | --- |
+| During the current window or the successor | The running window and its bookings stay unchanged. Renewal follows without a gap |
+| After the last explicit end | No admission until the next month boundary. To resume earlier, approve four new explicit values starting at or after the recorded end, based on a fresh balance |
+| Misspelled value | Not recorded. The end notice below is still sent |
+| Partial or invalid successor settings | No renewal of the older amounts instead |
+
+**Checking.** After the next daily run (03:27 UTC) or guarded admission:
+
+1. Exactly one `translation:allocation:renewal` row exists for the policy. Its
+   `resetAt` is the last explicit end and its `createdAt` lies before it.
+2. The log of `/api/cron/audit-retention` contains
+   `[translation] allowance status: renewing`.
+3. After the first renewed boundary and a guarded admission, the
+   `translation:allocation` row has the new month as `createdAt` and `resetAt`
+   and a count that restarted from that admission only.
+
+**Switching off.** Set `TRANSLATION_ALLOCATION_RENEW=off` and redeploy. This takes
+effect at the end of the running window at the latest. To stop at once, set
+`TRANSLATION_RECOVERY_MODE=off` and redeploy. It blocks every new admission on the
+guarded path while cached translations stay available. It does not affect
+project models outside that path, and a provider call already sent cannot be
+recalled. Neither step deletes a booking. Environment changes only reach new
+deployments, so do not keep older production deployments in use.
+
+**End notice.** The existing daily job `/api/cron/audit-retention` also checks the
+allowance on Production, without needing translation traffic. From 21 days before
+an end without a recorded follow-up it sends one message to
+`DEEPGLOT_TRANSLATION_ALERT_EMAIL`. That leaves seven daily attempts before the
+14-day mark. A window shorter than that is announced on the first run. The
+message "ends without renewal" means: without action, new translations stop at
+the stated time. If it says they have stopped, the current settings authorize no
+running period, for example after an edit or a lost setting. Existing
+translations stay available. Decide on renewal and check the settings above.
+
+| Logged status | Meaning |
+| --- | --- |
+| `renewing` | The monthly renewal is recorded |
+| `waiting` | Renewal was recorded too late for this month and opens the next one |
+| `scheduled` | An end without renewal is more than 21 days away |
+| `notified` | The notice for this end was accepted for delivery |
+| `notice-pending` | Another run is sending it |
+| `notice-failed` | Sending failed or was not confirmed. The job returns 500 and the next daily run retries |
+| `inactive` | No allowance is in use, or this is not Production |
+
+`renewing` describes the schedule only, also while `TRANSLATION_RECOVERY_MODE=off`
+pauses admissions. An accepted notice is recorded per end as a
+`translation:allocation:expiry` row and not repeated. Only an unconfirmed
+delivery can cause a second copy. Verify the actual receipt in the inbox.
 
 Run the shared-counter integration test only against a fresh, disposable local
 PostgreSQL database with the project schema. Set
 `DEEPGLOT_ALLOCATION_TEST_DATABASE_URL` to that same test database URL.
-The test refuses existing translation counters and leaves its test rows in place.
+The test refuses existing translation counters and replaces its own rows.
 It uses simulated provider and notification responses.
 
 ## Individually managed subscriptions

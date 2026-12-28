@@ -949,6 +949,14 @@ export function sendTranslationAllocationAlert() {
     "Translation reservations have reached 75% of the local allowance or a request would exceed it. Check remaining funds and the approved end date in OPERATIONS.md before any change.");
 }
 
+/** Null when new translations have already stopped. Never include amounts. */
+export function sendTranslationAllowanceEndAlert(end: Date | null) {
+  return sendTranslationOperationsAlert("Deepglot translation allowance ends without renewal",
+    (end ? `New translations stop on ${end.toISOString().slice(0, 16).replace("T", " ")} UTC because no valid renewal is recorded.`
+      : "New translations have stopped because the current settings authorize no running period.") +
+    " Existing translations stay available. See \"Automatic monthly renewal\" in OPERATIONS.md.");
+}
+
 async function sendTranslationOperationsAlert(subject: string, text: string) {
   const config = getCloudflareEmailConfig();
   const to = process.env.DEEPGLOT_TRANSLATION_ALERT_EMAIL?.trim();

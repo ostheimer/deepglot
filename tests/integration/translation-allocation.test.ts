@@ -1,7 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { resolveDatabaseUrl } from "@/lib/database-url";
-import { reserveRecovery, TranslationRecoveryLimit } from "@/lib/translation-recovery";
+import { reserveDispatch, reserveRecovery, TranslationRecoveryLimit } from "@/lib/translation-recovery";
+import { superviseAllowance } from "@/lib/translation-allocation";
 import { resolveTranslationProviderConfig } from "@/lib/translation-config";
 import { translateTexts } from "@/lib/translation";
 
@@ -191,5 +192,235 @@ test("shared allocation survives refusals, simultaneous attempts and stale deplo
       assert.deepEqual(batches.slice(3), [texts]);
       assert.equal(dispatches, batches.length);
       assert.deepEqual(receipts, [undefined, { inputUnits: 0, outputUnits: 0 }]);
+    });
+  });
+
+// Runs after the test above on the same disposable database, never in parallel.
+test("monthly renewal grants each period once and announces an end without renewal",
+  { skip: !isolated || isolated !== resolveDatabaseUrl() }, async t => {
+    const { db } = await import("@/lib/db");
+    const original = process.env;
+    const to = "ops@example.invalid";
+    t.after(async () => { process.env = original; await db.$disconnect(); });
+    const base = { ...original, VERCEL_ENV: "production", TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "fixture",
+      TRANSLATION_RECOVERY_MODE: "regular", TRANSLATION_REGULAR_DAILY_CENTS: "2000", TRANSLATION_REGULAR_PER_MINUTE: "14",
+      CLOUDFLARE_ACCOUNT_ID: "fixture", CLOUDFLARE_EMAIL_API_TOKEN: "fixture",
+      EMAIL_FROM: "sender@example.invalid", DEEPGLOT_TRANSLATION_ALERT_EMAIL: to };
+    // Fixture amounts: 10,000 usable units fit exactly three of these requests.
+    const before: Record<string, string | undefined> = { ...base,
+      TRANSLATION_ALLOCATION_START: "2031-11-12T00:00:00Z", TRANSLATION_ALLOCATION_END: "2031-12-12T00:00:00Z",
+      TRANSLATION_ALLOCATION_CENTS: "3", TRANSLATION_ALLOCATION_RESERVE_CENTS: "2",
+      TRANSLATION_ALLOCATION_NEXT_END: "2031-12-31T00:00:00Z",
+      TRANSLATION_ALLOCATION_NEXT_CENTS: "2", TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "1" };
+    const monthly = { ...before, TRANSLATION_ALLOCATION_RENEW: "monthly" };
+    const off = { ...before, TRANSLATION_ALLOCATION_RENEW: "off" };
+    process.env = before as NodeJS.ProcessEnv;
+    const chain = [resolveTranslationProviderConfig({ env: before })];
+    const input = { texts: ["One"], sourceLang: "en", targetLang: "de" };
+    const clock = t.mock.timers;
+    clock.enable({ apis: ["Date"], now: Date.parse("2031-11-20T00:00:00Z") });
+    const at = (time: string) => clock.setTime(Date.parse(time));
+    const mails: Array<{ subject: string; text: string }> = [];
+    let mailWorks = true;
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      assert.match(url, /api\.cloudflare\.com/);
+      if (!mailWorks) return Response.json({ success: false }, { status: 500 });
+      mails.push(JSON.parse(String(init.body)));
+      return Response.json({ success: true, result: { queued: [to] } });
+    });
+    t.mock.method(console, "warn", () => {});
+    const errors = t.mock.method(console, "error", () => {});
+    t.mock.method(console, "info", () => {});
+    const endings = () => mails.filter(mail => mail.subject.includes("ends without renewal"));
+    const row = () => db.rateLimitBucket.findUniqueOrThrow({ where: { id: "translation:allocation" } });
+    const wipe = () => db.rateLimitBucket.deleteMany({ where: { scope: { startsWith: "translation:" } } });
+    /** Ten simultaneous requests in a fresh minute, spread over the given deployments. */
+    const admitted = async (...deployments: Array<typeof before>) => {
+      clock.tick(60_000);
+      const results = await Promise.allSettled(Array.from({ length: 10 },
+        (_, index) => reserveRecovery(chain, [input], deployments[index % deployments.length])));
+      for (const result of results) {
+        if (result.status === "rejected") assert.ok(result.reason instanceof TranslationRecoveryLimit);
+      }
+      return results.filter(result => result.status === "fulfilled").length;
+    };
+    await wipe();
+
+    await t.test("switching on during the running window changes no booking and leaves no gap", async () => {
+      assert.equal(await admitted(before), 3);
+      const booked = await row();
+      assert.equal(await admitted(monthly), 0);
+      assert.deepEqual(await row(), booked);
+      const pins = await db.rateLimitBucket.findMany({ where: { scope: "translation:allocation:renewal" } });
+      assert.equal(pins.length, 1);
+      assert.equal(pins[0].count, 0);
+      assert.equal(await superviseAllowance(monthly), "renewing");
+      at("2031-12-12T00:00:00Z");
+      assert.equal(await admitted(before, monthly), 3);
+      assert.equal(await admitted(monthly), 0);
+      assert.equal((await row()).createdAt.toISOString(), "2031-12-12T00:00:00.000Z");
+    });
+
+    await t.test("a request from the old period cannot dispatch or book after the change", async () => {
+      const early = { ...monthly };
+      at("2031-12-30T23:59:59.999Z");
+      const last = await row();
+      const stale = new Date();
+      // An already booked call that is still queued when the period changes.
+      await db.rateLimitBucket.update({ where: { id: "translation:allocation" }, data: { count: 0 } });
+      const queued = await reserveDispatch(chain, [input], early);
+      queued.assertCurrent();
+      clock.tick(1);
+      assert.throws(() => queued.assertCurrent(), TranslationRecoveryLimit);
+      await assert.rejects(reserveRecovery(chain, [input], early, undefined, stale), TranslationRecoveryLimit);
+      assert.equal((await row()).subjectHash, last.subjectHash);
+    });
+
+    await t.test("simultaneous requests at each month change share one grant", async () => {
+      // The deployment without renewal stays closed, whatever it races against.
+      assert.equal(await admitted(before), 0);
+      for (const [time, from, until] of [
+        ["2031-12-31T00:01:00Z", "2031-12-31", "2032-01-31"],
+        ["2032-01-31T00:00:00Z", "2032-01-31", "2032-02-29"],
+        ["2032-02-29T00:00:00Z", "2032-02-29", "2032-03-31"],
+      ]) {
+        at(time);
+        assert.equal(await admitted(monthly, monthly, before), 3);
+        assert.equal(await admitted(monthly), 0);
+        const current = await row();
+        assert.equal(current.createdAt.toISOString().slice(0, 10), from);
+        assert.equal(current.resetAt.toISOString().slice(0, 10), until);
+      }
+    });
+
+    await t.test("missing, broken or changed settings never refill the running period", async () => {
+      const spent = await row();
+      for (const edit of [
+        { TRANSLATION_ALLOCATION_RENEW: undefined }, { TRANSLATION_ALLOCATION_RENEW: "month" },
+        { TRANSLATION_ALLOCATION_NEXT_CENTS: "9" }, { TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: undefined },
+        { TRANSLATION_ALLOCATION_NEXT_END: "2031-12-30T00:00:00Z" }, { TRANSLATION_ALLOCATION_START: undefined },
+        { TRANSLATION_RECOVERY_MODE: "off" }, { TRANSLATION_ALLOCATION_RENEW: "off" }, {},
+      ]) {
+        assert.equal(await admitted({ ...monthly, ...edit }), 0, JSON.stringify(edit));
+        assert.deepEqual(await row(), spent);
+      }
+      assert.equal(await admitted(base), 0);
+    });
+
+    await t.test("idle months grant nothing and a new amount starts with the next period", async () => {
+      at("2032-06-10T00:00:00Z");
+      assert.equal(await admitted(monthly), 3);
+      assert.equal(await admitted(monthly), 0);
+      assert.equal((await row()).createdAt.toISOString(), "2032-05-31T00:00:00.000Z");
+      const raised = { ...monthly, TRANSLATION_ALLOCATION_NEXT_CENTS: "3" };
+      assert.equal(await admitted(raised), 0);
+      at("2032-06-30T00:00:00Z");
+      // Whichever amount books first owns the month. The other stays closed.
+      const first = await admitted(raised, monthly);
+      const owner = await row();
+      const rest = await admitted(raised, monthly) + await admitted(raised, monthly);
+      const { count, createdAt, subjectHash } = await row();
+      assert.equal(subjectHash, owner.subjectHash);
+      assert.equal(count * first, owner.count * (first + rest));
+      assert.ok(count <= 20_000);
+      assert.equal(createdAt.toISOString(), "2032-06-30T00:00:00.000Z");
+    });
+
+    await t.test("switching off finishes the open period, opens no other and warns once", async () => {
+      at("2032-07-31T00:00:00Z");
+      clock.tick(60_000);
+      await reserveRecovery(chain, [input], monthly);
+      assert.equal(await admitted(off), 2);
+      assert.equal(await superviseAllowance(off, new Date("2032-08-09T23:00:00Z")), "scheduled");
+      assert.equal(endings().length, 0);
+      assert.equal(await superviseAllowance(off, new Date("2032-08-10T01:00:00Z")), "notified");
+      assert.equal(await superviseAllowance(off, new Date("2032-08-11T01:00:00Z")), "notified");
+      assert.equal(endings().length, 1);
+      assert.match(endings()[0].text, /2032-08-31 00:00 UTC/);
+      at("2032-08-31T00:00:00Z");
+      assert.equal(await admitted(off), 0);
+      assert.equal(await superviseAllowance(off), "notified");
+      assert.equal(endings().length, 1);
+      // An explicit restart uses the current month. It cannot revive the last one.
+      assert.equal(await admitted(monthly, off), 3);
+    });
+
+    await t.test("losing the setting stops the open period at once and is announced", async () => {
+      const lost = { ...monthly, TRANSLATION_ALLOCATION_RENEW: undefined };
+      assert.equal(await admitted(lost), 0);
+      assert.equal(await superviseAllowance(lost), "notified");
+      assert.equal(await superviseAllowance(lost), "notified");
+      assert.equal(endings().length, 2);
+      assert.match(endings()[1].text, /have stopped/);
+      assert.doesNotMatch(JSON.stringify(endings()), /cents|USD|\$/i);
+    });
+
+    await t.test("the notice needs no traffic, survives failures and parallel runs, and is sent once", async () => {
+      await wipe();
+      mails.length = 0;
+      at("2031-11-20T00:00:00Z");
+      clock.tick(60_000);
+      await reserveRecovery(chain, [input], before);
+      mails.length = 0;
+      assert.equal(await superviseAllowance(before, new Date("2031-12-09T23:59:00Z")), "scheduled");
+      // 21 days before the end of the recorded successor, not of the first window.
+      mailWorks = false;
+      const failures = errors.mock.callCount();
+      assert.equal(await superviseAllowance(before, new Date("2031-12-10T03:27:00Z")), "notice-failed");
+      assert.equal(errors.mock.callCount(), failures + 1);
+      delete process.env.DEEPGLOT_TRANSLATION_ALERT_EMAIL;
+      assert.equal(await superviseAllowance(before, new Date("2031-12-11T03:27:00Z")), "notice-failed");
+      process.env.DEEPGLOT_TRANSLATION_ALERT_EMAIL = to;
+      mailWorks = true;
+      const third = new Date("2031-12-11T05:27:00Z");
+      const runs = await Promise.all(Array.from({ length: 5 }, () => superviseAllowance(before, third)));
+      assert.ok(runs.includes("notified"));
+      assert.ok(runs.every(status => status === "notified" || status === "notice-pending"));
+      for (const day of ["2031-12-12", "2031-12-20", "2032-01-20"]) {
+        assert.equal(await superviseAllowance(before, new Date(`${day}T03:27:00Z`)), "notified");
+      }
+      assert.equal(endings().length, 1);
+      assert.match(endings()[0].text, /2031-12-31 00:00 UTC/);
+    });
+
+    await t.test("the daily run records the renewal without traffic, a late switch waits for the next month", async () => {
+      at("2031-12-20T00:00:00Z");
+      assert.equal(await superviseAllowance({ ...monthly, TRANSLATION_RECOVERY_MODE: "off" }), "notified");
+      assert.equal(await superviseAllowance(monthly), "renewing");
+      at("2031-12-31T00:00:00Z");
+      assert.equal(await admitted(monthly), 3);
+      await wipe();
+      at("2031-12-05T00:00:00Z");
+      await admitted(before);
+      at("2032-01-05T00:00:00Z");
+      assert.equal(await admitted(monthly), 0);
+      assert.equal(await superviseAllowance(monthly), "waiting");
+      at("2032-01-31T00:00:00Z");
+      assert.equal(await admitted(monthly), 3);
+    });
+
+    await t.test("a lost spend row stays closed", async () => {
+      await db.rateLimitBucket.delete({ where: { id: "translation:allocation" } });
+      assert.equal(await admitted(monthly), 0);
+      assert.equal(await db.rateLimitBucket.count({ where: { id: "translation:allocation" } }), 0);
+    });
+
+    await t.test("the existing daily route runs the check, requires the secret and reports failures", async () => {
+      const { GET } = await import("@/app/api/cron/audit-retention/route");
+      const { NextRequest } = await import("next/server");
+      const call = (secret?: string) => GET(new NextRequest("http://localhost/api/cron/audit-retention",
+        { headers: secret ? { authorization: `Bearer ${secret}` } : {} }));
+      process.env.CRON_SECRET = "fixture-secret";
+      assert.equal((await call("wrong")).status, 401);
+      mailWorks = false;
+      const failed = await call("fixture-secret");
+      assert.equal(failed.status, 500);
+      assert.equal((await failed.json()).translationAllowance, "notice-failed");
+      mailWorks = true;
+      clock.tick(86_400_000);
+      const sent = await call("fixture-secret");
+      assert.equal(sent.status, 200);
+      assert.equal((await sent.json()).translationAllowance, "notified");
+      await wipe();
     });
   });
