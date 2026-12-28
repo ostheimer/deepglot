@@ -32,7 +32,11 @@ export async function POST(req: NextRequest) {
         .array(z.string().length(2))
         .min(1, t(locale, "Mindestens eine Übersetzungssprache erforderlich", "At least one translation language is required")),
       organizationId: z.string().min(1).optional(),
-    });
+    }).refine(
+      ({ originalLang, languages }) =>
+        languages.every((code) => code.toLowerCase() !== originalLang.toLowerCase()),
+      { message: t(locale, "Die Originalsprache kann nicht als Zielsprache hinzugefügt werden.", "The original language cannot be added as a target language.") }
+    );
     const body = await req.json();
     const parsed = createProjectSchema.safeParse(body);
 

@@ -9,7 +9,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { toast } from "sonner";
 import { Globe, X, Plus } from "lucide-react";
 import { useLocale } from "@/components/providers/locale-provider";
-import { getPopularLanguageOptions, getLanguageName } from "@/lib/language-names";
+import { getProjectLanguageOptions, getLanguageName } from "@/lib/language-names";
 import { withLocalePrefix } from "@/lib/site-locale";
 import { uiText } from "@/lib/static-copy";
 
@@ -23,7 +23,7 @@ export default function NeuesProjektPage() {
   const [selectedLangs, setSelectedLangs] = useState<string[]>(["en"]);
   const [workspaces, setWorkspaces] = useState<Array<{ id: string; name: string }>>([]);
   const [organizationId, setOrganizationId] = useState("");
-  const popularLanguages = getPopularLanguageOptions(locale);
+  const projectLanguages = getProjectLanguageOptions(locale);
 
   useEffect(() => {
     fetch("/api/workspaces").then((response) => response.json()).then((data) => {
@@ -141,7 +141,11 @@ export default function NeuesProjektPage() {
               <select
                 className="flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-sm shadow-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
                 value={originalLang}
-                onChange={(e) => setOriginalLang(e.target.value)}
+                onChange={(e) => {
+                  const source = e.target.value;
+                  setOriginalLang(source);
+                  setSelectedLangs((targets) => targets.filter((code) => code !== source));
+                }}
               >
                 {["de", "en", "fr", "es", "it"].map((code) => (
                   <option key={code} value={code}>
@@ -157,7 +161,7 @@ export default function NeuesProjektPage() {
                 {uiText(locale, "Choose the languages you want to translate into.", "Wähle die Sprachen, in die du übersetzen möchtest.")}
               </p>
               <div className="flex flex-wrap gap-2 mt-2">
-                {popularLanguages.filter((l) => l.code !== originalLang).map(
+                {projectLanguages.filter((l) => l.code !== originalLang).map(
                   (lang) => {
                     const isSelected = selectedLangs.includes(lang.code);
                     return (
