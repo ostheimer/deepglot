@@ -609,3 +609,29 @@ test("a stored switch that does not name its start never brings the replaced tex
   assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
   assert.deepEqual((await f.translate(f.state.cursor)).to_words, first);
 });
+
+for (const step of [1, 2, 3])
+test(`a loss noticed while a confirmation is being stored (step ${step}) stays noticed`, options, async t => {
+  const f = await fixture(t);
+  const { confirmSwitches, markReplayed } = await import("@/lib/translation-edition");
+  const earlier = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, urlPath: "/en/other/", cacheKey: "f".repeat(40) } });
+  f.state.cursor = String(earlier.id);
+  const { a } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  await f.apply(shownFirst);
+  const event = BigInt(f.state.cursor);
+  // Another request reads the feed from the start before write 1, before write 2 or after both.
+  let writes = 0;
+  const lose = () => markReplayed(f.db, f.projectId, [event]);
+  const records = new Proxy(f.db.apiIdempotencyRecord, { get: (target, name) => name !== "updateMany" ? Reflect.get(target, name)
+    : async (query: Parameters<typeof target.updateMany>[0]) => {
+      if (++writes === step) await lose();
+      return target.updateMany(query);
+    } });
+  await confirmSwitches({ apiIdempotencyRecord: records }, f.projectId, event);
+  assert.equal(writes, 2);
+  if (step === 3) await lose();
+  assert.equal((await f.send({ step: "status", edition: a })).state, "confirmed");
+  assert.deepEqual((await f.translate(String(earlier.id))).to_words, source);
+});

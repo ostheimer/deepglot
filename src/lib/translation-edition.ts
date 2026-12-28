@@ -226,11 +226,12 @@ export async function confirmSwitches(db: Records, projectId: string, cursor: bi
   const ids = all.filter(row => row.status !== "CONFIRMED" && BigInt(row.ownerToken!) <= cursor).map(row => row.id);
   if (!ids.length) return;
   const open = { id: { in: ids }, status: { in: ["ACTIVE", "DELIVERED"] } };
-  // A loss noticed before stays noticed: pages of the replay may still run.
-  await db.apiIdempotencyRecord.updateMany({ where: { ...open, leaseExpiresAt: { lte: now } }, data: { status: "CONFIRMED" } });
+  // A loss that was noticed, even right now by another request, stays noticed:
+  // pages of the replay may still run. Only an untouched switch gets a grace period.
   await db.apiIdempotencyRecord.updateMany({
-    where: open, data: { status: "CONFIRMED", leaseExpiresAt: new Date(Date.now() + GRACE_MS) },
+    where: { ...open, leaseExpiresAt: FAR }, data: { status: "CONFIRMED", leaseExpiresAt: new Date(Date.now() + GRACE_MS) },
   });
+  await db.apiIdempotencyRecord.updateMany({ where: open, data: { status: "CONFIRMED" } });
 }
 
 /** Call before the content of an activation event leaves the service. From then on it may have been shown. */
