@@ -263,6 +263,7 @@ class SettingsSync
             : untrailingslashit($this->options->getApiBaseUrl());
 
         $identity = Client::configurationIdentityFor($fetchKey, $fetchBaseUrl);
+        if (class_exists(TranslationBlocks::class)) TranslationBlocks::repair();
         $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
         $cacheAfter = Client::cacheCursorFor($cursorRecord, $identity);
         $runtimeConfig = $this->client->fetchRuntimeConfig($apiKeyOverride, $baseUrlOverride);
@@ -280,6 +281,8 @@ class SettingsSync
         $previousSettings = get_option(Options::OPTION_KEY, []);
         $previousSettings = is_array($previousSettings) ? $previousSettings : [];
         $previousMedia = get_option(Options::MEDIA_REPLACEMENTS_OPTION_KEY, []);
+        // Decide before a changed generation retires the single values.
+        $current = isset($cursorRecord['blockGeneration']) && !TranslationBlocks::retired($cursorRecord);
         $applied = $this->options->applyRuntimeConfig($runtimeConfig, $fetchKey, $fetchBaseUrl);
 
         if ($applied) {
@@ -322,6 +325,9 @@ class SettingsSync
             if ($apiKeyOverride === null && $baseUrlOverride === null && isset($runtimeConfig['editions'])
                 && TranslationEditions::accept($runtimeConfig['editions'])) {
                 $this->scheduleCacheInvalidationDrain($identity);
+            }
+            if ($current && TranslationBlocks::adopt($cursorRecord, $identity)) {
+                $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
             }
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
             $probe = $apiKeyOverride === null && $baseUrlOverride === null ? ($runtimeConfig['chainProbe'] ?? null) : null;
@@ -406,10 +412,15 @@ class SettingsSync
             return;
         }
         try {
+            TranslationBlocks::repair();
             for ($page = 0; $page < self::MAX_BACKGROUND_INVALIDATION_PAGES; $page++) {
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-                if (!is_array($record)) return;
+                if (!is_array($record)) {
+                    // Not repaired, for example because a writer was active.
+                    $this->scheduleCacheInvalidationDrain($identity, 60);
+                    return;
+                }
                 if (isset($record['blockEpoch']) && !TranslationBlocks::retirePreviousGeneration($identity)) {
                     $this->scheduleCacheInvalidationDrain($identity, 60);
                     return;
@@ -522,6 +533,7 @@ class SettingsSync
             if (!TranslationEditions::edit($edits)) return false;
             $receipt = TranslationBlocks::markReplay($receipt);
             $digests = array_column($batch['entries'], 'cacheKey');
+            if (!TranslationBlocks::announceEdits($prior, $digests)) return false;
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
             if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {

@@ -13,6 +13,8 @@ use Deepglot\Config\Options;
 final class TranslationBlocks
 {
     private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
+    /** The same content as the position. Written first, never read by a page. */
+    private const COPY = 'deepglot_cache_position_copy';
     private const FENCE_COPY = 'deepglot_switch_tokens';
     private const FENCE_KEY = 6;
     /** Far below the limit of the record, which also holds up to 512 KB of groups. */
@@ -139,9 +141,17 @@ final class TranslationBlocks
     {
         global $wpdb;
         if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var')) return get_option($name, null);
+        $raw = self::raw($name);
+        return $raw === false ? false : maybe_unserialize($raw);
+    }
+
+    /** @return string|null|false Stored text of an option, null if there is no row, false if it cannot be read. */
+    private static function raw(string $name)
+    {
+        global $wpdb;
         // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Check persisted state independently of the request cache.
         $raw = $wpdb->get_var($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", $name));
-        return $wpdb->last_error ? false : maybe_unserialize($raw);
+        return $wpdb->last_error ? false : $raw;
     }
 
     /** The committed selection, not the copy this request may have read before a switch. False when unreadable. */
@@ -244,6 +254,114 @@ final class TranslationBlocks
         } finally {
             fclose($writer);
         }
+    }
+
+    /**
+     * Bring back a lost or damaged position before the feed is read. Without
+     * it no event could be applied anymore, or all of them would be replayed
+     * from the start and pages would show older texts meanwhile.
+     *
+     * What a shared object cache still knows is what visitors see right now.
+     * Otherwise the copy holds the same state. Only if neither exists does the
+     * feed start again. A running writer is never disturbed: it holds the
+     * lock, and a row is only replaced if it still has the damaged content.
+     */
+    public static function repair(): void
+    {
+        global $wpdb;
+        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'update')) return;
+        $writer = fopen(__FILE__, 'rb');
+        if (!$writer) return;
+        try {
+            if (!flock($writer, LOCK_EX | LOCK_NB)) return;
+            $raw = self::raw(self::CURSOR);
+            if ($raw === false) return;
+            $record = maybe_unserialize($raw);
+            $cached = get_option(self::CURSOR, []);
+            if (is_array($record)) {
+                // A stale object cache would make every writer give up.
+                if ($cached !== $record) TranslationCache::forgetCursor();
+                // Also the first copy after an update of the plugin, or after an older version wrote the position.
+                if ($record && self::stored(self::COPY) !== $record) self::saveCopy($record);
+                return;
+            }
+            $copy = self::stored(self::COPY);
+            $known = is_array($cached) ? $cached : [];
+            if (is_array($copy) && (!$known || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
+                && (int) ($copy['cursor'] ?? 0) > (int) ($known['cursor'] ?? 0)))) $known = $copy;
+            // Without a position, pages already show an edition whose switch was
+            // interrupted. The restored one must not take it back.
+            if (!is_array($cached) || !$cached) {
+                if (!TranslationEditions::settle([])) return;
+            }
+            $known = self::withoutAnnounced($known);
+            if ($known) $known = self::markReplay($known + ['cursor' => '0']);
+            TranslationCache::forgetCursor();
+            if ($raw === null) {
+                if ($known) add_option(self::CURSOR, $known, '', false);
+                return;
+            }
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
+            $wpdb->update($wpdb->options, ['option_value' => maybe_serialize($known)],
+                ['option_name' => self::CURSOR, 'option_value' => $raw], ['%s'], ['%s', '%s']);
+            TranslationCache::forgetCursor();
+        } finally {
+            fclose($writer);
+        }
+    }
+
+    /**
+     * Single edits are stored before the position names them. If it is lost in
+     * between, pages may already show an edit. The copy therefore lists them,
+     * so that a restored position does not bring the replaced text back.
+     */
+    public static function announceEdits(array $prior, array $digests): bool
+    {
+        global $wpdb;
+        if (!$prior || !isset($wpdb->options) || !method_exists($wpdb, 'update')) return true;
+        return self::saveCopy(['announced' => $digests] + $prior);
+    }
+
+    private static function withoutAnnounced(array $record): array
+    {
+        $digests = $record['announced'] ?? null;
+        unset($record['announced']);
+        if (!is_array($digests)) return $record;
+        (new TranslationCache())->forgetEdits($digests, $record);
+        $blocks = self::values($record);
+        if (!$blocks) return $record;
+        $next = $finished = ['blocks' => array_diff_key($blocks, array_flip($digests))] + $record;
+        // Unreadable groups are requested again. That is slower, but never old.
+        return self::pack($record, $next, $finished) ? $next : ['blocks' => []] + $record;
+    }
+
+    private static function saveCopy(array $record): bool
+    {
+        TranslationCache::forget(self::COPY);
+        update_option(self::COPY, $record, false);
+        return self::stored(self::COPY) === $record;
+    }
+
+    /**
+     * A new key for the same project, or back to the previous key. A language generation belongs to exactly
+     * one project, so the same one proves that position and groups are still
+     * right. Without this proof the feed of the new key starts from the
+     * beginning, and nothing of the old state is shown.
+     */
+    public static function adopt(array $record, string $identity): bool
+    {
+        $generation = self::englishGeneration();
+        if ($identity === '' || !$generation || ($record['blockGeneration'] ?? null) !== $generation
+            || !isset($record['identity'], $record['blockEpoch'])
+            || ($record['identity'] === $identity && $record['blockEpoch'] === self::epoch())) return false;
+        $adopted = self::withWriter(static function () use ($record, $identity): bool {
+            if (get_option(self::CURSOR, []) !== $record) return false;
+            $next = ['identity' => $identity, 'blockEpoch' => self::epoch()] + $record;
+            unset($next['switching'], $next['selected']);
+            return self::commit($record, $next);
+        });
+        if ($adopted) update_option(Client::BLOCK_OWNER, $identity, false);
+        return $adopted;
     }
 
     /**
@@ -366,6 +484,9 @@ final class TranslationBlocks
         if ($prior === $next) return get_option(self::CURSOR, []) === $next;
         if (strlen(serialize($next)) > 1024 * 1024) return false;
         if (isset($wpdb->options) && method_exists($wpdb, 'update')) {
+            // First the copy: if the position is lost at any time after this
+            // write, the copy is never older than what a visitor has seen.
+            if (!self::saveCopy($next)) return false;
             if (!$prior && get_option(self::CURSOR, false) === false) {
                 if (!add_option(self::CURSOR, $next, '', false)) return false;
             } else {
@@ -376,7 +497,11 @@ final class TranslationBlocks
                     ['%s'], ['%s', '%s']
                 );
                 wp_cache_delete(self::CURSOR, 'options');
-                if ((int) $changed !== 1) return false;
+                if ((int) $changed !== 1) {
+                    // Another state is stored. The copy must not get ahead of it.
+                    if (is_array($current = self::currentRecord()) && $current) self::saveCopy($current);
+                    return false;
+                }
             }
         } else {
             if (get_option(self::CURSOR, []) !== $prior) return false;

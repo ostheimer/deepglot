@@ -313,6 +313,17 @@ class TranslationCache
         return $this->applyDigests($digests, [], get_option(self::CURSOR_OPTION, []));
     }
 
+    /** Without the protected values, texts show their regular one, as they do while the position is lost. */
+    public function forgetEdits(array $digests, array $record): void
+    {
+        if (!isset($record['editEpoch'])) return;
+        foreach ($digests as $digest) {
+            foreach (['', self::EPOCH_SUFFIX] as $scope) {
+                delete_transient(self::ENVELOPE_KEY_PREFIX . $digest . $scope . '_edit_' . $record['editEpoch']);
+            }
+        }
+    }
+
     /** Replace in place before retiring legacy fallbacks. Never delete a live replacement. */
     public function applyDigests(array $digests, array $replacements, array $receipt): bool
     {
