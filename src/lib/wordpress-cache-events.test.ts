@@ -10,13 +10,14 @@ const saved = {
   isManual: true, id: "one", langFrom: "de", langTo: "en", originalText: "Sample", translatedText: "Updated",
   contexts: [{ urlPath: "/en/a/" }, { urlPath: "/en/b/" }],
 };
+const noEditions = { projectLanguage: { findFirst: async () => null }, apiIdempotencyRecord: { findMany: async () => [] } };
 function fixture(records: typeof saved[]) {
   const findMany = test.mock.fn(async (query: { where: unknown }) => {
     assert.equal((query.where as { projectId: string }).projectId, "current");
     assert.deepEqual((query.where as { id: unknown }).id, { in: ["one"] });
     return records;
   });
-  return { db: { translation: { findMany } } as unknown as Parameters<typeof wordpressCacheEvents>[0], findMany };
+  return { db: { translation: { findMany }, ...noEditions } as unknown as Parameters<typeof wordpressCacheEvents>[0], findMany };
 }
 
 test("old clients receive only digests, opting in resolves the current edit and multiple paths", async () => {
