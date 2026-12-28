@@ -202,7 +202,7 @@ test("monthly renewal grants each period once and announces an end without renew
     const original = process.env;
     const to = "ops@example.invalid";
     t.after(async () => { process.env = original; await db.$disconnect(); });
-    const base = { ...original, VERCEL_ENV: "production", TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "fixture",
+    const base = { VERCEL_ENV: "production", TRANSLATION_PROVIDER: "openai", OPENAI_API_KEY: "fixture",
       TRANSLATION_RECOVERY_MODE: "regular", TRANSLATION_REGULAR_DAILY_CENTS: "2000", TRANSLATION_REGULAR_PER_MINUTE: "14",
       CLOUDFLARE_ACCOUNT_ID: "fixture", CLOUDFLARE_EMAIL_API_TOKEN: "fixture",
       EMAIL_FROM: "sender@example.invalid", DEEPGLOT_TRANSLATION_ALERT_EMAIL: to };
@@ -214,7 +214,7 @@ test("monthly renewal grants each period once and announces an end without renew
       TRANSLATION_ALLOCATION_NEXT_CENTS: "2", TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "1" };
     const monthly = { ...before, TRANSLATION_ALLOCATION_RENEW: "monthly" };
     const off = { ...before, TRANSLATION_ALLOCATION_RENEW: "off" };
-    process.env = before as NodeJS.ProcessEnv;
+    process.env = { ...original, ...before } as NodeJS.ProcessEnv;
     const chain = [resolveTranslationProviderConfig({ env: before })];
     const input = { texts: ["One"], sourceLang: "en", targetLang: "de" };
     const clock = t.mock.timers;
@@ -395,6 +395,50 @@ test("monthly renewal grants each period once and announces an end without renew
       at("2032-01-05T00:00:00Z");
       assert.equal(await admitted(monthly), 0);
       assert.equal(await superviseAllowance(monthly), "waiting");
+      at("2032-01-31T00:00:00Z");
+      assert.equal(await admitted(monthly), 3);
+    });
+
+    await t.test("a stop inside a period neither uses up nor hides behind the notice about its end", async () => {
+      const broken = { ...before, TRANSLATION_ALLOCATION_NEXT_CENTS: "x" };
+      for (const stopFirst of [true, false]) {
+        await wipe();
+        at("2031-11-20T00:00:00Z");
+        await admitted(before);
+        at("2031-12-12T00:00:00Z");
+        assert.equal(await admitted(before), 3);
+        mails.length = 0;
+        for (const settings of stopFirst ? [broken, broken, before, before] : [before, before, broken, broken]) {
+          assert.equal(await superviseAllowance(settings), "notified");
+        }
+        assert.equal(endings().length, 2);
+        assert.match(endings()[stopFirst ? 0 : 1].text, /have stopped/);
+        assert.match(endings()[stopFirst ? 1 : 0].text, /stop on 2031-12-31/);
+        at("2032-01-02T00:00:00Z");
+        assert.equal(await superviseAllowance(before), "notified");
+        assert.equal(endings().length, 2);
+      }
+    });
+
+    await t.test("a renewal that waits for the next month is announced once with its start", async () => {
+      mails.length = 0;
+      assert.equal(await superviseAllowance(monthly), "waiting");
+      assert.equal(await superviseAllowance(monthly), "waiting");
+      assert.equal(mails.length, 1);
+      assert.match(mails[0].text, /paused until 2032-01-31 00:00 UTC/);
+      at("2032-01-31T00:00:00Z");
+      assert.equal(await admitted(monthly), 3);
+      assert.equal(await superviseAllowance(monthly), "renewing");
+    });
+
+    await t.test("an unused first window is not reported as renewing while its successor cannot open", async () => {
+      await wipe();
+      at("2031-11-20T00:00:00Z");
+      await db.rateLimitBucket.create({ data: { id: "translation:allocation", scope: "translation:allocation",
+        subjectHash: "earlier", count: 1, resetAt: new Date("2031-11-12T00:00:00Z") } });
+      assert.equal(await superviseAllowance(monthly), "scheduled");
+      assert.equal(await admitted(monthly), 3);
+      assert.equal(await superviseAllowance(monthly), "renewing");
       at("2032-01-31T00:00:00Z");
       assert.equal(await admitted(monthly), 3);
     });

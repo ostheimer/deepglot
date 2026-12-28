@@ -636,15 +636,21 @@ end: `TRANSLATION_ALLOCATION_NEXT_END` if scheduled, otherwise
 - The renewal must be recorded **before** a window starts, as a
   `translation:allocation:renewal` row. That row authorizes no spend by itself.
   A guarded admission or the daily check below records it.
-- Changing the share, reserve or dates during a renewed window pauses new guarded
-  work until the next month boundary, then the new values apply. Restoring the
-  previous values resumes the same window with its bookings. Nothing is refilled.
+- Renewal reads the `NEXT_` amounts if a successor is set and the current amounts
+  otherwise. Editing the amounts it does not read has no effect on renewed windows.
+- Changing the effective share or reserve during a renewed window pauses new guarded
+  work until the next month boundary, then the new values apply. A changed end date
+  moves the boundaries: work pauses until the first new boundary at or after
+  the recorded window end, which can take longer. Restoring the previous values
+  resumes the same window with its bookings. Nothing is refilled.
 - Changing `NEXT_CENTS` or `NEXT_RESERVE_CENTS` before the successor has ended
   invalidates the recorded successor. To renew with other amounts than
   the successor, wait until the successor is running. Then move its start, end,
-  share and reserve, character by character, into the four current settings.
-  That keeps its booking. Schedule one adjacent allowance with the new amounts
-  and leave `TRANSLATION_ALLOCATION_RENEW=monthly` set.
+  share and reserve into the four current settings, copying the amounts
+  character by character. That keeps its booking. Schedule one adjacent
+  allowance with the new amounts and leave `TRANSLATION_ALLOCATION_RENEW=monthly`
+  set. The same steps change the amounts without a pause during a renewed window:
+  use the `createdAt` and `resetAt` of the `translation:allocation` row as start and end.
 
 **Switching on.** Confirm first that the share and reserve of the last explicit
 window are the approved monthly amounts. While an explicit window is running, set
@@ -682,21 +688,23 @@ an end without a recorded follow-up it sends one message to
 14-day mark. A window shorter than that is announced on the first run. The
 message "ends without renewal" means: without action, new translations stop at
 the stated time. If it says they have stopped, the current settings authorize no
-running period, for example after an edit or a lost setting. Existing
+running period, for example after an edit or a lost setting. "Paused" names the
+month boundary at which a late or changed renewal starts. A stop within a period
+is announced separately and does not use up the notice about its end. Existing
 translations stay available. Decide on renewal and check the settings above.
 
 | Logged status | Meaning |
 | --- | --- |
 | `renewing` | The monthly renewal is recorded |
-| `waiting` | Renewal was recorded too late for this month and opens the next one |
-| `scheduled` | An end without renewal is more than 21 days away |
-| `notified` | The notice for this end was accepted for delivery |
+| `waiting` | Paused: renewal was recorded too late for this month and opens the next one. The notice was sent |
+| `scheduled` | An end without a recorded follow-up is more than 21 days away. Also shown while a successor still needs the first booking in the current window |
+| `notified` | The notice for this end or stop was accepted for delivery |
 | `notice-pending` | Another run is sending it |
 | `notice-failed` | Sending failed or was not confirmed. The job returns 500 and the next daily run retries |
 | `inactive` | No allowance is in use, or this is not Production |
 
 `renewing` describes the schedule only, also while `TRANSLATION_RECOVERY_MODE=off`
-pauses admissions. An accepted notice is recorded per end as a
+pauses admissions. An accepted notice is recorded per period and kind as a
 `translation:allocation:expiry` row and not repeated. Only an unconfirmed
 delivery can cause a second copy. Verify the actual receipt in the inbox.
 

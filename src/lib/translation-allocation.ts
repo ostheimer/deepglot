@@ -253,16 +253,16 @@ const delivered = new Date("9999-12-31T00:00:00Z");
 
 /**
  * When new translations stop for lack of a recorded follow-up. Zero means the
- * settings authorize nothing now. "waiting" means the renewal was recorded too
- * late for the running month and opens the next one.
+ * settings authorize nothing now. With `resumes`, the renewal was recorded too
+ * late for the running month and opens the next one. Null means renewing.
  */
 async function allowanceEnd(tx: Prisma.TransactionClient, env: TranslationEnv, now: number,
-  row: { subjectHash: string; resetAt: Date } | null): Promise<number | "renewing" | "waiting"> {
+  row: { subjectHash: string; resetAt: Date } | null): Promise<{ end: number; resumes?: number } | null> {
   let first: Allocation;
   try {
     first = firstWindow(env);
   } catch {
-    return 0;
+    return { end: 0 };
   }
   let current: Allocation | undefined;
   try {
@@ -271,27 +271,27 @@ async function allowanceEnd(tx: Prisma.TransactionClient, env: TranslationEnv, n
     // Before the first window, or after the last one without a renewal.
   }
   // Edited settings block the window that is already recorded.
-  if (current && row && row.subjectHash !== current.fingerprint && current.from < +row.resetAt) return 0;
-  if (!row && now >= first.until) return first.until;
+  if (current && row && row.subjectHash !== current.fingerprint && current.from < +row.resetAt) return { end: 0 };
+  if (!row && now >= first.until) return { end: first.until };
   let end = first.until;
   try {
     if (env.TRANSLATION_ALLOCATION_NEXT_END) {
       const second = successor(env, first);
-      if (now < second.until && !await isPinned(tx, second)) return end;
-      // The successor also needs the first window's own row, see planAllocation.
-      if (current?.predecessor && row?.subjectHash !== first.fingerprint &&
-          row?.subjectHash !== second.fingerprint) return end;
+      if (now < second.until && !await isPinned(tx, second)) return { end };
+      // The successor also needs a booking in the first window, see planAllocation.
+      if (now < second.until && row?.subjectHash !== first.fingerprint &&
+          row?.subjectHash !== second.fingerprint) return { end };
       end = second.until;
     }
-    if (current?.closing && row?.subjectHash === current.fingerprint) return current.until;
-    if (env.TRANSLATION_ALLOCATION_RENEW !== "monthly") return end;
+    if (current?.closing && row?.subjectHash === current.fingerprint) return { end: current.until };
+    if (env.TRANSLATION_ALLOCATION_RENEW !== "monthly") return { end };
     const { key } = renewalPolicy(env);
     const pin = await tx.rateLimitBucket.findUnique({ where: { id: hashRateLimitSubject(renewalScope, key) } });
-    if (!pin) return end;
-    return current?.renewal && +pin.createdAt >= current.from ? "waiting" : "renewing";
+    if (!pin) return { end };
+    return current?.renewal && +pin.createdAt >= current.from ? { end: 0, resumes: current.until } : null;
   } catch (error) {
     if (!(error instanceof TranslationRecoveryLimit)) throw error;
-    return end;
+    return { end };
   }
 }
 
@@ -315,24 +315,35 @@ export async function superviseAllowance(env: TranslationEnv = process.env, now 
       if (!(error instanceof TranslationRecoveryLimit)) throw error;
     }
   }
-  const end = await allowanceEnd(db, env, +now, row);
-  if (typeof end === "string") return end;
+  const outlook = await allowanceEnd(db, env, +now, row);
+  if (!outlook) return "renewing";
+  const { end, resumes } = outlook;
   const stopped = end <= +now;
   if (!stopped && end - +now > EXPIRY_NOTICE_MS) return "scheduled";
-  // One notice per period. The recorded window names the period if settings were lost.
-  const subjectHash = hashRateLimitSubject(expiryScope, String(Math.max(end, row ? +row.resetAt : 0)));
+  const done = resumes ? "waiting" : "notified";
+  // The recorded window names the period if settings were lost.
+  const period = resumes ?? Math.max(end, row ? +row.resetAt : 0);
+  // A stop in the middle of a period must neither use up nor be hidden by the
+  // notice about its end. Each kind is sent once per period.
+  const subject = (kind: string) => hashRateLimitSubject(expiryScope, `${kind}/${period}`);
+  if (stopped && period <= +now) {
+    const announced = await db.rateLimitBucket.findUnique({
+      where: { scope_subjectHash: { scope: expiryScope, subjectHash: subject("ending") } } });
+    if (announced && +announced.resetAt === +delivered) return done;
+  }
+  const subjectHash = subject(stopped ? "stopped" : "ending");
   // The lease keeps parallel runs apart and lets the next daily run retry.
   const claim = await new PrismaRateLimitStore().reserveBucket({
     scope: expiryScope, subjectHash, now, resetAt: new Date(+now + expiryLease), cost: 1, limit: 1,
   });
-  if (!claim.reserved) return +claim.bucket.resetAt === +delivered ? "notified" : "notice-pending";
+  if (!claim.reserved) return +claim.bucket.resetAt === +delivered ? done : "notice-pending";
   try {
     const { sendTranslationAllowanceEndAlert } = await import("./email");
-    if (await sendTranslationAllowanceEndAlert(stopped ? null : new Date(end))) {
+    if (await sendTranslationAllowanceEndAlert(stopped ? null : new Date(end), resumes ? new Date(resumes) : null)) {
       await db.rateLimitBucket.update({
         where: { scope_subjectHash: { scope: expiryScope, subjectHash } }, data: { resetAt: delivered },
       });
-      return "notified";
+      return done;
     }
   } catch {
     // Unknown outcomes count as failures. A rare duplicate beats a silent stop.

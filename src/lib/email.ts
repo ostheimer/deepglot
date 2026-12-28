@@ -949,12 +949,16 @@ export function sendTranslationAllocationAlert() {
     "Translation reservations have reached 75% of the local allowance or a request would exceed it. Check remaining funds and the approved end date in OPERATIONS.md before any change.");
 }
 
-/** Null when new translations have already stopped. Never include amounts. */
-export function sendTranslationAllowanceEndAlert(end: Date | null) {
-  return sendTranslationOperationsAlert("Deepglot translation allowance ends without renewal",
-    (end ? `New translations stop on ${end.toISOString().slice(0, 16).replace("T", " ")} UTC because no valid renewal is recorded.`
-      : "New translations have stopped because the current settings authorize no running period.") +
-    " Existing translations stay available. See \"Automatic monthly renewal\" in OPERATIONS.md.");
+/** `end` is null once new translations have stopped. Never include amounts. */
+export function sendTranslationAllowanceEndAlert(end: Date | null, resumes: Date | null = null) {
+  const utc = (date: Date) => `${date.toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const reason = resumes
+    ? `New translations are paused until ${utc(resumes)}. The current settings were recorded after the running period had started.`
+    : end ? `New translations stop on ${utc(end)} because no valid follow-up is recorded.`
+      : "New translations have stopped because the current settings authorize no running period.";
+  return sendTranslationOperationsAlert(
+    resumes ? "Deepglot translation allowance paused" : "Deepglot translation allowance ends without renewal",
+    `${reason} Existing translations stay available. See "Automatic monthly renewal" in OPERATIONS.md.`);
 }
 
 async function sendTranslationOperationsAlert(subject: string, text: string) {
