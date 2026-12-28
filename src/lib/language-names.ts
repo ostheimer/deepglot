@@ -1,3 +1,4 @@
+import { SUPPORTED_TRANSLATION_LANGUAGE_CODES } from "@/lib/supported-languages";
 import { SITE_LOCALE_METADATA, type SiteLocale } from "@/lib/site-locale";
 
 export const EU_LANGUAGE_CODES = [
@@ -38,8 +39,13 @@ export function getLanguageName(code: string, locale: SiteLocale) {
   }
 }
 
-export function getPopularLanguageOptions(locale: SiteLocale) {
-  return EU_LANGUAGE_CODES.map((code) => ({
+const projectLanguages = new Set<string>([
+  ...EU_LANGUAGE_CODES,
+  ...SUPPORTED_TRANSLATION_LANGUAGE_CODES,
+]);
+
+export function getProjectLanguageOptions(locale: SiteLocale) {
+  return Array.from(projectLanguages, (code) => ({
     code,
     name: getLanguageName(code, locale),
   }));
