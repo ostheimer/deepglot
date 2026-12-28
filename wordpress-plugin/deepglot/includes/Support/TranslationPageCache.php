@@ -106,7 +106,8 @@ final class TranslationPageCache
         foreach ($trees as $base => $certain) {
             $directories = [$base];
             // Rocket stores every spelling of an address on its own ("/%66lowers/").
-            $segments = $path === '' ? [] : explode('/', rawurldecode(substr($path, 1)));
+            // WordPress finds a page regardless of upper and lower case.
+            $segments = $path === '' ? [] : explode('/', $this->spelling(substr($path, 1)));
             foreach ($segments as $depth => $segment) {
                 $parents = $directories;
                 $directories = [];
@@ -117,7 +118,7 @@ final class TranslationPageCache
                     if ($names === null) return null;
                     foreach ($names as $name) {
                         $end = $depth === count($segments) - 1 ? strpos($name, '#') : false;
-                        if (rawurldecode($end === false ? $name : substr($name, 0, $end)) === $segment) {
+                        if ($this->spelling($end === false ? $name : substr($name, 0, $end)) === $segment) {
                             $directories[] = $parent . '/' . $name;
                         }
                     }
@@ -232,6 +233,12 @@ final class TranslationPageCache
         // "loggedin" is the shared tree of all accounts.
         return $user === 'loggedin' || !function_exists('get_user_by')
             || (bool) get_user_by('login', rawurldecode($user));
+    }
+
+    private function spelling(string $name): string
+    {
+        $name = rawurldecode($name);
+        return function_exists('mb_strtolower') ? mb_strtolower($name, 'UTF-8') : strtolower($name);
     }
 
     /** Names for finding copies. The files themselves are always listed again. */

@@ -125,11 +125,8 @@ class TranslationCache
         // A provider response already in flight cannot overwrite an accepted
         // edit. Only a later event or a language generation change retires it.
         $suffix = $this->editSuffix();
-        $manual = $suffix === '' ? false : get_transient($envelopeKey . $suffix);
-        if (is_string($manual)) {
-            $decoded = $this->decodeEnvelope($manual, $binding);
-            if ($decoded !== null) return $decoded;
-        }
+        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        if ($saved !== null) return $saved;
         $value = get_transient($envelopeKey);
 
         if ($value !== false) {
@@ -190,10 +187,8 @@ class TranslationCache
         }
         [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         $suffix = $this->editSuffix();
-        $manual = $suffix === '' ? false : get_transient($key . $suffix);
-        if (is_string($manual) && ($saved = $this->decodeEnvelope($manual, $binding)) !== null) {
-            return $saved === $translated;
-        }
+        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        if ($saved !== null) return $saved === $translated;
         $envelope = $this->encodeEnvelope($translated, $binding);
 
         if (set_transient($key, $envelope, self::TTL)) {
@@ -225,7 +220,7 @@ class TranslationCache
             foreach (array_chunk($texts, 100) as $chunk) {
                 $options = [];
                 foreach ($chunk as $text) {
-                    [$key] = $this->envelopeKeys($text, $sourceLang, $targetLang);
+                    [$key] = $this->digestKeys(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, false);
                     $options[] = '_transient_' . $key . $suffix;
                     $options[] = '_transient_timeout_' . $key . $suffix;
                 }
@@ -298,17 +293,20 @@ class TranslationCache
             if ($this->isBlank($value)) return false;
             [$key, $binding] = $this->digestKeys($digest, $entry['targetLang']);
             $envelope = $this->encodeEnvelope($value, $binding);
-            $guard = $key . $suffix;
+            [$plain, $guardBinding] = $this->digestKeys($digest, $entry['targetLang'], false);
+            $guard = $plain . $suffix;
+            $edit = $this->editValue($digest, $value, $guardBinding);
             $active = $this->editSuffix() === $suffix;
             $base = get_transient($key);
             $protected = get_transient($guard);
             $before = [$key => $base, $guard => $protected];
             $writes = [];
-            if ($active && (!is_string($protected) || $this->decodeEnvelope($protected, $binding) === null)) {
+            if ($active && $this->readEdit($digest, $entry['targetLang'], $suffix) === null) {
                 // Pin the currently readable machine value while replacing
                 // the base key. Never copy a different language generation.
-                if (is_string($base) && $this->decodeEnvelope($base, $binding) !== null) {
-                    $writes[] = [$guard, $base];
+                $readable = is_string($base) ? $this->decodeEnvelope($base, $binding) : null;
+                if ($readable !== null) {
+                    $writes[] = [$guard, $this->editValue($digest, $readable, $guardBinding)];
                 } else {
                     $active = false;
                 }
@@ -316,8 +314,8 @@ class TranslationCache
             // Publish the readable slot last. If either write fails restore
             // both, including a formerly absent slot. Otherwise a later
             // eviction can reveal the unconfirmed edit through the fallback.
-            $writes[] = [$active ? $key : $guard, $envelope];
-            $writes[] = [$active ? $guard : $key, $envelope];
+            $writes[] = $active ? [$key, $envelope] : [$guard, $edit];
+            $writes[] = $active ? [$guard, $edit] : [$key, $envelope];
             foreach ($writes as [$slot, $payload]) {
                 if (get_transient($slot) === $payload) continue;
                 set_transient($slot, $payload, self::TTL);
@@ -352,7 +350,7 @@ class TranslationCache
                 $keys[] = $base . self::EPOCH_SUFFIX . $suffix;
             }
             if (($fence = $this->fence($digest, 'en')) !== '') {
-                foreach ([$base, $base . self::EPOCH_SUFFIX] as $name) array_push($keys, $name . $fence, $name . $fence . $suffix);
+                foreach ([$base, $base . self::EPOCH_SUFFIX] as $name) $keys[] = $name . $fence;
             }
             // During migration the base key for literal "text|2" may be
             // the old translation of "text" at epoch 2. Only block its digest.
@@ -403,18 +401,42 @@ class TranslationCache
         return $this->digestKeys(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang);
     }
 
-    private function digestKeys(string $digest, string $targetLang): array
+    private function digestKeys(string $digest, string $targetLang, bool $fenced = true): array
     {
         $epoch = $this->languageEpoch($targetLang);
         $key = self::ENVELOPE_KEY_PREFIX . $digest;
         $upgrade = function_exists('get_option') ? (array) get_option(self::UPGRADE_OPTION, []) : [];
-        $fence = $this->fence($digest, $targetLang);
+        $fence = $fenced ? $this->fence($digest, $targetLang) : '';
         if ($epoch === 0 && !$upgrade) return [$key . $fence, $key . $fence, 0, []];
 
         $key .= self::EPOCH_SUFFIX . $fence;
         return [$key, $key . '|' . $epoch, $epoch, $upgrade];
     }
 
+    /**
+     * A confirmed edit must stay readable when the token of its text is later
+     * forgotten or merged. Its name therefore has no token. The value names it
+     * instead, so that an edit from before the last known switch is not used.
+     */
+    private function editValue(string $digest, string $value, string $binding): string
+    {
+        $fence = $this->fence($digest, '');
+        return ($fence === '' ? '' : $fence . '|') . $this->encodeEnvelope($value, $binding);
+    }
+
+    private function readEdit(string $digest, string $targetLang, string $suffix): ?string
+    {
+        if ($suffix === '') return null;
+        [$key, $binding] = $this->digestKeys($digest, $targetLang, false);
+        $stored = get_transient($key . $suffix);
+        if (!is_string($stored)) return null;
+        $end = strpos($stored, '|');
+        $known = $this->fence($digest, '');
+        if ($known !== '' && $known !== ($end === false ? '' : substr($stored, 0, $end))) return null;
+        return $this->decodeEnvelope($end === false ? $stored : substr($stored, $end + 1), $binding);
+    }
+
+    /** Empty language: only the token of this very text, not the merged one. */
     private function fence(string $digest, string $targetLang): string
     {
         $this->fences ??= $this->currentFences();

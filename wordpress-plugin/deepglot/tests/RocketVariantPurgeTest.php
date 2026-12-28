@@ -126,7 +126,8 @@ try {
     // Every spelling of the same address is stored on its own.
     $clean();
     $spellings = ['example.invalid/en/%67arden/flowers/index.html', 'example.invalid/en/garden/%66lowers/#lang=en/index.html',
-        'example.invalid/%65n/garden/flowers#lang=en/index.html', 'example.invalid/en/garden/flowers/index.html'];
+        'example.invalid/%65n/garden/flowers#lang=en/index.html', 'example.invalid/en/garden/flowers/index.html',
+        'example.invalid/en/garden/Flowers/#lang=en/index.html', 'example.invalid/en/%47arden/flowers/index.html'];
     $near = ['example.invalid/en/%67arden/flowers/roses/index.html', 'example.invalid/en/%67ardens/flowers/index.html',
         'example.invalid/en/garden%23x/flowers/index.html'];
     $write([...$spellings, ...$near]);

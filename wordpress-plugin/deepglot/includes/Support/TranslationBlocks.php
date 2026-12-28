@@ -279,9 +279,12 @@ final class TranslationBlocks
         array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = []
     ): bool {
         $known = self::fences();
-        // Groups stored by an older plugin version have no token yet.
-        $fence = self::fence($known ?? [], $known === null
-            ? array_map('strval', array_keys($finished['blocks'] + array_flip($superseded))) : $superseded);
+        // Groups stored by an older plugin version have no token yet, even if a list exists.
+        // A retry of the same values keeps its token, or it would fill the list.
+        $before = self::values($prior);
+        $changed = array_filter($superseded, static fn($digest) => ($before[$digest] ?? null) !== $finished['blocks'][$digest]);
+        $fence = self::fence($known ?? [], !isset($prior['fence'])
+            ? array_map('strval', array_keys($finished['blocks'] + array_flip($superseded))) : $changed);
         $visible['fence'] = $finished['fence'] = $fence;
         if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
         update_option(self::FENCE_COPY, $fence, false);
