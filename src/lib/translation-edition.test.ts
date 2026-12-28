@@ -30,6 +30,11 @@ test("new texts keep every glossary term, only the first letter may adapt", () =
   const both = [...rules, { originalTerm: "Leim", translatedTerm: "Glue", caseSensitive: false }];
   assert.equal(keepsGlossary("Kleber und Leim", "Glue", both), false);
   assert.equal(keepsGlossary("Kleber und Leim", "Glue and glue", both), true);
+  // Overlapping terms: the longest first, on both sides.
+  const nested = [...rules, { originalTerm: "Sekundenkleber", translatedTerm: "superglue", caseSensitive: false }];
+  assert.equal(keepsGlossary("Kleber und Sekundenkleber", "superglue", nested), false);
+  assert.equal(keepsGlossary("Kleber und Sekundenkleber", "Glue and superglue", nested), true);
+  assert.equal(keepsGlossary("Sekundenkleber", "Superglue", nested), true);
   assert.equal(keepsGlossary("Papier", "Paper", rules), true);
 });
 

@@ -10,7 +10,7 @@ import { assertValidTranslationContent, TranslationWorkflowError } from "./trans
 import { canManageProjectForWrite } from "./project-access";
 import { lockProjectRuntimeConfiguration } from "./project-runtime-configuration-lock";
 import { wordpressCacheKey } from "./url-operations";
-import { acknowledgedHead, blockPrefix, digest, probeScope, publishBlock, type ChainClient } from "./wordpress-block";
+import { acknowledgedHead, blockOverlap, blockPrefix, digest, probeScope, publishBlock, type ChainClient } from "./wordpress-block";
 
 /**
  * Editorial editions: complete, checked versions of one English page.
@@ -220,35 +220,41 @@ export async function confirmSwitches(db: Records, projectId: string, cursor: bi
 }
 
 /**
- * A page rendered with an older group state must not receive a part of a newer
- * edition. Returns the text of that older state, or null when it must stay
- * open. Texts without an entry are not affected. Call this after the current
- * rows were read: a row changed by a switch then always comes with its switch.
+ * Answers which text of an edited page belongs to a position in the event
+ * feed: undefined if no later edition wrote or bound it, null if it must stay
+ * open. Create the reader after the current rows were read: a row changed by
+ * a switch then always comes with its switch.
  */
+export async function editionReader(db: Records, projectId: string, generation: string | undefined) {
+  const switches = (await readSwitches(db, projectId)).filter(s => s.generation === generation);
+  const editions = new Map<string, Loaded | null>();
+  return async (cursor: bigint, source: string): Promise<string | null | undefined> => {
+    if (!switches.length) return undefined;
+    const key = computeTranslationHash(source, "de", "en");
+    const next = switches.find(s => s.event > cursor && s.hashes.includes(key));
+    if (!next) return undefined;
+    // An installation that lost its state after the switch also reports an
+    // older position. The text from before the first edition would be wrong
+    // there. From the first edition on, a position names the edition it shows.
+    const edited = switches.some(s => s.path === next.path && s.event <= cursor);
+    if (!edited && next.confirmed && (cursor === BigInt(0) || next.graceUntil <= new Date())) return null;
+    if (!editions.has(next.edition)) editions.set(next.edition, await readEdition(db, projectId, next.edition));
+    const before = editions.get(next.edition)?.members.find(member => member.originalHash === key)?.before;
+    return before === undefined || suspiciousMachineText(source, before) ? null : before;
+  };
+}
+
+/** A page rendered with an older group state must not receive a part of a newer edition. */
 export async function textsBeforeSwitch(
   db: Records, projectId: string, generation: string | undefined, header: string | null, texts: string[],
 ) {
   const result = new Map<string, string | null>();
   if (header === null) return result;
-  const switches = (await readSwitches(db, projectId)).filter(s => s.generation === generation);
-  if (!switches.length) return result;
+  const before = await editionReader(db, projectId, generation);
   const cursor = /^\d{1,19}$/.test(header) ? BigInt(header) : BigInt(0);
-  const editions = new Map<string, Loaded | null>();
   for (const source of new Set(texts)) {
-    const key = computeTranslationHash(source, "de", "en");
-    const next = switches.find(s => s.event > cursor && s.hashes.includes(key));
-    if (!next) continue;
-    // An installation that lost its state after the switch also reports an
-    // older position. The text from before the first edition would be wrong
-    // there. From the first edition on, a position names the edition it shows.
-    const edited = switches.some(s => s.path === next.path && s.event <= cursor);
-    if (!edited && next.confirmed && (cursor === BigInt(0) || next.graceUntil <= new Date())) {
-      result.set(source, null);
-      continue;
-    }
-    if (!editions.has(next.edition)) editions.set(next.edition, await readEdition(db, projectId, next.edition));
-    const before = editions.get(next.edition)?.members.find(member => member.originalHash === key)?.before;
-    result.set(source, before === undefined || suspiciousMachineText(source, before) ? null : before);
+    const text = await before(cursor, source);
+    if (text !== undefined) result.set(source, text);
   }
   return result;
 }
@@ -264,8 +270,17 @@ export function keepsGlossary(original: string, value: string, rules: Parameters
     const term = lower(translatedTerm);
     needed.set(term, (needed.get(term) ?? 0) + protectedText.split(token).length - 1);
   }
-  return [...needed].every(([term, count]) =>
-    [...new Set([term, upper(term)])].reduce((sum, variant) => sum + value.split(variant).length - 1, 0) >= count);
+  // As in the source: the longest term first, and each place serves only one.
+  let rest = value;
+  return [...needed].sort(([a], [b]) => b.length - a.length).every(([term, count]) => {
+    let found = 0;
+    for (const variant of new Set([term, upper(term)])) {
+      const parts = rest.split(variant);
+      found += parts.length - 1;
+      rest = parts.join("\0");
+    }
+    return found >= count;
+  });
 }
 
 type Row = Prisma.TranslationGetPayload<{ include: typeof reversalInclude }> & { latestRevision?: string };
@@ -329,6 +344,7 @@ async function checkObservation(tx: Prisma.TransactionClient, projectId: string,
   if (probe.after !== String(client.head?.id ?? 0) || client.chain.view !== digest([probe.nonce, shown])) reject();
 }
 
+const editionKey = (projectId: string, path: string) => blockPrefix + digest(["edition1", projectId, path]);
 type Client = Awaited<ReturnType<typeof openInstallation>>;
 
 async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserId: string, client: Client, input: Page) {
@@ -368,6 +384,9 @@ async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserI
   });
   if (new Set(members.map(m => m.cacheKey)).size !== members.length || !members.some(m => m.value !== m.before) ||
       Buffer.byteLength(JSON.stringify(members.map(({ cacheKey, text }) => [cacheKey, text]))) > MAX_BYTES) reject();
+  // An earlier group of these texts would refuse the switch later on.
+  if (await blockOverlap(tx, projectId, editionKey(projectId, path),
+    members.filter(m => m.value !== m.before).map(m => m.id), ids)) reject();
   const shown = order.map((i): [string, string] => [members[i].cacheKey, members[i].shown]);
   const start = digest([shown, context]);
   // An active edition may be followed on a rebuilt installation or after a
@@ -453,7 +472,7 @@ async function activate(tx: Prisma.TransactionClient, projectId: string, organiz
     plan: { source: "MANUAL" as const, revision: () => revisionId(edition.id, member.id) },
   }]);
   await saveRows(tx, projectId, organizationId, actorUserId, writes, true, "edition");
-  const cacheKey = blockPrefix + digest(["edition1", projectId, path]);
+  const cacheKey = editionKey(projectId, path);
   if (!await publishBlock(tx, projectId, cacheKey, {
     stage: "editorial", edition: edition.id, client: client.identity, site: client.site,
     chain: { install: edition.install, generation: edition.generation, context: edition.context },

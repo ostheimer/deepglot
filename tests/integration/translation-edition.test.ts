@@ -417,3 +417,70 @@ test("a language that was removed and added again starts with a first edition", 
   await f.activate(b);
   assert.deepEqual((await f.rows()).map(row => row.translatedText), second);
 });
+
+test("single events that are read again never bring a later edition forward", options, async t => {
+  const f = await fixture(t);
+  const { updateProjectTranslationContent } = await import("@/lib/translation-workflow");
+  /** A single correction that is taken back leaves an ordinary machine text and two events. */
+  const correctAndUndo = async (index: number) => {
+    const row = (await f.rows())[index];
+    const base = { projectId: f.projectId, translationId: row.id, actorUserId: f.user.id,
+      actor: { canManage: true, projectMemberId: null, langCode: null } };
+    const saved = await updateProjectTranslationContent({ ...base, translatedText: "Temporary", expectedUpdatedAt: row.updatedAt,
+      reversible: { originalHash: row.originalHash, paths: [path] } });
+    const revision = await f.db.translationContentRevision.findFirstOrThrow({ where: { translationId: row.id }, orderBy: { createdAt: "desc" } });
+    await updateProjectTranslationContent({ ...base, translatedText: row.translatedText, expectedUpdatedAt: saved.updatedAt, undoRevisionId: revision.id });
+    const { entries } = (await f.poll()).cacheInvalidations;
+    assert.equal(entries.length, 2);
+    Object.assign(f.state, { cursor: entries.at(-1).id, receipt: "", answer: {} });
+    await f.poll();
+  };
+  await f.db.translationContext.createMany({ data: [{ translationId: (await f.rows())[2].id, urlPath: path }] });
+  await correctAndUndo(1);
+  const start = f.state.cursor;
+  // The first edition keeps the third text, a later one changes it.
+  const kept = first.with(2, old[2]), later = kept.with(2, "One leaf");
+  await f.page("observe", kept);
+  await f.render();
+  const a = (await f.page("stage", kept)).edition as string;
+  await f.page("stage", second, a);
+  await f.receive();
+  await f.activate(a);
+  await f.apply(shownFirst.with(2, old[2]));
+  await f.poll();
+  const atA = f.state.cursor;
+  await correctAndUndo(2);
+  await f.page("observe", later, a);
+  await f.render();
+  const c = (await f.page("stage", later, a)).edition as string;
+  await f.receive();
+  await f.activate(c);
+  await f.apply(shownFirst.with(2, "One leaf"));
+  await f.poll();
+
+  await f.rebuild();
+  const { entries } = (await f.poll()).cacheInvalidations;
+  assert.equal(entries.length, 2);
+  assert.ok(entries.every((entry: object) => !("replacement" in entry)), "the text of an edition arrived before it");
+  f.state.cursor = start;
+  const replayed = await f.apply(shownFirst.with(2, old[2]));
+  assert.equal(replayed.id, atA);
+  const singles = (await f.poll()).cacheInvalidations.entries;
+  assert.deepEqual(singles.map((entry: { replacement: { value: string } }) => entry.replacement.value), [old[2], old[2]]);
+  assert.deepEqual((await f.translate(singles[1].id)).to_words, kept);
+  f.state.cursor = singles[1].id;
+  assert.equal((await f.apply(shownFirst.with(2, "One leaf"))).block.edition, c);
+});
+
+test("texts of an earlier group are refused before anything is stored", options, async t => {
+  const f = await fixture(t);
+  const [row] = await f.rows();
+  const group = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, cacheKey: "block1:" + "e".repeat(64),
+    urlPath: JSON.stringify({ ids: [row.id], writes: [row.id] }) } });
+  const last = await f.db.urlCacheInvalidation.create({ data: { projectId: f.projectId, urlPath: "/en/other/", cacheKey: "f".repeat(40) } });
+  f.state.cursor = String(last.id);
+  await f.poll();
+  await f.denied(f.page("observe", first));
+  await f.db.urlCacheInvalidation.delete({ where: { id: group.id } });
+  await f.page("observe", first);
+});

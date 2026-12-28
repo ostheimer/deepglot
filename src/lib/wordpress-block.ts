@@ -258,23 +258,28 @@ async function snapshot(
   return { versions, members };
 }
 
+/** Two groups may share an unchanged control, never a write. */
+export async function blockOverlap(
+  tx: Prisma.TransactionClient, projectId: string, cacheKey: string, writes: string[], ids: string[],
+) {
+  const overlap = await tx.$queryRaw<{ id: bigint }[]>`
+    SELECT id FROM "UrlCacheInvalidation"
+    WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
+      AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
+        ("urlPath"::jsonb->'ids') ?| ${writes}::text[] OR
+        ("urlPath"::jsonb->'writes') ?| ${ids}::text[]
+      ELSE false END LIMIT 1
+  `;
+  return overlap.length > 0;
+}
+
 export async function publishBlock(
   tx: Prisma.TransactionClient, projectId: string, cacheKey: string,
   plan: Omit<z.infer<typeof manifest>, "versions" | "keys">,
 ) {
   // Under the project lock, reserve each changed member for one group.
-  // Two groups may share an unchanged control, never a write.
-  if (plan.stage === "prepare" || plan.stage === "editorial") {
-    const overlap = await tx.$queryRaw<{ id: bigint }[]>`
-      SELECT id FROM "UrlCacheInvalidation"
-      WHERE "projectId" = ${projectId} AND "cacheKey" <> ${cacheKey}
-        AND CASE WHEN "cacheKey" LIKE 'block1:%' THEN
-          ("urlPath"::jsonb->'ids') ?| ${plan.writes}::text[] OR
-          ("urlPath"::jsonb->'writes') ?| ${plan.ids}::text[]
-        ELSE false END LIMIT 1
-    `;
-    if (overlap.length) return false;
-  }
+  if ((plan.stage === "prepare" || plan.stage === "editorial") &&
+      await blockOverlap(tx, projectId, cacheKey, plan.writes, plan.ids)) return false;
   const current = await snapshot(tx, projectId, plan);
   if (!current) return false;
   const urlPath = JSON.stringify({ ...plan, versions: current.versions, keys: current.members.map(member => member.cacheKey) });

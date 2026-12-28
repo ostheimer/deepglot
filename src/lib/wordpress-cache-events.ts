@@ -1,6 +1,7 @@
 import type { Prisma } from "@prisma/client";
 import { decodeWordpressCacheInvalidationKey, wordpressCacheKey } from "./url-operations";
 
+import { editionReader } from "./translation-edition";
 import { replayableRestoration } from "./translation-reversal";
 import { blockPage, blockPrefix, type BlockClient } from "./wordpress-block";
 import { resolveImportEvents } from "./wordpress-import-events";
@@ -10,7 +11,7 @@ type Event = { id: bigint; urlPath: string; cacheKey: string };
 // Keep the existing wire format for older clients. Resolve references at read
 // time so replay (including undo) never restores a historical translation.
 export async function wordpressCacheEvents(
-  db: Pick<Prisma.TransactionClient, "translation" | "$queryRaw" | "apiIdempotencyRecord" | "translationContext">,
+  db: Pick<Prisma.TransactionClient, "translation" | "$queryRaw" | "apiIdempotencyRecord" | "translationContext" | "projectLanguage">,
   projectId: string,
   rows: Event[],
   withReplacements: boolean,
@@ -73,16 +74,25 @@ export async function wordpressCacheEvents(
     entries.push(whole);
     return { entries, hasMore: rows.length > 1 };
   }
+  // A later edition may have written a text whose earlier single events are
+  // read again. They must not bring its text forward to their own position.
+  const editable = current.some(row => row.langFrom === "de" && row.langTo === "en") ||
+    [...imported.values()].some(row => row.langFrom === "de" && row.langTo === "en");
+  const before = editable ? await editionReader(db, projectId, (await db.projectLanguage.findFirst({
+    where: { projectId, langCode: "en" }, select: { id: true },
+  }))?.id) : undefined;
   let bytes = 0;
   for (const { translationId, entry } of page) {
     const legacy = imported.get(entry.id);
     const row = translationId ? byId.get(translationId) : legacy && {
       ...legacy, contexts: legacy.paths.map(urlPath => ({ urlPath })),
     };
-    const resolved = row && row.langTo.toLowerCase() === entry.targetLang &&
+    const earlier = row && row.langFrom === "de" && row.langTo === "en"
+      ? await before?.(BigInt(entry.id), row.originalText) : undefined;
+    const resolved = row && earlier !== null && row.langTo.toLowerCase() === entry.targetLang &&
       wordpressCacheKey(row.langFrom, row.langTo, row.originalText) === entry.cacheKey
       ? { ...entry, replacement: {
-          sourceLang: row.langFrom.toLowerCase(), value: row.translatedText,
+          sourceLang: row.langFrom.toLowerCase(), value: earlier ?? row.translatedText,
           paths: row.contexts.map(context => context.urlPath),
         } }
       : entry;
