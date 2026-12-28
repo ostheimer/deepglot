@@ -325,6 +325,8 @@ final class TranslationBlocks
     private static function sharedRecord(): array
     {
         if (!function_exists('wp_using_ext_object_cache') || !wp_using_ext_object_cache()) return [];
+        // Depending on its version, WordPress then never asks for the value.
+        if (isset(((array) wp_cache_get('notoptions', 'options', true))[self::CURSOR])) return [];
         $record = maybe_unserialize(wp_cache_get(self::CURSOR, 'options', true));
         return is_array($record) ? $record : [];
     }
@@ -362,7 +364,8 @@ final class TranslationBlocks
                 && $wpdb->get_row($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::CURSOR))) $raw = '';
             if ($raw === false || $wpdb->last_error) return false;
             $record = maybe_unserialize($raw);
-            if (is_array($record)) {
+            // An empty position is only a beginning. Its first event may have ended after the copy.
+            if (is_array($record) && ($record || !self::awaitsRepair($record))) {
                 self::keepCopy($record);
                 return true;
             }
@@ -442,12 +445,14 @@ final class TranslationBlocks
         if ($current && !$current()) return false;
         update_option(self::COPY, $record, false);
         if (self::stored(self::COPY) !== $record) return false;
+        if (!$current) return true;
+        // Without a former copy, an undecided selection counts by itself.
+        $later = is_array($before) ? self::reach($before) > self::reach($record)
+            : !isset($record['selected']) && TranslationEditions::undecided();
+        if (!$later || $current()) return true;
         // Lost at exactly this moment: the later state may have been seen.
-        if ($current && is_array($before) && self::reach($before) > self::reach($record) && !$current()) {
-            update_option(self::COPY, $before, false);
-            return false;
-        }
-        return true;
+        is_array($before) ? update_option(self::COPY, $before, false) : delete_option(self::COPY);
+        return false;
     }
 
     /** Last event whose texts a page shows with this record. */

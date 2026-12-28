@@ -299,17 +299,18 @@ $announce = static function (int $count, string $start) use ($prepare, $drain, $
     checkEarlier(isset(unserialize($db[COPY])['selected'], unserialize($db[CURSOR])['switching'])
         && !isset(unserialize($db[CURSOR])['selected']) && $read() === $from, 'Fixture was not interrupted there');
 };
+$busy = static function (string $kind) use (&$runs, &$atRequest): void {
+    $visitor = fopen((new ReflectionClass(TranslationBlocks::class))->getFileName(), 'rb');
+    flock($visitor, LOCK_SH);
+    $atRequest = static function () use ($visitor) { flock($visitor, LOCK_UN); };
+    try { $runs[$kind](); } finally { $atRequest = null; fclose($visitor); }
+};
 $runs = ['poll' => static fn() => (new SettingsSync($config, new Client($config)))->refreshRuntimeConfig(null, null, true),
     'background run' => static fn() => (new SettingsSync($config, new Client($config)))->drainCacheInvalidationsInBackground(
         Client::configurationIdentityFor($config->getApiKey(), $config->getApiBaseUrl())),
     'repair' => static fn() => TranslationBlocks::repair(),
     // Until the service answers, another visitor's page is being stored: no repair, but a writer afterwards.
-    'poll, lock busy' => static function () use (&$runs, &$atRequest) {
-        $visitor = fopen((new ReflectionClass(TranslationBlocks::class))->getFileName(), 'rb');
-        flock($visitor, LOCK_SH);
-        $atRequest = static function () use ($visitor) { flock($visitor, LOCK_UN); };
-        try { $runs['poll'](); } finally { $atRequest = null; fclose($visitor); }
-    }];
+    'poll, lock busy' => static fn() => $busy('poll'), 'background run, lock busy' => static fn() => $busy('background run')];
 
 // The reported case: a process has read the position, only then it is lost, and
 // another request shows the new edition. Four new requests after the repair.
@@ -422,6 +423,13 @@ foreach ([33, 0, 605] as $count) {
                     }
                 }
                 if ($count !== 33) continue;
+                // The copy was already missing or damaged, for example right after an update of the plugin.
+                foreach (['missing', 'damaged'] as $copy) {
+                    if ($answer === 'a correction elsewhere') continue;
+                    $db = $begin;
+                    $lose(COPY, $copy === 'missing' ? 'lost' : 'damaged');
+                    $disturb("$start, $kind, service sends $answer, copy $copy before", $db, $history, $run, null, 'lost', false, true);
+                }
                 // It has read nothing before, so the loss may be the first thing it notices.
                 $disturb("$start, $kind, service sends $answer, no page rendered", $begin, $history, $run, ACTIVE, 'lost', false, true, false);
                 $down = true;
@@ -495,5 +503,25 @@ foreach (['single values', 'edition'] as $start) {
         }
     }
 }
+
+// Nothing was left of the position. The first event afterwards ends or is
+// refused at any write, also between the copy and the still empty position.
+$stops = [];
+foreach (['lost', 'damaged'] as $how) {
+    foreach (['ended', 'refused'] as $end) {
+        for ($stop = 1, $at = ''; $at !== null; $stop++) {
+            $prepare(33, 'edition');
+            $feed = [4 => $correction(4)];
+            $lose(CURSOR, $how);
+            unset($db[COPY]);
+            $at = $interrupt($stop, $end);
+            $stops[(string) $at] = true;
+            $feed[6] = ['id' => '6'] + $switch(6, $to, $idB);
+            for ($i = 0; $i < 6; $i++) $drain();
+            checkEarlier($read() === $to, "Position $how, no copy, first event $end at write $stop ($at): standing still");
+        }
+    }
+}
+checkEarlier(isset($stops[CURSOR], $stops[COPY]), 'The first event was not interrupted there');
 
 echo "EarlierProcessTest: OK ($cases disturbed processes)\n";

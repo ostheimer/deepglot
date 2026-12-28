@@ -200,6 +200,13 @@ final class TranslationEditions
         return $entries;
     }
 
+    /** A switch was interrupted, and no writer has decided yet whether its selection counts. */
+    public static function undecided(): bool
+    {
+        foreach (self::rows() as $entry) if (array_key_exists('before', $entry)) return true;
+        return false;
+    }
+
     /** Drop the undecided part of an interrupted or finished switch. Only for the owner of the writer lock. */
     public static function settle($record): bool
     {
