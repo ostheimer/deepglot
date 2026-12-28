@@ -403,9 +403,14 @@ class Client
     private function renderedVersion(string $identity): array
     {
         if (!function_exists('get_option') || !class_exists(TranslationBlocks::class)) return [];
-        return ['X-Deepglot-Cursor' => self::cacheCursorFor(
-            get_option('deepglot_url_cache_invalidation_cursor', []), $identity
-        )];
+        $record = get_option('deepglot_url_cache_invalidation_cursor', []);
+        $cursor = self::cacheCursorFor($record, $identity);
+        // While the feed is replayed, pages show the selected editions and not
+        // the position reached so far. An older one would return older texts.
+        if ($cursor === '0' || !empty($record['replay'])) {
+            $cursor = (string) max((int) $cursor, TranslationEditions::position());
+        }
+        return ['X-Deepglot-Cursor' => $cursor];
     }
 
     private function dispatchTranslate(array $payload, string $apiKey, string $baseUrl, ?int $timeout = null)
@@ -633,7 +638,7 @@ class Client
                 $chain = TranslationChain::query($identity, $cacheAfter);
                 if ($chain !== '') {
                     $capability .= $chain . '&cache_editions=1&edition_receipts='
-                        . rawurlencode(TranslationEditions::receipts($identity, TranslationChain::instance()));
+                        . rawurlencode(TranslationEditions::receipts(TranslationChain::instance()));
                 }
             }
             if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {

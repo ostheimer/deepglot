@@ -320,7 +320,7 @@ class SettingsSync
 
         if ($applied) {
             if ($apiKeyOverride === null && $baseUrlOverride === null && isset($runtimeConfig['editions'])
-                && TranslationEditions::accept($runtimeConfig['editions'], $identity)) {
+                && TranslationEditions::accept($runtimeConfig['editions'])) {
                 $this->scheduleCacheInvalidationDrain($identity);
             }
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
@@ -420,7 +420,7 @@ class SettingsSync
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 // Confirm a new copy with the next poll of this run.
                 $copied = is_array($runtimeConfig) && isset($runtimeConfig['editions'])
-                    && TranslationEditions::accept($runtimeConfig['editions'], $identity);
+                    && TranslationEditions::accept($runtimeConfig['editions']);
                 if (is_wp_error($runtimeConfig) || !is_array($runtimeConfig)
                     || !$this->applyCacheInvalidations($runtimeConfig, $identity, $cursor)) {
                     $this->scheduleCacheInvalidationDrain($identity, 60);
@@ -514,11 +514,13 @@ class SettingsSync
             $edits = [];
             foreach ($batch['entries'] as $entry) {
                 if (($entry['targetLang'] ?? 'en') !== 'en') continue;
-                $value = $replacements[$entry['cacheKey']]['replacement']['value'] ?? null;
+                // Also while English is paused: its editions return unchanged.
+                $data = $entry['replacement'] ?? [];
+                $value = ($data['sourceLang'] ?? null) === 'de' ? $data['value'] : null;
                 $edits[$entry['cacheKey']] = [(int) $entry['id'], is_string($value) ? base64_encode($value) : false];
             }
-            if (!TranslationEditions::edit($edits, $identity)) return false;
-            $receipt = TranslationBlocks::markReplay($receipt, $identity);
+            if (!TranslationEditions::edit($edits)) return false;
+            $receipt = TranslationBlocks::markReplay($receipt);
             $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;

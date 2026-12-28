@@ -26,7 +26,7 @@ final class TranslationChain
 
     private static function binding(string $identity, string $instance): string
     {
-        return hash('sha256', $identity . '|' . $instance . '|' . get_site_url());
+        return hash('sha256', $identity . '|' . $instance . '|' . TranslationEditions::site());
     }
 
     public static function query(string $identity, string $cursor): string

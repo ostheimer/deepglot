@@ -311,6 +311,7 @@ final class TranslationBlocks
             update_option(Client::BLOCK_OWNER, $owner, false);
             if (get_option(Client::BLOCK_OWNER, null) !== $owner) return false;
         }
+        TranslationCache::forget(self::FENCE_COPY);
         update_option(self::FENCE_COPY, $fence, false);
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
         if ($select && !$select()) return false;
@@ -406,7 +407,7 @@ final class TranslationBlocks
             unset($next['blockReceipt'], $next['switching']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
-            $next = self::markReplay($next, $identity);
+            $next = self::markReplay($next);
             if (($fence = self::fences()) !== null) $next['fence'] = $fence;
             return self::commit($prior, $next);
         }
@@ -460,21 +461,21 @@ final class TranslationBlocks
         unset($next['blockReceipt'], $next['switching']);
         $digests = array_map('strval', array_keys($changes));
         if ($edition === null && !TranslationEditions::edit(
-            array_map(static fn($value) => [(int) $id, $value], $changes), $identity
+            array_map(static fn($value) => [(int) $id, $value], $changes)
         )) return false;
-        $next = self::markReplay(['cursor' => $id] + $next, $identity);
+        $next = self::markReplay(['cursor' => $id] + $next);
         $finished = $next;
         $next['cursor'] = $cursor;
         $finished['blockReceipt'] = $block['receipt'];
         return self::publish($prior, $next, $finished, $options, ['en' => array_values(array_unique($paths))], $digests,
-            $edition === null ? null : static fn() => TranslationEditions::select($edition, $path, (int) $id, $digests, $identity));
+            $edition === null ? null : static fn() => TranslationEditions::select($edition, $path, (int) $id, $digests));
     }
 
     /** Until a replay has caught up, readers use the copies of the selected editions. */
-    public static function markReplay(array $record, string $identity): array
+    public static function markReplay(array $record): array
     {
         unset($record['replay']);
-        if (TranslationEditions::ahead((int) $record['cursor'], $identity)) $record['replay'] = true;
+        if (TranslationEditions::position() > (int) $record['cursor']) $record['replay'] = true;
         return $record;
     }
 }

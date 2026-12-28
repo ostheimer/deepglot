@@ -81,12 +81,19 @@ class TranslationCache
 
     public static function forgetCursor(): void
     {
-        wp_cache_delete(self::CURSOR_OPTION, 'options');
+        self::forget(self::CURSOR_OPTION);
+    }
+
+    /** Read this option from the database next time. */
+    public static function forget(string $name): void
+    {
+        if (!function_exists('wp_cache_delete')) return;
+        wp_cache_delete($name, 'options');
         // The first group of a site creates the option while this request
         // still remembers that it does not exist.
         $absent = function_exists('wp_cache_get') ? wp_cache_get('notoptions', 'options') : null;
-        if (is_array($absent) && isset($absent[self::CURSOR_OPTION])) {
-            unset($absent[self::CURSOR_OPTION]);
+        if (is_array($absent) && isset($absent[$name])) {
+            unset($absent[$name]);
             wp_cache_set('notoptions', $absent, 'options');
         }
     }
@@ -233,12 +240,13 @@ class TranslationCache
             if (!is_array($current) || $current === $record) break;
             self::forgetCursor();
         }
-        $replay = is_array($record) && !empty($record['replay']);
-        if ($missing || $replay) {
+        $trusted = TranslationEditions::trusted($record);
+        if ($missing || $trusted !== null) {
             $sources = [];
             foreach ($texts as $text) $sources[sha1('de|en|' . $text)] = (string) $text;
-            foreach (TranslationEditions::values($sources, $missing, $replay ? (int) $record['cursor'] : null) as $digest => $value) {
-                $hits[$sources[$digest]] = $value;
+            foreach (TranslationEditions::values($sources, $missing, $trusted) as $digest => $value) {
+                if ($value === null) unset($hits[$sources[$digest]]);
+                else $hits[$sources[$digest]] = $value;
             }
         }
         return $hits;

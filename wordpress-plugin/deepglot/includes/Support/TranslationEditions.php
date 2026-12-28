@@ -26,18 +26,29 @@ final class TranslationEditions
     private const MAX_BYTES = 1024 * 1024;
     private const ID = '/^[a-f0-9]{64}$/D';
 
-    private static function identity(): string
+    /**
+     * A copied database must not show or confirm the editions of another site.
+     * WordPress answers with the scheme of the current request, which differs
+     * between a page view and a cron job on the command line. The API key may
+     * change: the language generation already belongs to exactly one project.
+     */
+    public static function site(): string
     {
-        $settings = get_option(Options::OPTION_KEY, []);
-        return Client::configurationIdentityFor(
-            (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
-        );
+        return hash('sha256', (string) preg_replace('~^https?://~i', '', get_site_url()));
     }
 
-    /** A copied database must not show or confirm the editions of another site. */
-    private static function site(string $identity): string
+    /** Write to the database even if an object cache still knows a lost row. */
+    private static function write(string $name, $value): bool
     {
-        return hash('sha256', $identity . '|' . get_site_url());
+        TranslationCache::forget($name);
+        update_option($name, $value, false);
+        return TranslationBlocks::stored($name) === $value;
+    }
+
+    private static function remove(string $id): void
+    {
+        TranslationCache::forget(self::COPY . $id);
+        delete_option(self::COPY . $id);
     }
 
     /** One pair per occurrence in page order, exactly as the service computes it. Nothing is normalized. */
@@ -49,11 +60,11 @@ final class TranslationEditions
     }
 
     /** Validated content of one stored copy, always read from the database. */
-    private static function copy(string $id, string $identity): ?array
+    private static function copy(string $id): ?array
     {
         $json = TranslationBlocks::stored(self::COPY . $id);
         $copy = is_string($json) ? json_decode($json, true) : null;
-        if (!is_array($copy) || ($copy['id'] ?? null) !== $id || ($copy['site'] ?? null) !== self::site($identity)
+        if (!is_array($copy) || ($copy['id'] ?? null) !== $id || ($copy['site'] ?? null) !== self::site()
             || !is_array($copy['order'] ?? null) || !is_array($copy['texts'] ?? null)) return null;
         $keys = array_keys($copy['texts']);
         $occurrences = [];
@@ -71,11 +82,13 @@ final class TranslationEditions
     }
 
     /** What this installation can prove right now. Computed again for every poll, never remembered. */
-    public static function receipts(string $identity, string $instance): string
+    public static function receipts(string $instance): string
     {
         $receipts = [];
-        foreach (array_slice(self::index(), 0, self::LIMIT) as $id) {
-            $copy = self::copy($id, $identity);
+        // The service names at most this many open editions. They come first.
+        foreach (self::index() as $id) {
+            if (count($receipts) === self::LIMIT) break;
+            $copy = self::copy($id);
             if (!$copy || $copy['install'] !== $instance || $copy['generation'] !== TranslationBlocks::englishGeneration()) continue;
             $receipts[] = $id . ':' . count($copy['order']) . ':' . $copy['checksum'];
         }
@@ -83,30 +96,28 @@ final class TranslationEditions
     }
 
     /** Store the offered copy. True if there is something new to confirm with the next poll. */
-    public static function accept($offer, string $identity): bool
+    public static function accept($offer): bool
     {
         if (!is_array($offer) || !is_array($offer['open'] ?? null) || count($offer['open']) > self::LIMIT) return false;
         $open = array_filter($offer['open'], static fn($id) => is_string($id) && preg_match(self::ID, $id));
         $index = self::index();
-        $kept = $index;
         // Forget what the service has withdrawn. The visible edition stays
         // until the event of its successor has been applied here.
-        $visible = array_column(self::active($identity), 'id');
-        foreach (array_diff($index, $open, $visible) as $id) {
-            delete_option(self::COPY . $id);
-            $kept = array_values(array_diff($kept, [$id]));
-        }
+        $visible = array_column(self::entries(), 'id');
+        foreach (array_diff($index, $open, $visible) as $id) self::remove($id);
+        $kept = array_intersect($index, array_merge($open, $visible));
         $copy = is_array($offer['copy'] ?? null) ? $offer['copy'] : null;
         // A copy that is already confirmed is never written again.
         $known = is_string($copy['id'] ?? null)
-            && strpos(self::receipts($identity, TranslationChain::instance()), $copy['id'] . ':') !== false;
-        $stored = $copy && !$known ? self::store($copy, $open, $identity) : null;
-        if ($stored !== null && !in_array($stored, $kept, true)) $kept[] = $stored;
-        if ($kept !== $index) update_option(self::INDEX, $kept, false);
-        return $stored !== null && in_array($stored, self::index(), true);
+            && strpos(self::receipts(TranslationChain::instance()), $copy['id'] . ':') !== false;
+        $stored = $copy && !$known ? self::store($copy, $open) : null;
+        if ($stored !== null) $kept[] = $stored;
+        // Editions that are only kept for display must not displace open ones.
+        $kept = array_values(array_unique(array_merge(array_intersect($open, $kept), $kept)));
+        return ($kept === $index || self::write(self::INDEX, $kept)) && $stored !== null;
     }
 
-    private static function store(array $offer, array $open, string $identity): ?string
+    private static function store(array $offer, array $open): ?string
     {
         $id = $offer['id'] ?? null;
         $generation = TranslationBlocks::englishGeneration();
@@ -128,45 +139,43 @@ final class TranslationEditions
         if (count(array_unique($offer['order'])) !== count($texts)) return null;
         // ASCII only, so that a database with three-byte UTF-8 keeps every character.
         $json = json_encode([
-            'id' => $id, 'site' => self::site($identity), 'install' => $instance, 'generation' => $generation,
+            'id' => $id, 'site' => self::site(), 'install' => $instance, 'generation' => $generation,
             'checksum' => $offer['checksum'] ?? null, 'order' => array_values($offer['order']), 'texts' => $texts,
         ]);
         if (!is_string($json) || strlen($json) > self::MAX_BYTES) return null;
-        update_option(self::COPY . $id, $json, false);
-        if (TranslationBlocks::stored(self::COPY . $id) === $json && self::copy($id, $identity)) return $id;
-        delete_option(self::COPY . $id);
+        if (self::write(self::COPY . $id, $json) && self::copy($id)) return $id;
+        self::remove($id);
         return null;
     }
 
-    /** @return array<string, array> Selected editions of this site and language generation. */
-    private static function active(string $identity): array
+    /** @return array<string, array> Selected editions of this site, also while English is paused. */
+    private static function entries(): array
     {
-        $active = TranslationBlocks::stored(self::ACTIVE);
-        if (!is_array($active) || !$active) return [];
-        $generation = TranslationBlocks::englishGeneration();
-        if (!$generation) return [];
-        $site = self::site($identity);
-        return array_filter($active, static fn($entry) => is_array($entry)
-            && ($entry['site'] ?? null) === $site && ($entry['generation'] ?? null) === $generation);
+        $entries = TranslationBlocks::stored(self::ACTIVE);
+        if (!is_array($entries) || !$entries) return [];
+        $site = self::site();
+        return array_filter($entries, static fn($entry) => is_array($entry) && ($entry['site'] ?? null) === $site);
     }
 
-    private static function save(array $active): bool
+    /** @return array<string, array> Those of the current language generation. */
+    private static function active(): array
     {
-        update_option(self::ACTIVE, $active, false);
-        return TranslationBlocks::stored(self::ACTIVE) === $active;
+        $entries = self::entries();
+        $generation = $entries ? TranslationBlocks::englishGeneration() : null;
+        return $generation ? array_filter($entries, static fn($entry) => ($entry['generation'] ?? null) === $generation) : [];
     }
 
     /** Remember the edition an event has just made visible. A replayed older event changes nothing. */
-    public static function select(string $id, string $path, int $event, array $digests, string $identity): bool
+    public static function select(string $id, string $path, int $event, array $digests): bool
     {
-        $active = self::active($identity);
+        $active = self::active();
         if (($active[$path]['event'] ?? 0) >= $event) return true;
         // The copy also holds the texts of the page that did not change.
-        $copy = self::copy($id, $identity);
+        $copy = self::copy($id);
         $keys = array_unique(array_map('strval', array_merge($digests, array_keys($copy['texts'] ?? []))));
-        $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site($identity),
+        $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site(),
             'generation' => TranslationBlocks::englishGeneration(), 'keys' => implode('', $keys), 'edits' => []];
-        return self::save($active);
+        return self::write(self::ACTIVE, $active);
     }
 
     /**
@@ -175,18 +184,20 @@ final class TranslationEditions
      * @param array<string, array{int, string|bool}> $edits Digest => event and
      *        value: Base64 text, true for the source, false if it is only known to be outdated.
      */
-    public static function edit(array $edits, string $identity): bool
+    public static function edit(array $edits): bool
     {
-        $active = $next = self::active($identity);
+        $entries = $next = self::entries();
         foreach ($next as $path => $entry) {
             foreach ($edits as $digest => [$event, $value]) {
-                if ($event <= $entry['event'] || $event < ($entry['edits'][$digest][0] ?? 0)
+                [$last, $known] = $entry['edits'][$digest] ?? [0, false];
+                // A replayed event may come without its value. Keep the known one.
+                if ($event <= $entry['event'] || $event < $last || ($event === $last && $known !== false)
                     || !self::contains($entry, (string) $digest)) continue;
                 $next[$path]['edits'][$digest] = [$event, $value];
                 $next[$path]['last'] = max($next[$path]['last'], $event);
             }
         }
-        return $next === $active || self::save($next);
+        return $next === $entries || self::write(self::ACTIVE, $next);
     }
 
     private static function contains(array $entry, string $digest): bool
@@ -196,41 +207,68 @@ final class TranslationEditions
         return $at !== false;
     }
 
-    /** The feed is replayed and has not reached the selected editions yet. */
-    public static function ahead(int $event, string $identity): bool
+    /** Last event known for the selected editions, also if the position in the feed was lost. */
+    public static function position(): int
     {
-        foreach (self::active($identity) as $entry) if ($entry['last'] > $event) return true;
-        return false;
+        return (int) max(array_merge([0], array_column(self::active(), 'last')));
     }
 
     /**
-     * Values for a page whose regular storage is incomplete. An edition is
-     * used as a whole or not at all, also for its texts that were found.
+     * Event up to which the regular storage can be trusted, null for all.
+     * It is 0 if the selection was lost and the feed starts again.
+     */
+    public static function trusted($record): ?int
+    {
+        $settings = get_option(Options::OPTION_KEY, []);
+        $identity = Client::configurationIdentityFor(
+            (string) ($settings['api_key'] ?? ''), (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url'])
+        );
+        if (is_array($record) && $identity !== '' && ($record['identity'] ?? null) === $identity) {
+            return empty($record['replay']) ? null : (int) $record['cursor'];
+        }
+        return get_option(Client::BLOCK_OWNER, null) === null ? null : 0;
+    }
+
+    /**
+     * What a page must show instead of its regular storage, if that is
+     * incomplete or behind. For each text the latest known event decides,
+     * whichever edition or single edit it belongs to. An edition with a
+     * missing text is used for all its texts, so that no page is mixed.
      *
      * @param array<string, string> $texts   Digest => source text of the page.
      * @param array<string, mixed>  $missing Digests without a value.
-     * @param int|null $event Position of a replay in progress. It must not show older editions again.
-     * @return array<string, string> Digest => value.
+     * @param int|null $trusted See trusted().
+     * @return array<string, string|null> Digest => value, null if the stored value is outdated.
      */
-    public static function values(array $texts, array $missing, ?int $event): array
+    public static function values(array $texts, array $missing, ?int $trusted): array
     {
-        $identity = self::identity();
-        if ($identity === '') return [];
-        $values = [];
-        foreach (self::active($identity) as $entry) {
-            $needed = $event !== null && $entry['last'] > $event;
-            foreach ($needed ? [] : $missing as $digest => $_) {
-                if (($entry['edits'][$digest][1] ?? null) !== false && self::contains($entry, (string) $digest)) {
-                    $needed = true;
-                    break;
-                }
+        $latest = $pages = [];
+        $active = self::active();
+        foreach ($active as $path => $entry) {
+            foreach ($texts as $digest => $_) {
+                if (!self::contains($entry, (string) $digest)) continue;
+                $pages[$path][$digest] = true;
+                [$event, $value] = $entry['edits'][$digest] ?? [$entry['event'], null];
+                if ($event > ($latest[$digest][0] ?? 0)) $latest[$digest] = [$event, $value, $path];
             }
-            $copy = $needed ? self::copy($entry['id'], $identity) : null;
-            if (!$copy) continue;
-            foreach (array_intersect_key($copy['texts'], $texts) as $digest => $text) {
-                $edit = $entry['edits'][$digest][1] ?? null;
-                if ($edit === false) continue;
-                $values[$digest] = $edit === true ? $texts[$digest] : ($edit === null ? $text : (string) base64_decode($edit, true));
+        }
+        $wanted = [];
+        foreach ($latest as $digest => [$event, $value, $path]) {
+            if (isset($missing[$digest]) && $value !== false) $wanted += $pages[$path];
+            if ($trusted !== null && $event > $trusted) $wanted[$digest] = true;
+        }
+        $values = $copies = [];
+        foreach ($wanted as $digest => $_) {
+            [$event, $value, $path] = $latest[$digest];
+            if ($value === false) {
+                if ($trusted !== null && $event > $trusted) $values[$digest] = null;
+            } elseif ($value === true) {
+                $values[$digest] = $texts[$digest];
+            } elseif ($value !== null) {
+                $values[$digest] = (string) base64_decode($value, true);
+            } else {
+                $copies[$path] ??= self::copy($active[$path]['id']) ?? [];
+                if (isset($copies[$path]['texts'][$digest])) $values[$digest] = $copies[$path]['texts'][$digest];
             }
         }
         return $values;
