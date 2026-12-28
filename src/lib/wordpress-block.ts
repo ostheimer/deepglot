@@ -5,7 +5,7 @@ import { safeValue, sourceDisplayAllowed } from "./translation-reversal";
 import { canonicalSiteIdentity, hasRuntimeSyncDomainConflict } from "./plugin-settings-sync";
 import { computeTranslationHash } from "./translation-hash";
 import { wordpressCacheKey } from "./url-operations";
-import { confirmSwitches, editionContent, parseEditionReceipts } from "./translation-edition";
+import { confirmSwitches, editionContent, markDelivered, parseEditionReceipts } from "./translation-edition";
 
 export const blockPrefix = "block1:";
 const scope = "wordpress-block-ack-v1";
@@ -328,6 +328,7 @@ async function editionPage(db: FeedReader, projectId: string, event: Event, clie
   if (!generation || client.chain?.generation !== generation) return null;
   const content = await editionContent(db, projectId, edition);
   if (!content) return null;
+  await markDelivered(db, projectId, edition);
   const { otherPaths } = content;
   const members: { cacheKey: string; value?: string; useSource?: true }[] = content.members;
   const receipt = pageProof(event);

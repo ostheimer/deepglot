@@ -1,9 +1,9 @@
 import type { Prisma } from "@prisma/client";
 import { decodeWordpressCacheInvalidationKey, wordpressCacheKey } from "./url-operations";
 
-import { editionReader } from "./translation-edition";
+import { editionReader, markReplayed } from "./translation-edition";
 import { replayableRestoration } from "./translation-reversal";
-import { blockPage, blockPrefix, type BlockClient } from "./wordpress-block";
+import { blockPage, blockPrefix, readManifest, type BlockClient } from "./wordpress-block";
 import { resolveImportEvents } from "./wordpress-import-events";
 
 type Event = { id: bigint; urlPath: string; cacheKey: string };
@@ -17,6 +17,9 @@ export async function wordpressCacheEvents(
   withReplacements: boolean,
   client?: BlockClient | null,
 ) {
+  // Only a feed that contains an edition costs a query here.
+  const ahead = rows.slice(1).filter(row => readManifest(row)?.edition).map(row => row.id);
+  if (ahead.length) await markReplayed(db, projectId, ahead);
   const page = [];
   const imports: bigint[] = [];
   const ids = new Set<string>();

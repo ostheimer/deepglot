@@ -86,7 +86,11 @@ type Edition = {
 };
 type Loaded = Edition & { id: string; status: string };
 type Records = Pick<Prisma.TransactionClient, "apiIdempotencyRecord">;
-type Switch = { edition: string; event: bigint; confirmed: boolean; graceUntil: Date;
+/**
+ * ACTIVE: nobody can have shown the edition yet. DELIVERED: its event was
+ * handed out at least once. CONFIRMED: the installation moved past it.
+ */
+type Switch = { edition: string; event: bigint; after: bigint; delivered: boolean; confirmed: boolean; graceUntil: Date;
   path: string; install: string; generation: string; hashes: string[] };
 
 const sha256 = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -129,11 +133,18 @@ function parse(record: Pick<ApiIdempotencyRecord, "keyHash" | "status" | "respon
 
 async function readSwitches(db: Records, projectId: string): Promise<Switch[]> {
   const rows = await db.apiIdempotencyRecord.findMany({ where: { scope: editionSwitchScope(projectId) } });
-  return rows.map(row => ({
-    ...JSON.parse(row.responseBody!) as Pick<Switch, "path" | "install" | "generation" | "hashes">,
-    edition: row.keyHash, event: BigInt(row.ownerToken!),
-    confirmed: row.status === "CONFIRMED", graceUntil: row.leaseExpiresAt,
-  })).sort((a, b) => a.event < b.event ? -1 : 1);
+  return rows.map(row => {
+    const { after, ...stored } = JSON.parse(row.responseBody!) as Pick<Switch, "path" | "install" | "generation" | "hashes"> & { after?: string };
+    const event = BigInt(row.ownerToken!);
+    return {
+      ...stored, edition: row.keyHash, event,
+      // Without this field it is unknown whether the edition was handed out.
+      // Then no older position gets the replaced text.
+      after: after === undefined ? event : BigInt(after),
+      delivered: row.status !== "ACTIVE" || after === undefined,
+      confirmed: row.status === "CONFIRMED", graceUntil: row.leaseExpiresAt,
+    };
+  }).sort((a, b) => a.event < b.event ? -1 : 1);
 }
 
 async function readEdition(db: Records, projectId: string, id: string) {
@@ -212,10 +223,36 @@ export async function confirmSwitches(db: Records, projectId: string, cursor: bi
   if (lost.length) await db.apiIdempotencyRecord.updateMany({
     where: { id: { in: lost.map(row => row.id) } }, data: { leaseExpiresAt: now },
   });
-  const ids = all.filter(row => row.status === "ACTIVE" && BigInt(row.ownerToken!) <= cursor).map(row => row.id);
-  if (ids.length) await db.apiIdempotencyRecord.updateMany({
-    where: { id: { in: ids }, status: "ACTIVE" },
-    data: { status: "CONFIRMED", leaseExpiresAt: new Date(Date.now() + GRACE_MS) },
+  const ids = all.filter(row => row.status !== "CONFIRMED" && BigInt(row.ownerToken!) <= cursor).map(row => row.id);
+  if (!ids.length) return;
+  const open = { id: { in: ids }, status: { in: ["ACTIVE", "DELIVERED"] } };
+  // A loss that was noticed, even right now by another request, stays noticed:
+  // pages of the replay may still run. Only an untouched switch gets a grace period.
+  await db.apiIdempotencyRecord.updateMany({
+    where: { ...open, leaseExpiresAt: FAR }, data: { status: "CONFIRMED", leaseExpiresAt: new Date(Date.now() + GRACE_MS) },
+  });
+  await db.apiIdempotencyRecord.updateMany({ where: open, data: { status: "CONFIRMED" } });
+}
+
+/** Call before the content of an activation event leaves the service. From then on it may have been shown. */
+export async function markDelivered(db: Records, projectId: string, edition: string) {
+  await db.apiIdempotencyRecord.updateMany({
+    where: { scope: editionSwitchScope(projectId), keyHash: edition, status: "ACTIVE" }, data: { status: "DELIVERED" },
+  });
+}
+
+/**
+ * An edition is activated only for an installation at the head of the feed.
+ * Whoever still reads events before an edition that was already handed out
+ * has lost its state. This also counts for an installation that is not (yet)
+ * accepted again and therefore cannot confirm anything.
+ */
+export async function markReplayed(db: Records, projectId: string, events: bigint[]) {
+  const now = new Date();
+  await db.apiIdempotencyRecord.updateMany({
+    where: { scope: editionSwitchScope(projectId), ownerToken: { in: events.map(String) },
+      status: { in: ["DELIVERED", "CONFIRMED"] }, leaseExpiresAt: { gt: now } },
+    data: { leaseExpiresAt: now },
   });
 }
 
@@ -233,11 +270,15 @@ export async function editionReader(db: Records, projectId: string, generation: 
     const key = computeTranslationHash(source, "de", "en");
     const next = switches.find(s => s.event > cursor && s.hashes.includes(key));
     if (!next) return undefined;
-    // An installation that lost its state after the switch also reports an
-    // older position. The text from before the first edition would be wrong
-    // there. From the first edition on, a position names the edition it shows.
+    // An installation that has shown the edition and lost its state also
+    // reports an older position, even if it never confirmed the switch. The
+    // text from before the first edition would be wrong there. From the first
+    // edition on, a position names the edition it shows.
     const edited = switches.some(s => s.path === next.path && s.event <= cursor);
-    if (!edited && next.confirmed && (cursor === BigInt(0) || next.graceUntil <= new Date())) return null;
+    // Only the position right before the switch can belong to a page that was
+    // started before it. Position 0 is also what a lost state looks like.
+    const running = cursor > BigInt(0) && cursor >= next.after && next.graceUntil > new Date();
+    if (!edited && next.delivered && !running) return null;
     if (!editions.has(next.edition)) editions.set(next.edition, await readEdition(db, projectId, next.edition));
     const before = editions.get(next.edition)?.members.find(member => member.originalHash === key)?.before;
     return before === undefined || suspiciousMachineText(source, before) ? null : before;
@@ -485,6 +526,7 @@ async function activate(tx: Prisma.TransactionClient, projectId: string, organiz
     scope: editionSwitchScope(projectId), keyHash: edition.id, requestHash: edition.install, ownerToken: String(event.id),
     status: "ACTIVE", expiresAt: FAR, leaseExpiresAt: FAR, responseBody: JSON.stringify({
       path, install: edition.install, generation: edition.generation, hashes: members.map(m => m.originalHash),
+      after: String(client.head?.id ?? 0),
     }),
   } });
   await tx.apiIdempotencyRecord.deleteMany({ where: { scope: probeScope, keyHash: digest(projectId) } });
