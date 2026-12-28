@@ -38,7 +38,7 @@ const STATUS_BADGE: Record<
 };
 
 type PlanUebersichtPageProps = {
-  searchParams: Promise<Awaited<LocaleSearchParams>>;
+  searchParams: LocaleSearchParams;
 };
 
 export default async function PlanUebersichtPage({
