@@ -9,7 +9,7 @@ import {
 
 type SearchParamsLike = Record<string, string | string[] | undefined>;
 
-export type LocaleSearchParams = SearchParamsLike | Promise<SearchParamsLike>;
+export type LocaleSearchParams = Promise<SearchParamsLike>;
 
 export async function getRequestLocale(): Promise<SiteLocale> {
   const cookieLocale = (await cookies()).get(SITE_LOCALE_COOKIE)?.value;
