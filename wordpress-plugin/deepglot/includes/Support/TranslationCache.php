@@ -314,14 +314,17 @@ class TranslationCache
     }
 
     /** Without the protected values, texts show their regular one, as they do while the position is lost. */
-    public function forgetEdits(array $digests, array $record): void
+    public function forgetEdits(array $digests, array $record): bool
     {
-        if (!isset($record['editEpoch'])) return;
+        if (!isset($record['editEpoch'])) return true;
         foreach ($digests as $digest) {
             foreach (['', self::EPOCH_SUFFIX] as $scope) {
-                delete_transient(self::ENVELOPE_KEY_PREFIX . $digest . $scope . '_edit_' . $record['editEpoch']);
+                $key = self::ENVELOPE_KEY_PREFIX . $digest . $scope . '_edit_' . $record['editEpoch'];
+                // After a refused deletion WordPress itself believes that the value is gone.
+                if (get_transient($key) !== false && !delete_transient($key)) return false;
             }
         }
+        return true;
     }
 
     /** Replace in place before retiring legacy fallbacks. Never delete a live replacement. */

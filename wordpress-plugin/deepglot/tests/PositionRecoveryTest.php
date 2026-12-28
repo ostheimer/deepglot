@@ -76,6 +76,11 @@ function add_option($key, $value, $deprecated = '', $autoload = null)
 function delete_option($key)
 {
     if (!isset($GLOBALS['db'][$key])) return false;
+    if ($GLOBALS['failing'] === 'edits' && preg_match('/_edit_\d+$/', $key)) {
+        // Like WordPress: a refused deletion is still remembered as missing.
+        $GLOBALS['memory'][$key] = null;
+        return false;
+    }
     if ($callback = $GLOBALS['atWrite']) $callback($key);
     unset($GLOBALS['db'][$key], $GLOBALS['memory'][$key]);
     return true;
@@ -396,6 +401,46 @@ for ($stop = 1; ; $stop++) {
     checkRecovery($read() === $expect(['Einzeln' => 6] + $start), "$label: not recovered");
     if (!$ended) break;
 }
+
+// The replaced protected value cannot be removed: no repair yet, instead of showing it again.
+for ($stop = 1; ; $stop++) {
+    $db = $begin;
+    $memory = $latest = [];
+    $feed = $history + [6 => $single(6, 'Einzeln')];
+    $writes = 0;
+    $ended = false;
+    $atWrite = static function (string $name) use (&$writes, &$ended, $stop) {
+        if ($name !== 'deepglot_runtime_refresh_lock' && ++$writes === $stop) throw new DomainException($ended = $name);
+    };
+    try { $drain(); } catch (DomainException $error) {}
+    $atWrite = null;
+    unset($db['deepglot_runtime_refresh_lock'], $db[CURSOR]);
+    $label = "deletion refused after an end before write $stop";
+    $look($label);
+    $failing = 'edits';
+    $watch("$label, refused", $drain);
+    $failing = null;
+    for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
+    checkRecovery($read() === $expect(['Einzeln' => 6] + $start), "$label: not recovered");
+    if (!$ended) break;
+}
+
+// Position and copy are damaged. The object cache still helps, otherwise the feed starts again.
+foreach ($damages as $damage => $break) {
+    foreach ([substr($begin[COPY], 0, -40), substr($begin[COPY], 0, 60) . ';}', ''] as $copy) {
+        foreach ([false, true] as $shared) {
+            $db = $begin;
+            $memory = $latest = $asked = [];
+            $feed = $history + [6 => $single(6, 'Einzeln')];
+            if ($shared) get_option(CURSOR);
+            $break();
+            $db[COPY] = $copy;
+            for ($i = 0; $i < ($shared ? 2 : 4); $i++) $drain();
+            checkRecovery($read() === $expect(['Einzeln' => 6] + $start) && (!$shared || min($asked) >= 5), "$damage, copy damaged: standing still");
+        }
+    }
+}
+$shared = false;
 
 // Neither copy nor object cache: the feed starts again instead of standing still.
 $db = $begin;

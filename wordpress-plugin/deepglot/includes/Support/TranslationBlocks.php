@@ -295,7 +295,8 @@ final class TranslationBlocks
             $cached = get_option(self::CURSOR, []);
             $cached = is_array($cached) ? $cached : [];
             $copy = self::stored(self::COPY);
-            if ($copy === false) return false;
+            // Not readable right now. A damaged copy, however, never becomes readable again.
+            if ($copy === false && self::raw(self::COPY) === false) return false;
             $known = $cached;
             if (is_array($copy) && (!$known || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
                 && (int) ($copy['cursor'] ?? 0) > (int) ($known['cursor'] ?? 0)))) $known = $copy;
@@ -305,6 +306,7 @@ final class TranslationBlocks
             // interrupted. The restored one must not take it back.
             if (!$cached && !TranslationEditions::settle([])) return false;
             $known = self::withoutAnnounced($known);
+            if ($known === null) return false;
             if ($known) $known = self::markReplay($known + ['cursor' => '0']);
             if ($raw !== null) {
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
@@ -399,12 +401,13 @@ final class TranslationBlocks
         return self::saveCopy(['announced' => $digests] + $prior);
     }
 
-    private static function withoutAnnounced(array $record): array
+    /** @return array|null Null if a replaced value could not be removed. */
+    private static function withoutAnnounced(array $record): ?array
     {
         $digests = $record['announced'] ?? null;
         unset($record['announced']);
         if (!is_array($digests)) return $record;
-        (new TranslationCache())->forgetEdits($digests, $record);
+        if (!(new TranslationCache())->forgetEdits($digests, $record)) return null;
         $blocks = self::values($record);
         if (!$blocks) return $record;
         $next = $finished = ['blocks' => array_diff_key($blocks, array_flip($digests))] + $record;
