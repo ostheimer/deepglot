@@ -81,6 +81,11 @@ class TranslationCache
             || !class_exists(TranslationBlocks::class)) return [];
         $record = TranslationBlocks::currentRecord();
         if (!is_array($record)) return null;
+        // A stale object cache would otherwise miss the group on every request
+        // while each write correctly defers to it. Let the next one reload it.
+        if ($record !== get_option(self::CURSOR_OPTION, []) && function_exists('wp_cache_delete')) {
+            wp_cache_delete(self::CURSOR_OPTION, 'options');
+        }
         if (empty($record['blocks'])) return [];
         return TranslationBlocks::values($record, array_map(static fn($text) => sha1('de|en|' . $text), $texts));
     }

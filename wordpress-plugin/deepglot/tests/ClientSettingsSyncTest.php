@@ -364,7 +364,7 @@ update_option(Options::OPTION_KEY, $withGeneration);
 $installation = '00000000-0000-4000-8000-000000000001';
 update_option('deepglot_chain_installation', $installation);
 $query = $readQuery();
-settingsSyncCheck(($query['cache_chains'] ?? '') === '2' && ($query['chain_generation'] ?? '') === 'current'
+settingsSyncCheck(($query['cache_chains'] ?? '') === '2' && ($query['cache_editions'] ?? '') === '1' && ($query['chain_generation'] ?? '') === 'current'
     && ($query['chain_install'] ?? '') === hash('sha256', $installation)
     && !str_contains($GLOBALS['_deepglot_last_request']['url'], $installation)
     && ($query['block_receipt'] ?? '') === $record['blockReceipt'], 'Normal refresh must bind the active installation without sending its UUID.');

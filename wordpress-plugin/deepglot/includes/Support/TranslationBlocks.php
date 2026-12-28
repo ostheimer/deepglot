@@ -204,7 +204,7 @@ final class TranslationBlocks
     ): bool {
         if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
-        if ($paths && !(new TranslationPageCache($options))->purge($paths)) return false;
+        if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
     }
 

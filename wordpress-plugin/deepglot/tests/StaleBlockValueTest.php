@@ -28,6 +28,16 @@ function do_action($hook, $url = null) {}
 function untrailingslashit($value) { return rtrim($value, '/'); }
 function maybe_unserialize($value) { return $value; }
 function wp_delete_file_from_directory($file, $dir) { return dirname($file) === $dir && unlink($file); }
+function wp_cache_delete($key, $group) { $GLOBALS['reloaded'][] = $key; }
+function wp_parse_args($value, $defaults) { return $value + $defaults; }
+function wp_json_encode($value) { return json_encode($value); }
+function is_wp_error($value) { return $value instanceof WP_Error; }
+function wp_remote_request($url, $args) {
+    $GLOBALS['requests'][] = [$url, $args['headers']];
+    return ['body' => '{"from_words":[],"to_words":[]}'];
+}
+function wp_remote_retrieve_response_code($response) { return 200; }
+function wp_remote_retrieve_body($response) { return $response['body']; }
 function checkStale($ok, $message) { if (!$ok) throw new RuntimeException($message); }
 
 $config = new class extends Options {
@@ -97,6 +107,15 @@ try {
         checkStale($cache->get('Nachbar', 'de', 'en') === 'Neighbor' && $cache->get($source[0], 'de', 'fr') === 'La rose',
             'Unrelated values were removed');
 
+        // Each translation request names the state the page is rendered with,
+        // so that the service can answer with that same edition.
+        foreach ([[$intact, '1'], [[], '0'], [['cursor' => '7'] + $intact, '7']] as [$record, $cursor]) {
+            $opts[CURSOR] = $record;
+            $requests = [];
+            (new Client($config))->translate(['Nachbar'], 'de', 'en');
+            checkStale(($requests[0][1]['X-Deepglot-Cursor'] ?? null) === $cursor, 'Request does not name its state ' . $cursor);
+        }
+
         // A request that started before the switch still holds the old option.
         $opts[CURSOR] = [];
         $wpdb = new class {
@@ -107,9 +126,11 @@ try {
             public function get_var($key) { return $key === CURSOR ? $this->stored : null; }
         };
         $wpdb->stored = $intact;
+        $reloaded = [];
         $late = $cache->setMany([$source[1] => $shifted[1], 'Nachbar' => 'Neighbour'], 'de', 'en');
         checkStale($late === [$source[1] => false, 'Nachbar' => true], 'Late write not distinguished');
         checkStale($cache->set($source[0], 'de', 'en', $shifted[0]) === false, 'Late single write accepted');
+        checkStale(in_array(CURSOR, $reloaded, true), 'A stale object cache must be reloaded, or every request refetches');
         $wpdb->last_error = 'lost connection';
         checkStale($cache->set($source[2], 'de', 'en', $shifted[2]) === false, 'Unverifiable write accepted');
         $wpdb = null;
