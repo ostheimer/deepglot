@@ -33,10 +33,18 @@ class TranslationCache
 
     // 0.12.19 rewrites the cursor without editEpoch. After a downgrade,
     // a subsequent upgrade must never resurrect a superseded protected value.
-    private function editSuffix(): string
+    private function editSuffix(string $digest = ''): string
     {
-        $record = function_exists('get_option') ? get_option(self::CURSOR_OPTION, []) : [];
-        return isset($record['editEpoch']) ? '_edit_' . $record['editEpoch'] : '';
+        $record = $this->position();
+        // An interrupted edit may have replaced only the regular value yet. All others stay protected.
+        return isset($record['editEpoch']) && !in_array($digest, (array) ($record['announced'] ?? []), true) ? '_edit_' . $record['editEpoch'] : '';
+    }
+
+    /** Position of this request, or its copy while it is lost. */
+    private function position()
+    {
+        if (!function_exists('get_option')) return [];
+        return class_exists(TranslationBlocks::class) ? TranslationBlocks::record() : get_option(self::CURSOR_OPTION, []);
     }
 
     private const UPGRADE_OPTION = 'deepglot_epoch_upgrade_01218';
@@ -69,7 +77,7 @@ class TranslationCache
     {
         $this->fences = $this->currentFences();
         if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')) return [];
-        $record = get_option(self::CURSOR_OPTION, []);
+        $record = $this->position();
         if ($render && defined('WP_ROCKET_CACHE_PATH') && is_array($record) && function_exists('add_filter')) {
             TranslationBlocks::guardRocket($record);
         }
@@ -82,6 +90,7 @@ class TranslationCache
     public static function forgetCursor(): void
     {
         self::forget(self::CURSOR_OPTION);
+        self::forget(TranslationBlocks::COPY);
     }
 
     /** Read this option from the database next time. */
@@ -108,12 +117,12 @@ class TranslationCache
     {
         if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')
             || !class_exists(TranslationBlocks::class)) return [];
-        $record = TranslationBlocks::currentRecord();
+        $record = TranslationBlocks::committed();
         if (!is_array($record)) return null;
         // A stale object cache would otherwise miss the group on every request
         // while each write correctly defers to it. Let the next one reload it.
         // Not during this request, which must keep the state it started with.
-        if ($record !== get_option(self::CURSOR_OPTION, []) && function_exists('add_action')) {
+        if ($record !== $this->position() && function_exists('add_action')) {
             add_action('shutdown', [self::class, 'forgetCursor']);
         }
         if (empty($record['blocks'])) return [];
@@ -138,8 +147,8 @@ class TranslationCache
         [$envelopeKey, $binding, $epoch, $upgrade] = $this->envelopeKeys($text, $sourceLang, $targetLang);
         // A provider response already in flight cannot overwrite an accepted
         // edit. Only a later event or a language generation change retires it.
-        $suffix = $this->editSuffix();
-        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        $digest = sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        $saved = $this->readEdit($digest, $targetLang, $this->editSuffix($digest));
         if ($saved !== null) return $saved;
         $value = get_transient($envelopeKey);
 
@@ -200,8 +209,8 @@ class TranslationCache
             return $this->readValue($text, $sourceLang, $targetLang, $blocks) === $translated;
         }
         [$key, $binding] = $this->envelopeKeys($text, $sourceLang, $targetLang);
-        $suffix = $this->editSuffix();
-        $saved = $this->readEdit(sha1($sourceLang . '|' . $targetLang . '|' . $text), $targetLang, $suffix);
+        $digest = sha1($sourceLang . '|' . $targetLang . '|' . $text);
+        $saved = $this->readEdit($digest, $targetLang, $this->editSuffix($digest));
         if ($saved !== null) return $saved === $translated;
         $envelope = $this->encodeEnvelope($translated, $binding);
 
@@ -231,12 +240,14 @@ class TranslationCache
         // page with new texts, look once for a later selection and read the
         // whole page again from it. A complete page costs no additional query.
         for ($attempt = 0; ; $attempt++) {
-            $record = get_option(self::CURSOR_OPTION, []);
+            $record = $this->position();
             $hits = $this->readMany($texts, $sourceLang, $targetLang);
             $missing = [];
             foreach ($texts as $text) if (!isset($hits[$text])) $missing[sha1('de|en|' . $text)] = true;
-            if (!$missing || $attempt === 3) break;
-            $current = TranslationBlocks::currentRecord();
+            // The copy of a lost position may already announce a switch that began
+            // after the position was repaired. Then the repaired one decides.
+            if ((!$missing && !isset($record['copied'])) || $attempt === 3) break;
+            $current = TranslationBlocks::committed();
             if (!is_array($current) || $current === $record) break;
             self::forgetCursor();
         }

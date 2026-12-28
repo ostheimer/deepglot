@@ -22,7 +22,6 @@ final class TranslationEditions
     private const INDEX = 'deepglot_editions';
     /** Path => selected edition, its last event and the later single edits. */
     private const ACTIVE = 'deepglot_active_editions';
-    private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
     private const LIMIT = 24;
     private const MAX_BYTES = 1024 * 1024;
     private const ID = '/^[a-f0-9]{64}$/D';
@@ -163,9 +162,11 @@ final class TranslationEditions
      * Selected editions, also while English is paused. A selection is stored
      * right before it becomes visible, together with the one it replaces
      * ("before"). It counts as soon as the feed position names its event. If
-     * that position is lost, it counts too: the page may have been seen. A
-     * position that is still marked as switching says that it was not, also
-     * without an identity (first event) or after a new key.
+     * that position is lost, its copy decides: it names the event right before
+     * the position does. Only if the copy is lost as well, the selection counts
+     * by itself: the page may have been seen. A position that is still marked
+     * as switching says that it was not, also without an identity (first
+     * event) or after a new key.
      *
      * @return array<string, array>
      */
@@ -177,7 +178,11 @@ final class TranslationEditions
                 $before = $entry['before'];
                 unset($entry['before']);
                 // This request may have found no position before the switch began.
-                if (!isset($record['switching']) && !self::readable($record)) $record = TranslationBlocks::currentRecord();
+                if (!isset($record['switching']) && !self::readable($record)) {
+                    $record = TranslationBlocks::committed();
+                    // Found now: it may be newer than the selections read before.
+                    if (isset($record['switching']) || self::readable($record)) return self::entries($record);
+                }
                 if (($record['selected'] ?? null) !== $entry['event']
                     && (isset($record['switching']) || self::readable($record))) $entry = $before;
             }
@@ -228,7 +233,7 @@ final class TranslationEditions
      */
     public static function edit(array $edits): bool
     {
-        $entries = $next = self::entries(get_option(self::CURSOR, []));
+        $entries = $next = self::entries(TranslationBlocks::record());
         foreach ($next as $path => $entry) {
             foreach ($edits as $digest => [$event, $value]) {
                 [$last, $known] = $entry['edits'][$digest] ?? [0, false];
@@ -252,7 +257,7 @@ final class TranslationEditions
     /** Last event known for the selected editions, also if the position in the feed was lost. */
     public static function position(): int
     {
-        return (int) max(array_merge([0], array_column(self::active(get_option(self::CURSOR, [])), 'last')));
+        return (int) max(array_merge([0], array_column(self::active(TranslationBlocks::record()), 'last')));
     }
 
     /** The feed position exists and belongs to the configured project. */
@@ -271,7 +276,15 @@ final class TranslationEditions
      */
     public static function trusted($record): ?int
     {
-        if (self::readable($record)) return empty($record['replay']) ? null : (int) $record['cursor'];
+        // The copy of a position may name groups that cannot be read anymore.
+        $lost = isset($record['copied']) && !empty($record['blocks']) && !TranslationBlocks::values($record);
+        if (!$lost && self::readable($record)) {
+            // A switch that was becoming visible already holds the texts of its event.
+            $known = max((int) $record['cursor'], (int) ($record['selected'] ?? 0));
+            $behind = !empty($record['replay'])
+                || (isset($record['copied']) && max(array_merge([0], array_column(self::active($record), 'last'))) > $known);
+            return $behind ? $known : null;
+        }
         return get_option(Client::BLOCK_OWNER, null) === null ? null : 0;
     }
 
@@ -289,7 +302,18 @@ final class TranslationEditions
      */
     public static function values(array $texts, array $missing, ?int $trusted, $record): array
     {
-        $latest = $pages = [];
+        $latest = $pages = $values = $copies = [];
+        if (TranslationBlocks::englishGeneration() === null) {
+            // After a new key nothing proves yet that an edition belongs to this
+            // project. It is not shown, but neither is a text it has replaced. A
+            // known position names the switch, so that no such text is read.
+            foreach ($trusted === null || isset($record['fence']) ? [] : self::entries($record) as $entry) {
+                foreach ($texts as $digest => $_) {
+                    if ($entry['last'] > $trusted && self::contains($entry, (string) $digest)) $values[$digest] = null;
+                }
+            }
+            return $values;
+        }
         $active = self::active($record);
         foreach ($active as $path => $entry) {
             foreach ($texts as $digest => $_) {
@@ -304,7 +328,6 @@ final class TranslationEditions
             if (isset($missing[$digest]) && $value !== false) $wanted += $pages[$path];
             if ($trusted !== null && $event > $trusted) $wanted[$digest] = true;
         }
-        $values = $copies = [];
         foreach ($wanted as $digest => $_) {
             [$event, $value, $path] = $latest[$digest];
             if ($value === false) {
