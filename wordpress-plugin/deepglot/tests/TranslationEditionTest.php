@@ -28,6 +28,7 @@ final class EditionDb
     public function update($table, $data, $where)
     {
         if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value']) return 0;
+        if ($GLOBALS['failVisible'] && strpos($data['option_value'], '"selected"') !== false) return 0;
         if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
         $GLOBALS['db'][$where['option_name']] = $data['option_value'];
         return 1;
@@ -37,7 +38,7 @@ $wpdb = new EditionDb();
 $db = $memory = $filters = $requests = [];
 $site = 'https://example.invalid';
 $atRead = $atWrite = $failOption = $service = null;
-$cron = false;
+$cron = $failVisible = false;
 
 /** Like WordPress: a cron job on the command line does not see that the site uses https. */
 function get_site_url() { return $GLOBALS['cron'] ? str_replace('https://', 'http://', $GLOBALS['site']) : $GLOBALS['site']; }
@@ -250,6 +251,17 @@ try {
     checkEdition($reads['complete'][0] === $reads['complete'][1], 'A complete page reads more than before');
     checkEdition($reads['new text'][1] - $reads['new text'][0] <= 2, 'A page with new texts reads too much');
 
+    // The same for a page of single values, without and with groups of other pages.
+    foreach ([41, 40] as $groups => $limit) {
+        $reset($old);
+        if ($groups) $foreign();
+        elsewhere(static function () use ($wpdb, $source, $limit) {
+            $wpdb->reads = 0;
+            checkEdition(count((new TranslationCache())->getMany($source, 'de', 'en')) === 36, 'Page incomplete');
+            checkEdition($wpdb->reads <= $limit, "A complete page reads {$wpdb->reads} times");
+        });
+    }
+
     // Each stored copy has its own receipt. Nothing is visible before the event.
     $reset($old);
     checkEdition($receipts() === '', 'Receipt without a copy');
@@ -372,6 +384,7 @@ try {
     };
     $damages = [
         'position lost' => static function () use (&$db) { unset($db[CURSOR]); },
+        'position unreadable' => static function () use (&$db) { $db[CURSOR] = 'unreadable'; },
         'group page damaged' => static function () use (&$db, $key, $source) {
             $pages = unserialize($db[CURSOR] ?? 'a:0:{}')['blocks']['pages'] ?? [];
             $prefix = $key($source[0])[0];
@@ -395,6 +408,7 @@ try {
             for ($stop = 1; ; $stop++) {
                 $db = $begin;
                 file_put_contents($file, 'old page');
+                touch($file, time() - 60);
                 $writes = 0;
                 $ended = null;
                 $atWrite = static function (string $name) use (&$writes, &$ended, $stop) {
@@ -424,7 +438,6 @@ try {
                     // The service withdraws the event: the edition must not appear later on its own.
                     elsewhere(static fn() => $apply->invoke($sync, ['cacheInvalidations' => ['entries' => []]], $identity, (string) $cursor));
                     checkEdition($read() === $from, "$label: withdrawn switch changed the page");
-                    if (isset(unserialize($db[CURSOR] ?? 'a:0:{}')['identity']) && !isset(unserialize($kept[CURSOR])['switching'])) $db = $kept;
                     unset($db[CURSOR]);
                     checkEdition(!array_intersect($read(), $to), "$label: withdrawn edition appears after a loss");
                     $db = $kept;
@@ -440,12 +453,12 @@ try {
     }
     checkEdition($requests === [], 'An interrupted switch used the service');
 
-    // A selection that cannot be committed is not kept either.
+    // Another event arrives instead of the interrupted one: the selection is dropped.
     $reset($old);
     $foreign();
     $accept($offer($idA, $a));
     $atWrite = static function (string $name) use (&$atWrite) {
-        // Another request replaces the position right after the selection was stored.
+        // The process ends between the durable selection and the visible commit.
         if ($name !== CURSOR || !isset($GLOBALS['db'][ACTIVE])) return;
         $atWrite = null;
         throw new DomainException('ended');
@@ -456,6 +469,31 @@ try {
     checkEdition($run($edit(2, sha1('unrelated'), null), '1') && $read() === $old, 'Another event failed');
     unset($db[CURSOR]);
     checkEdition(!array_intersect($read(), $a), 'Another event activated the undecided selection');
+
+    // The commit that would make the edition visible fails.
+    $reset($old);
+    $foreign();
+    $accept($offer($idA, $a));
+    $failVisible = true;
+    checkEdition(!$run($switch(2, $a, $idA), '1') && $read() === $old, 'Failed commit changed the page');
+    $failVisible = false;
+    unset($db[CURSOR]);
+    checkEdition(!array_intersect($read(), $a), 'An edition that was never visible appears after a loss');
+
+    // B is interrupted right before it becomes visible, and the service
+    // withdraws both. The copy of the visible A must stay.
+    $db = $state;
+    $atWrite = static function (string $name) use (&$db) {
+        if ($name === CURSOR && strpos($db[ACTIVE], '"before"') !== false) throw new DomainException('ended');
+    };
+    try { $run($switch(3, $b, $idB), '2'); } catch (DomainException $error) {}
+    $atWrite = null;
+    checkEdition(strpos($db[ACTIVE], '"before"') !== false, 'Fixture was not interrupted');
+    $accept(['open' => []]);
+    $record = unserialize($db[CURSOR]);
+    unset($record['blocks'][$key($source[4])]);
+    $db[CURSOR] = serialize($record);
+    checkEdition($read() === $a, 'The copy of the visible edition was removed');
 
     // Later manual corrections survive the loss, and so does a withdrawn text.
     $db = $state;
@@ -625,5 +663,5 @@ try {
         for ($dir = dirname($path); strpos($dir, WP_ROCKET_CACHE_PATH) === 0 && @rmdir($dir); $dir = dirname($dir)) {}
     }
 }
-echo "TranslationEditionTest: OK ($matrix matrix checks; " . 'reads per page before/after: complete ' . implode('/', $reads['complete'])
+echo "TranslationEditionTest: OK ($matrix matrix checks, $crashes losses after an interruption; " . 'reads per page before/after: complete ' . implode('/', $reads['complete'])
     . ', one new text ' . implode('/', $reads['new text']) . ")\n";
