@@ -33,7 +33,9 @@ function delete_transient($key) {
 function add_filter($hook, $callback, $priority) { if ($hook === 'do_rocket_generate_caching_files') $GLOBALS['guard'] = $callback; }
 function add_action($hook, $callback) { if ($hook === 'shutdown') $GLOBALS['atEnd'][] = $callback; }
 function apply_filters($hook, $value) { return $value; }
-function do_action($hook, $url = null) {}
+function do_action($hook, $url = null) {
+    if ($hook === 'litespeed_purge_url' && $callback = $GLOBALS['atOtherPurge'] ?? null) $callback();
+}
 function untrailingslashit($value) { return rtrim($value, '/'); }
 function maybe_unserialize($value) { return $value; }
 function wp_delete_file_from_directory($file, $dir) {
@@ -119,12 +121,50 @@ try {
         $store();
         $states = [];
         $atPurge = static function () use (&$states, $read) { $states[] = $read(); };
+        $others = [];
+        $atOtherPurge = static function () use (&$others, $read) { $others[] = $read(); };
         checkOrder($run($entry(2, $new), $cursor), 'Retry failed');
+        $atOtherPurge = null;
+        // Other caches have no write guard, so they are purged once more afterwards.
+        checkOrder($others && $others[0] === $old && end($others) === $new, 'Another cache could keep the old page');
         checkOrder($states === [$old, $old], 'A copy was removed after the switch');
         checkOrder($read() === $new && !array_filter($files, 'is_file') && !isset($opts[CURSOR]['switching'])
             && $opts[CURSOR]['blockReceipt'] === hash('sha256', '2'), 'Switch incomplete');
     }
 
+    // The first group of an installation that has already read other events.
+    $feed = static fn(array $batch): bool => $apply->invoke($sync, ['cacheInvalidations' => $batch], $identity, '5');
+    $interrupt = static function () use (&$opts, &$values, &$atPurge, $source, $old, $store, $run, $entry, $identity) {
+        unset($opts[Client::BLOCK_OWNER], $opts['deepglot_switch_tokens']);
+        $opts[CURSOR] = ['identity' => $identity, 'cursor' => '5'];
+        $values = [];
+        (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en');
+        $store();
+        $atPurge = static function () { throw new RuntimeException('process ended'); };
+        try { $run($entry(6, $old), '5'); } catch (RuntimeException $error) {}
+        checkOrder(isset($opts[CURSOR]['switching']), 'Fixture was not interrupted');
+        $atPurge = null;
+    };
+    $interrupt();
+    checkOrder(Client::cacheCursorFor($opts[CURSOR], $identity) === '5', 'An interrupted first group replays the feed');
+    $failDelete = true;
+    checkOrder(!$run($entry(6, $new), '5') && Client::cacheCursorFor($opts[CURSOR], $identity) === '5'
+        && $read() === $old, 'A failed first group replays the feed');
+    $failDelete = false;
+    checkOrder($run($entry(6, $new), '5') && $read() === $new && $opts[Client::BLOCK_OWNER] === $identity
+        && Client::cacheCursorFor($opts[CURSOR], $identity) === '6', 'First group incomplete');
+
+    // The service does not offer that page anymore: nothing may block Rocket for good.
+    foreach ([['entries' => []], ['entries' => [], 'blocked' => true],
+        ['entries' => [], 'skippedTo' => '6', 'hasMore' => true]] as $batch) {
+        $interrupt();
+        checkOrder($feed($batch) && !isset($opts[CURSOR]['switching']) && $read() === $old, 'Abandoned switch remains');
+    }
+    $interrupt();
+    $opts[CURSOR]['blockEpoch'] = 0;
+    $opts[TranslationCache::LANGUAGE_EPOCHS_OPTION] = ['en' => 1];
+    checkOrder(Deepglot\Support\TranslationBlocks::retirePreviousGeneration($identity)
+        && !isset($opts[CURSOR]['switching']), 'A paused language keeps an abandoned switch');
 } finally {
     exec('rm -rf ' . escapeshellarg(WP_ROCKET_CACHE_PATH));
 }

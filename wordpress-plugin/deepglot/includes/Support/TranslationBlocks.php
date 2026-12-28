@@ -303,11 +303,35 @@ final class TranslationBlocks
                 return false;
             }
         }
+        // Only now: an owner without any group means that an older plugin version
+        // dropped it, and the whole feed would be replayed after a failed switch.
+        // An interruption right here is repaired by the retry of this page.
+        $owner = $finished['identity'];
+        if (get_option(Client::BLOCK_OWNER, null) !== $owner) {
+            update_option(Client::BLOCK_OWNER, $owner, false);
+            if (get_option(Client::BLOCK_OWNER, null) !== $owner) return false;
+        }
         update_option(self::FENCE_COPY, $fence, false);
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
+    }
+
+    /**
+     * The service no longer offers the page of an interrupted switch, for
+     * example after a new key. Every request still shows the old version, so
+     * Rocket may store pages again. A running switch holds the writer lock.
+     */
+    public static function endInterruptedSwitch(): void
+    {
+        $record = get_option(self::CURSOR, []);
+        if (!is_array($record) || !isset($record['switching'])) return;
+        self::withWriter(static function () use ($record): bool {
+            $next = $record;
+            unset($next['switching']);
+            return self::commit($record, $next);
+        });
     }
 
     /** Reject a late writer even if the refresh lease expired during the request. */
@@ -419,10 +443,6 @@ final class TranslationBlocks
         if (!empty($next['blocks']) && !$existing) return false;
         // Keep the old cursor until the exact page has been invalidated. An
         // interruption between the two commits replays the full page safely.
-        if (get_option(Client::BLOCK_OWNER, null) !== $identity) {
-            update_option(Client::BLOCK_OWNER, $identity, false);
-            if (get_option(Client::BLOCK_OWNER, null) !== $identity) return false;
-        }
         $next['blocks'] = $changes + $existing;
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
