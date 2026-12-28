@@ -392,6 +392,52 @@ if (isset($cleanedCombinedCanonicals[0])) {
     );
 }
 
+$robots = '<meta name="robots" content="index, follow">'
+    . '<meta name="ROBOTS" content="max-image-preview:large, NoIndex, follow">';
+$noindex = str_replace('</head>', $robots . '</head>', $withoutCanonical);
+$_SERVER['REQUEST_URI'] = '/?paged=2';
+$archive = $buffer->processSource($noindex);
+canonicalOutputAssert(canonicalOutputLinks($archive) === [], 'Noindex archives must stay without a canonical.');
+canonicalOutputAssert(
+    canonicalOutputHreflangHrefs($archive) === canonicalOutputHreflangHrefs($plainArchivePage),
+    'Noindex must preserve the paginated language cluster.'
+);
+
+$_SERVER['REQUEST_URI'] = '/en/products/';
+$translatedArchive = $buffer->process($noindex, 'en');
+canonicalOutputAssert(
+    canonicalOutputLinks($translatedArchive) === []
+    && canonicalOutputHreflangHrefs($translatedArchive) === canonicalOutputHreflangHrefs($target),
+    'Translated noindex archives must retain only the language cluster.'
+);
+$explicit = str_replace('</head>', $robots . '</head>', $withSeoCanonical);
+$preserved = canonicalOutputLinks($buffer->process($explicit, 'en'));
+canonicalOutputAssert(
+    count($preserved) === 1 && $preserved[0]->getAttribute('href') === 'https://example.com/en/products/'
+    && $preserved[0]->getAttribute('data-seo-provider') === 'yoast',
+    'Noindex must not remove or duplicate a localized explicit canonical.'
+);
+canonicalOutputAssert(
+    canonicalOutputLinks($buffer->processSource(str_replace('NoIndex', 'none', $noindex))) === [],
+    'The robots shorthand none also excludes indexing.'
+);
+$indexable = str_replace('NoIndex', 'noindex-other, max-image-preview: none', $noindex);
+$indexable = str_replace('</head>', '<meta name="description" content="noindex"></head>', $indexable);
+canonicalOutputAssert(
+    count(canonicalOutputLinks($buffer->processSource($indexable))) === 1,
+    'Unrelated metadata and partial matches must not block a fallback.'
+);
+
+$settings = $options->all();
+update_option(Options::OPTION_KEY, array_merge($settings, ['visible_target_languages' => []]));
+$hidden = $buffer->process($withoutCanonical, 'en');
+canonicalOutputAssert(
+    str_contains($hidden, 'content="noindex, follow"') && canonicalOutputLinks($hidden) === []
+    && !isset(canonicalOutputHreflangHrefs($hidden)['en']),
+    'Hidden targets must be noindex before the fallback decision and absent from discovery.'
+);
+update_option(Options::OPTION_KEY, $settings);
+
 http_response_code(404);
 $_SERVER['REQUEST_URI'] = '/nicht-vorhanden/';
 $missingSource = $buffer->processSource($withoutCanonical);
