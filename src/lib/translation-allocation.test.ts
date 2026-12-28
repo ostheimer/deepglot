@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { planAllocation, readAllocation, warnAllocation, AllocationExhausted } from "./translation-allocation";
+import { monthsAfter, planAllocation, readAllocation, warnAllocation, AllocationExhausted } from "./translation-allocation";
 import { MemoryRateLimitStore, PrismaRateLimitStore } from "./rate-limit";
 import { resolveTranslationProviderConfig } from "./translation-config";
 import { reserveRecovery, TranslationRecoveryLimit } from "./translation-recovery";
@@ -130,5 +130,73 @@ test("incomplete or invalid successor never disturbs the first allowance or enab
     assert.throws(() => readAllocation({ ...pair, ...edit }, new Date(boundary)), TranslationRecoveryLimit);
   }
   assert.throws(() => readAllocation({ ...env, TRANSLATION_ALLOCATION_NEXT_END: pair.TRANSLATION_ALLOCATION_NEXT_END }, now),
+    TranslationRecoveryLimit);
+});
+
+const iso = (ms: number) => new Date(ms).toISOString();
+
+test("month boundaries clamp to short months, return to the anchor day and never overlap or skip", () => {
+  const sequence = (anchor: string, count: number) =>
+    Array.from({ length: count }, (_, index) => iso(monthsAfter(Date.parse(anchor), index)).slice(0, 10));
+  assert.deepEqual(sequence("2031-12-31T00:00:00Z", 5),
+    ["2031-12-31", "2032-01-31", "2032-02-29", "2032-03-31", "2032-04-30"]);
+  assert.deepEqual(sequence("2030-12-30T00:00:00Z", 4), ["2030-12-30", "2031-01-30", "2031-02-28", "2031-03-30"]);
+  assert.deepEqual(sequence("2031-01-29T00:00:00Z", 3), ["2031-01-29", "2031-02-28", "2031-03-29"]);
+  assert.equal(iso(monthsAfter(Date.parse("2031-01-31T23:59:59.999Z"), 1)), "2031-02-28T23:59:59.999Z");
+  assert.equal(iso(monthsAfter(Date.parse("2096-01-31T00:00:00Z"), 49)), "2100-02-28T00:00:00.000Z");
+  for (const day of [1, 12, 28, 29, 30, 31]) {
+    const settings = { ...pair, TRANSLATION_ALLOCATION_RENEW: "monthly",
+      TRANSLATION_ALLOCATION_NEXT_END: `2031-05-${String(day).padStart(2, "0")}T06:00:00Z` };
+    let from = Date.parse(settings.TRANSLATION_ALLOCATION_NEXT_END);
+    const seen = new Set<string>();
+    for (let month = 0; month < 60; month++) {
+      const current = readAllocation(settings, new Date(from))!;
+      assert.equal(current.from, from);
+      assert.equal(current.limit, 70_000);
+      assert.equal(readAllocation(settings, new Date(current.until - 1))!.fingerprint, current.fingerprint);
+      seen.add(current.fingerprint);
+      from = current.until;
+    }
+    assert.equal(seen.size, 60);
+  }
+});
+
+test("renewal leaves the deployed keys of both explicit windows unchanged", () => {
+  // Computed with the implementation deployed before renewal existed.
+  const deployed = ["2e9e8eeac7b74243cc60dcc53c2aee3ccfff2379b5e8d6b064791d9990b5e1f5",
+    "8e97bd9eccce4bbc33783c5bb6227e879cae6a8f72f21e9ebfe021ab8df81971"];
+  for (const mode of [undefined, "monthly", "off", "yes"]) {
+    const settings = { ...pair, TRANSLATION_ALLOCATION_RENEW: mode };
+    assert.deepEqual([now, new Date(boundary)].map(at => readAllocation(settings, at)!.fingerprint), deployed);
+  }
+});
+
+test("only an exact renewal setting on complete amounts continues after the last explicit end", () => {
+  const renewing = { ...pair, TRANSLATION_ALLOCATION_RENEW: "monthly" };
+  assert.equal(readAllocation(renewing, new Date(end))!.from, end);
+  for (const edit of [
+    { TRANSLATION_ALLOCATION_RENEW: undefined }, { TRANSLATION_ALLOCATION_RENEW: "" },
+    { TRANSLATION_ALLOCATION_RENEW: "Monthly" }, { TRANSLATION_ALLOCATION_RENEW: "true" },
+    { TRANSLATION_ALLOCATION_NEXT_END: undefined }, { TRANSLATION_ALLOCATION_NEXT_CENTS: undefined },
+    { TRANSLATION_ALLOCATION_NEXT_RESERVE_CENTS: "11" }, { TRANSLATION_ALLOCATION_CENTS: undefined },
+    { TRANSLATION_RECOVERY_MODE: "off" }, { VERCEL_ENV: "preview" },
+  ]) {
+    assert.throws(() => readAllocation({ ...renewing, ...edit }, new Date(end)), TranslationRecoveryLimit);
+  }
+  assert.throws(() => readAllocation({ ...env, TRANSLATION_ALLOCATION_RENEW: "monthly" }, now), TranslationRecoveryLimit);
+  const single = readAllocation({ ...env, ...allocation, TRANSLATION_ALLOCATION_RENEW: "monthly" }, new Date(boundary))!;
+  assert.equal(single.limit, 60_000);
+  assert.equal(iso(single.until), "2031-04-16T05:30:00.000Z");
+});
+
+test("switched-off renewal finishes an open window but never opens one", () => {
+  const settings = { ...pair, TRANSLATION_ALLOCATION_RENEW: "monthly" };
+  const open = readAllocation(settings, new Date(end))!;
+  const closing = readAllocation({ ...settings, TRANSLATION_ALLOCATION_RENEW: "off" }, new Date(end))!;
+  assert.equal(closing.fingerprint, open.fingerprint);
+  const row = { subjectHash: open.fingerprint, count: 69_990, resetAt: new Date(open.until) };
+  assert.equal(planAllocation(closing, 10, row).count, 70_000);
+  assert.throws(() => planAllocation(closing, 11, row), AllocationExhausted);
+  assert.throws(() => planAllocation(closing, 1, { ...row, subjectHash: "earlier", resetAt: new Date(end) }),
     TranslationRecoveryLimit);
 });
