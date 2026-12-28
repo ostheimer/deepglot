@@ -52,6 +52,8 @@ $db = $memory = $feed = $asked = $persistent = [];
 $atRead = $atWrite = $atRequest = $failing = null;
 // A persistent object cache is shared, but each request also remembers what it has read from it.
 $shared = $down = false;
+// Names an object cache lists as absent although it also holds their value.
+$absent = [];
 $serviceGeneration = 'generation-1';
 
 function get_site_url() { return 'https://example.invalid'; }
@@ -102,10 +104,11 @@ function wp_cache_get($key, $group, $force = false)
         }
         return $known[$key] ?? false;
     }
-    return array_fill_keys(array_keys($known, null, true), true);
+    return array_fill_keys(array_merge(array_keys($known, null, true), $GLOBALS['absent']), true);
 }
 function wp_cache_set($key, $value, $group)
 {
+    $GLOBALS['absent'] = array_values(array_filter($GLOBALS['absent'], static fn($name) => isset($value[$name])));
     foreach (['memory', 'persistent'] as $layer) {
         foreach ($GLOBALS[$layer] as $name => $known) if ($known === null && !isset($value[$name])) unset($GLOBALS[$layer][$name]);
     }
@@ -479,6 +482,25 @@ foreach (['single values', 'edition'] as $start) {
     }
 }
 $shared = false;
+
+// The object cache contradicts itself. What it says is then no proof, with
+// the copy the new edition decides, and without it nothing stands still.
+foreach (['single values', 'edition'] as $start) {
+    foreach ([true, false] as $copy) {
+        $announce(33, $start);
+        $shared = true;
+        $forget();
+        $persistent[CURSOR] = $db[CURSOR];
+        $absent = [CURSOR];
+        unset($db[CURSOR]);
+        if (!$copy) unset($db[COPY]);
+        elsewhere(static fn() => TranslationBlocks::repair());
+        if ($copy) checkEarlier($read() === $to, "$start: a contradictory object cache restored the old version");
+        for ($i = 0; $i < 4; $i++) $drain();
+        checkEarlier($read() === $to, "$start, contradictory object cache: standing still");
+        $shared = false;
+    }
+}
 
 // The copy does not name the switch, or is damaged as well.
 foreach (['single values', 'edition'] as $start) {

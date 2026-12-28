@@ -376,8 +376,11 @@ final class TranslationBlocks
             $known = $cached;
             if (is_array($copy) && (!$known || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
                 && (int) ($copy['cursor'] ?? 0) > (int) ($known['cursor'] ?? 0)))) $known = $copy;
-            // A new installation, or nothing is left.
-            if (!$known && $raw === null) return true;
+            // A new installation, or nothing is left. No writer could work with what a cache still claims.
+            if (!$known && $raw === null) {
+                TranslationCache::forgetCursor();
+                return true;
+            }
             // Without a position, pages may already show an edition whose switch
             // was interrupted. The restored one must not take it back.
             if (!$cached && !TranslationEditions::settle([])) return false;
