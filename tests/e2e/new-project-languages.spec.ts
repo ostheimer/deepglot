@@ -31,5 +31,5 @@ test("new projects offer all targets and drop the new source from the submission
     data: { name: "Language test", domain: "languages.example", originalLang: "en", languages: ["tr", "EN"] },
   });
   expect(response.status()).toBe(400);
-  expect(await response.json()).toEqual({ error: "The source language cannot be a target language." });
+  expect(await response.json()).toEqual({ error: "The original language cannot be added as a target language." });
 });

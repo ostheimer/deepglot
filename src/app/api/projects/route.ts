@@ -35,7 +35,7 @@ export async function POST(req: NextRequest) {
     }).refine(
       ({ originalLang, languages }) =>
         languages.every((code) => code.toLowerCase() !== originalLang.toLowerCase()),
-      { message: t(locale, "Die Ausgangssprache darf keine Zielsprache sein.", "The source language cannot be a target language.") }
+      { message: t(locale, "Die Originalsprache kann nicht als Zielsprache hinzugefügt werden.", "The original language cannot be added as a target language.") }
     );
     const body = await req.json();
     const parsed = createProjectSchema.safeParse(body);
