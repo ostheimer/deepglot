@@ -190,6 +190,20 @@ try {
             'replacement' => ['sourceLang' => 'de', 'value' => 'rose', 'paths' => []]], '2'), 'Other edit failed');
         $states('After another edit');
 
+        // Waiting for the service is the usual case: looked up before the switch,
+        // stored long after it, while the group cannot be read.
+        $early = new TranslationCache();
+        $intact = $opts[CURSOR];
+        $opts[CURSOR] = [];
+        $copy = $opts['deepglot_switch_tokens'];
+        unset($opts['deepglot_switch_tokens']);
+        $early->getMany($source, 'de', 'en');
+        $opts['deepglot_switch_tokens'] = $copy;
+        $opts[CURSOR] = $damage($intact);
+        checkStale($early->set($source[1], 'de', 'en', $shifted[1]), 'Writer must reach the storage');
+        $opts[CURSOR] = $intact;
+        $states('Answer of the service after the switch');
+
         // A request that begins after the switch can store and read again.
         $intact = $opts[CURSOR];
         $opts[CURSOR] = $damage($intact);
