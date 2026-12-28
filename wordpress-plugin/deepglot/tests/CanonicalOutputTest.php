@@ -421,7 +421,7 @@ canonicalOutputAssert(
     canonicalOutputLinks($buffer->processSource(str_replace('NoIndex', 'none', $noindex))) === [],
     'The robots shorthand none also excludes indexing.'
 );
-$indexable = str_replace('NoIndex', 'noindex-other', $noindex);
+$indexable = str_replace('NoIndex', 'noindex-other, max-image-preview: none', $noindex);
 $indexable = str_replace('</head>', '<meta name="description" content="noindex"></head>', $indexable);
 canonicalOutputAssert(
     count(canonicalOutputLinks($buffer->processSource($indexable))) === 1,

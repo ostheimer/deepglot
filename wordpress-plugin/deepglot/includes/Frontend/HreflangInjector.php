@@ -97,7 +97,9 @@ class HreflangInjector
             }
 
             // Any restrictive robots tag wins. "none" means noindex, nofollow.
-            if (preg_match('/(?:^|[,\s])(?:noindex|none)(?=$|[,\s])/i', $meta->getAttribute('content'))) {
+            // Keep directive values such as "max-image-preview: none" attached.
+            $content = preg_replace('/:\s+/', ':', $meta->getAttribute('content'));
+            if (preg_match('/(?:^|[,\s])(?:noindex|none)(?=$|[,\s])/i', $content)) {
                 return true;
             }
         }
