@@ -25,6 +25,9 @@ class TranslationCache
     private const ENVELOPE_PREFIX = 'deepglot-cache:';
     private const ENVELOPE_VERSION = 'v1';
 
+    /** Fences read with the last lookup, before a missing value was requested. */
+    private ?array $fences = null;
+
     private const CURSOR_OPTION = 'deepglot_url_cache_invalidation_cursor';
 
     // 0.12.19 rewrites the cursor without editEpoch. After a downgrade,
@@ -63,6 +66,7 @@ class TranslationCache
      */
     private function blockValues(string $source, string $target, array $texts, bool $render = false): array
     {
+        $this->fences = $this->currentFences();
         if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')) return [];
         $record = get_option(self::CURSOR_OPTION, []);
         if ($render && defined('WP_ROCKET_CACHE_PATH') && is_array($record) && function_exists('add_filter')) {
@@ -74,6 +78,16 @@ class TranslationCache
         return TranslationBlocks::values($record, $keys);
     }
 
+    public static function forgetCursor(): void
+    {
+        wp_cache_delete(self::CURSOR_OPTION, 'options');
+    }
+
+    private function currentFences(): array
+    {
+        return function_exists('get_option') && class_exists(TranslationBlocks::class) ? TranslationBlocks::fences() : [];
+    }
+
     /** Null when the committed selection cannot be read: an unverifiable write must be retried, not guessed. */
     private function committedBlockValues(string $source, string $target, array $texts): ?array
     {
@@ -83,8 +97,9 @@ class TranslationCache
         if (!is_array($record)) return null;
         // A stale object cache would otherwise miss the group on every request
         // while each write correctly defers to it. Let the next one reload it.
-        if ($record !== get_option(self::CURSOR_OPTION, []) && function_exists('wp_cache_delete')) {
-            wp_cache_delete(self::CURSOR_OPTION, 'options');
+        // Not during this request, which must keep the state it started with.
+        if ($record !== get_option(self::CURSOR_OPTION, []) && function_exists('add_action')) {
+            add_action('shutdown', [self::class, 'forgetCursor']);
         }
         if (empty($record['blocks'])) return [];
         return TranslationBlocks::values($record, array_map(static fn($text) => sha1('de|en|' . $text), $texts));
@@ -121,6 +136,9 @@ class TranslationCache
 
             return is_string($decoded) && !$this->isBlank($decoded) ? $decoded : null;
         }
+
+        // Values without a token predate the switch of this text.
+        if ($this->fence(sha1($sourceLang . '|' . $targetLang . '|' . $text)) !== '') return null;
 
         if ($epoch > 0 || $upgrade) {
             // Paused languages cannot warm on demand. Honor existing values
@@ -332,6 +350,9 @@ class TranslationCache
                 $keys[] = $base . $suffix;
                 $keys[] = $base . self::EPOCH_SUFFIX . $suffix;
             }
+            if (($fence = $this->fence($digest)) !== '') {
+                foreach ([$base, $base . self::EPOCH_SUFFIX] as $name) array_push($keys, $name . $fence, $name . $fence . $suffix);
+            }
             // During migration the base key for literal "text|2" may be
             // the old translation of "text" at epoch 2. Only block its digest.
             if (($state['until'] ?? 0) <= time()) $keys[] = $base;
@@ -386,10 +407,19 @@ class TranslationCache
         $epoch = $this->languageEpoch($targetLang);
         $key = self::ENVELOPE_KEY_PREFIX . $digest;
         $upgrade = function_exists('get_option') ? (array) get_option(self::UPGRADE_OPTION, []) : [];
-        if ($epoch === 0 && !$upgrade) return [$key, $key, 0, []];
+        $fence = $this->fence($digest);
+        if ($epoch === 0 && !$upgrade) return [$key . $fence, $key . $fence, 0, []];
 
-        $key .= self::EPOCH_SUFFIX;
+        $key .= self::EPOCH_SUFFIX . $fence;
         return [$key, $key . '|' . $epoch, $epoch, $upgrade];
+    }
+
+    private function fence(string $digest): string
+    {
+        $this->fences ??= $this->currentFences();
+        if (!$this->fences) return '';
+        $token = $this->fences[TranslationBlocks::fenceKey($digest)] ?? null;
+        return $token === null ? '' : '_g' . $token;
     }
 
     private function languageEpoch(string $targetLang): int

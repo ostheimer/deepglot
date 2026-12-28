@@ -13,6 +13,7 @@ use Deepglot\Config\Options;
 final class TranslationBlocks
 {
     private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
+    private const FENCE_COPY = 'deepglot_switch_tokens';
 
     private static function epoch(): int
     {
@@ -145,6 +146,30 @@ final class TranslationBlocks
         return $record === null ? [] : $record;
     }
 
+    /**
+     * Digest prefix => token of the last switch of that text. Single values
+     * are stored below the token their request started with. A request that
+     * began earlier may finish, but its value has a name nobody reads anymore.
+     * Kept beside the groups, so it survives an unreadable group page.
+     */
+    public static function fences(): array
+    {
+        $record = get_option(self::CURSOR, []);
+        if (is_array($record) && is_array($record['fence'] ?? null)) return $record['fence'];
+        // Lost, or rewritten by an older plugin version that does not know it.
+        if ((!is_array($record) || !isset($record['blocks'])) && get_option(Client::BLOCK_OWNER, null) !== null) {
+            $copy = get_option(self::FENCE_COPY, []);
+            return is_array($copy) ? $copy : [];
+        }
+        return [];
+    }
+
+    public static function fenceKey(string $digest): string
+    {
+        // A collision of the shortened key only causes one additional miss.
+        return substr($digest, 0, 12);
+    }
+
     public static function currentProbe()
     {
         return self::stored(TranslationChain::PROBE);
@@ -202,7 +227,15 @@ final class TranslationBlocks
     public static function publish(
         array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = []
     ): bool {
+        $fence = self::fences();
+        $token = bin2hex(random_bytes(4));
+        foreach ($superseded as $digest) $fence[self::fenceKey($digest)] = $token;
+        // Groups stored by an older plugin version have no token yet.
+        foreach ($finished['blocks'] as $digest => $value) $fence[self::fenceKey((string) $digest)] ??= $token;
+        $visible['fence'] = $finished['fence'] = $fence;
         if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
+        update_option(self::FENCE_COPY, $fence, false);
+        if (self::stored(self::FENCE_COPY) !== $fence) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
@@ -279,6 +312,7 @@ final class TranslationBlocks
             unset($next['blockReceipt']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
+            if ($fence = self::fences()) $next['fence'] = $fence;
             return self::commit($prior, $next);
         }
         if (count($batch['entries']) !== 1) return false;

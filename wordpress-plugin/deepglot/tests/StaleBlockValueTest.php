@@ -16,13 +16,22 @@ function get_site_url() { return 'https://example.invalid'; }
 function get_option($key, $default = false) { return $GLOBALS['opts'][$key] ?? $default; }
 function update_option($key, $value, $autoload = false) { $GLOBALS['opts'][$key] = $value; return true; }
 function get_transient($key) { return $GLOBALS['values'][$key] ?? false; }
-function set_transient($key, $value, $ttl) { $GLOBALS['values'][$key] = $value; return true; }
+function set_transient($key, $value, $ttl) {
+    // WordPress runs "pre_set_transient_*" here, right before it stores the value.
+    if ($callback = $GLOBALS['beforeStore'] ?? null) {
+        $GLOBALS['beforeStore'] = null;
+        $callback();
+    }
+    $GLOBALS['values'][$key] = $value;
+    return true;
+}
 function delete_transient($key) {
     if (!empty($GLOBALS['failTransientDelete'])) return false;
     unset($GLOBALS['values'][$key]);
     return true;
 }
 function add_filter($hook, $callback, $priority) {}
+function add_action($hook, $callback) { if ($hook === 'shutdown') $GLOBALS['atEnd'][] = $callback; }
 function apply_filters($hook, $value) { return $value; }
 function do_action($hook, $url = null) {}
 function untrailingslashit($value) { return rtrim($value, '/'); }
@@ -126,15 +135,71 @@ try {
             public function get_var($key) { return $key === CURSOR ? $this->stored : null; }
         };
         $wpdb->stored = $intact;
-        $reloaded = [];
+        $reloaded = $atEnd = [];
         $late = $cache->setMany([$source[1] => $shifted[1], 'Nachbar' => 'Neighbour'], 'de', 'en');
         checkStale($late === [$source[1] => false, 'Nachbar' => true], 'Late write not distinguished');
         checkStale($cache->set($source[0], 'de', 'en', $shifted[0]) === false, 'Late single write accepted');
+        checkStale($reloaded === [], 'A running request must keep the state it started with');
+        foreach ($atEnd as $callback) $callback();
         checkStale(in_array(CURSOR, $reloaded, true), 'A stale object cache must be reloaded, or every request refetches');
         $wpdb->last_error = 'lost connection';
         checkStale($cache->set($source[2], 'de', 'en', $shifted[2]) === false, 'Unverifiable write accepted');
         $wpdb = null;
         foreach ($source as $text) checkStale($cache->get($text, 'de', 'en') === null, 'Late write restored an old value');
+
+        // A writer that passed every check pauses in the regular WordPress
+        // filter. Meanwhile the group is switched on, cleaned and acknowledged.
+        $values = [];
+        unset($opts[CURSOR], $opts[Client::BLOCK_OWNER], $opts['deepglot_switch_tokens']);
+        $late = new TranslationCache();
+        checkStale($late->getMany($source, 'de', 'en') === [], 'Fixture must start empty');
+        $beforeStore = static function () use ($run, $entry, $checked) {
+            checkStale($run($entry(1, $checked), '0') && isset($GLOBALS['opts'][CURSOR]['blockReceipt']), 'Switch failed');
+        };
+        $late->set($source[1], 'de', 'en', $shifted[1]);
+        checkStale($beforeStore === null && in_array(true, array_map('is_string', $values), true), 'Late writer did not store');
+        // An older plugin version stores values without any token.
+        $older = 'dgv1_' . sha1('de|en|' . $source[2]);
+        $values[$older] = 'deepglot-cache:v1:' . rtrim(strtr(base64_encode($shifted[2]), '+/', '-_'), '=')
+            . ':' . hash('sha256', $older . "\0" . $shifted[2]);
+        $values['dg_' . sha1('de|en|' . $source[0])] = $shifted[0];
+
+        $damage = static fn(array $record): array => ['blocks' => ['pages' => array_fill_keys(
+            str_split('0123456789abcdef'), ['slot' => 0, 'count' => 1, 'hash' => 'damaged']
+        )]] + $record;
+        $states = static function (string $label) use (&$opts, $source, $checked, $damage) {
+            $intact = $opts[CURSOR];
+            $read = static fn(): array => (new TranslationCache())->getMany($source, 'de', 'en');
+            checkStale(array_values($read()) === $checked, "$label: intact group");
+            $opts[CURSOR] = $damage($intact);
+            checkStale($read() === [], "$label: missing page revealed an old value");
+            foreach (str_split('0123456789abcdef') as $prefix) $opts["deepglot_group_{$prefix}_0_0"] = 'unreadable';
+            checkStale($read() === [], "$label: unreadable page revealed an old value");
+            foreach (str_split('0123456789abcdef') as $prefix) unset($opts["deepglot_group_{$prefix}_0_0"]);
+            unset($opts[CURSOR]);
+            checkStale($read() === [], "$label: lost selection revealed an old value");
+            $opts[CURSOR] = $intact;
+        };
+        $states('Late writer');
+
+        // Later events must not forget the switch.
+        checkStale($apply->invoke($sync, ['cacheInvalidations' => ['entries' => [], 'skippedTo' => '2', 'hasMore' => true]],
+            $identity, '1'), 'Skip failed');
+        $states('After a skip');
+        checkStale($run(['id' => '3', 'targetLang' => 'fr', 'cacheKey' => sha1('de|fr|Rose'),
+            'replacement' => ['sourceLang' => 'de', 'value' => 'rose', 'paths' => []]], '2'), 'Other edit failed');
+        $states('After another edit');
+
+        // A request that begins after the switch can store and read again.
+        $intact = $opts[CURSOR];
+        $opts[CURSOR] = $damage($intact);
+        $next = new TranslationCache();
+        checkStale($next->getMany($source, 'de', 'en') === [] && $next->set($source[1], 'de', 'en', $checked[1])
+            && (new TranslationCache())->get($source[1], 'de', 'en') === $checked[1], 'Current value not reusable');
+        // The next switch retires this one, too.
+        $opts[CURSOR] = $intact;
+        checkStale($run($entry(4, $checked), '3'), 'Second switch failed');
+        $states('After a second switch');
     }
 } finally {
     if (is_file($file)) unlink($file);
