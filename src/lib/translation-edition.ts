@@ -51,11 +51,12 @@ const control = z.object({
 }).strict();
 const publicPath = /^\/en\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]*$/;
 const internalPath = /^\/en\/wp-(?:admin|includes|json|content)(?:\/|$)/i;
+export const editionPath = z.string().max(2048).regex(publicPath).refine(path => !internalPath.test(path));
 const site = { installation: z.string().uuid(), context: hash };
 
 const pageSchema = z.object({
   step: z.enum(["observe", "stage"]), ...site,
-  path: z.string().max(2048).regex(publicPath).refine(path => !internalPath.test(path)),
+  path: editionPath,
   // Every occurrence on the page in reading order, including repetitions.
   order: z.array(z.number().int().min(0).max(127)).min(1).max(256),
   previous: hash.optional(),

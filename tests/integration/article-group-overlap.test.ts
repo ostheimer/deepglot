@@ -44,26 +44,34 @@ test("finds earlier groups of an article exactly where an edition would be refus
   await publish(project.id, "a".repeat(40), "/en/article/");
   await publish(project.id, "block1:foreign", { ids: [ids[3]], writes: [ids[3]] });
   await publish(other.id, "block1:other", { ids: foreign, writes: foreign });
-  await publish(project.id, editionKey(project.id, path), { ids: ids.slice(0, 3), writes: ids.slice(0, 3) });
+  const before = await check();
+  assert.equal(overlapExitCode(before), 0);
+  assert.equal(before.groupEvents, 1);
+  const own = await publish(project.id, editionKey(project.id, path), { ids: ids.slice(0, 3), writes: ids.slice(0, 3) });
   const none = await check();
-  assert.deepEqual(none, { texts: 3, found: 3, written: [], shared: [], groups: [] });
-  assert.equal(overlapExitCode(none), 0);
+  const scope = { groupEvents: 2, lastEvent: String(own.id), ownEvents: 1 };
+  assert.deepEqual(none, { texts: 3, found: 3, written: [], shared: [], groups: [], ...scope });
+  // The path of an earlier page would hide its group: only a deliberate caller gets a clean result.
+  assert.equal(overlapExitCode(none), 2);
+  assert.equal(overlapExitCode(none, true), 0);
   assert.equal(await refused(ids.slice(0, 3)), false);
 
   // The other direction, first through the command with its own transaction.
   const sources = join(folder, "sources.json");
-  const run = (list: string[]) => {
+  const run = (list: string[], ...more: string[]) => {
     writeFileSync(sources, JSON.stringify(list));
     return spawnSync(process.execPath, ["--import", "tsx", "scripts/article-group-overlap.ts",
-      "--project", project.id, "--path", path, "--sources", sources], { encoding: "utf8" });
+      "--project", project.id, "--path", path, "--sources", sources, ...more], { encoding: "utf8" });
   };
-  assert.equal(run(article).status, 0);
-  assert.equal(run([...article, "Unbekannter Text"]).status, 2, "a missing text must not look like a clean result");
+  assert.equal(run(article).status, 2);
+  assert.equal(run(article, "--own-editions").status, 0);
+  assert.equal(run(article, "--path", "en/article").status, 2);
+  assert.equal(run([...article, "Unbekannter Text"], "--own-editions").status, 2, "a missing text must not look like a clean result");
 
   const group = await publish(project.id, "block1:earlier", { ids: [ids[3], ids[0], ids[1]], writes: [ids[3], ids[0]] });
   const hit = await check();
   assert.deepEqual(hit, { texts: 3, found: 3, written: [ids[0]], shared: [ids[1]],
-    groups: [{ event: String(group.id), written: 1, shared: 1 }] });
+    groups: [{ event: String(group.id), written: 1, shared: 1 }], groupEvents: 3, lastEvent: String(group.id), ownEvents: 1 });
   assert.equal(await refused([ids[2]]), true);
   const output = run(article);
   assert.equal(output.status, 1);
@@ -74,6 +82,7 @@ test("finds earlier groups of an article exactly where an edition would be refus
   await db.urlCacheInvalidation.update({ where: { id: group.id }, data: { urlPath: JSON.stringify({ ids: [ids[3], ids[1]], writes: [ids[3]] }) } });
   const shown = await check();
   assert.deepEqual([shown.written, shown.shared], [[], [ids[1]]]);
+  assert.equal(overlapExitCode(shown, true), 1);
   assert.equal(await refused([ids[0], ids[2]]), false);
   assert.equal(await refused([ids[1]]), true);
 });
