@@ -385,7 +385,7 @@ async function checkObservation(tx: Prisma.TransactionClient, projectId: string,
   if (probe.after !== String(client.head?.id ?? 0) || client.chain.view !== digest([probe.nonce, shown])) reject();
 }
 
-const editionKey = (projectId: string, path: string) => blockPrefix + digest(["edition1", projectId, path]);
+export const editionKey = (projectId: string, path: string) => blockPrefix + digest(["edition1", projectId, path]);
 type Client = Awaited<ReturnType<typeof openInstallation>>;
 
 async function stage(tx: Prisma.TransactionClient, projectId: string, actorUserId: string, client: Client, input: Page) {
