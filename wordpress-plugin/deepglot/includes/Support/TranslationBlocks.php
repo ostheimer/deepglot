@@ -265,49 +265,126 @@ final class TranslationBlocks
      * Otherwise the copy holds the same state. Only if neither exists does the
      * feed start again. A running writer is never disturbed: it holds the
      * lock, and a row is only replaced if it still has the damaged content.
+     *
+     * @return bool False if the position is still lost or damaged. No event may be read then.
      */
-    public static function repair(): void
+    public static function repair(): bool
     {
         global $wpdb;
-        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'update')) return;
+        if (!isset($wpdb->options) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'update')) return true;
+        $record = self::stored(self::CURSOR);
+        $intact = is_array($record);
+        // A stale object cache would make every writer give up.
+        if ($intact && get_option(self::CURSOR, []) !== $record) TranslationCache::forgetCursor();
         $writer = fopen(__FILE__, 'rb');
-        if (!$writer) return;
+        if (!$writer) return $intact;
         try {
-            if (!flock($writer, LOCK_EX | LOCK_NB)) return;
+            // Also a visitor whose page is being stored holds this lock.
+            if (!flock($writer, LOCK_EX | LOCK_NB)) return $intact;
             $raw = self::raw(self::CURSOR);
-            if ($raw === false) return;
+            // WordPress reports an empty value like a missing row.
+            if ($raw === null && method_exists($wpdb, 'get_row')
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Check persisted state independently of the request cache.
+                && $wpdb->get_row($wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s", self::CURSOR))) $raw = '';
+            if ($raw === false || $wpdb->last_error) return false;
             $record = maybe_unserialize($raw);
-            $cached = get_option(self::CURSOR, []);
             if (is_array($record)) {
-                // A stale object cache would make every writer give up.
-                if ($cached !== $record) TranslationCache::forgetCursor();
-                // Also the first copy after an update of the plugin, or after an older version wrote the position.
-                if ($record && self::stored(self::COPY) !== $record) self::saveCopy($record);
-                return;
+                self::keepCopy($record);
+                return true;
             }
+            $cached = get_option(self::CURSOR, []);
+            $cached = is_array($cached) ? $cached : [];
             $copy = self::stored(self::COPY);
-            $known = is_array($cached) ? $cached : [];
+            if ($copy === false) return false;
+            $known = $cached;
             if (is_array($copy) && (!$known || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
                 && (int) ($copy['cursor'] ?? 0) > (int) ($known['cursor'] ?? 0)))) $known = $copy;
+            // A new installation, or nothing is left.
+            if (!$known && $raw === null) return true;
             // Without a position, pages already show an edition whose switch was
             // interrupted. The restored one must not take it back.
-            if (!is_array($cached) || !$cached) {
-                if (!TranslationEditions::settle([])) return;
-            }
+            if (!$cached && !TranslationEditions::settle([])) return false;
             $known = self::withoutAnnounced($known);
             if ($known) $known = self::markReplay($known + ['cursor' => '0']);
-            TranslationCache::forgetCursor();
-            if ($raw === null) {
-                if ($known) add_option(self::CURSOR, $known, '', false);
-                return;
+            if ($raw !== null) {
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
+                $wpdb->update($wpdb->options, ['option_value' => maybe_serialize($known)],
+                    ['option_name' => self::CURSOR, 'option_value' => $raw], ['%s'], ['%s', '%s']);
+            } elseif (method_exists($wpdb, 'query')) {
+                // add_option() would replace a row that another server has just stored.
+                // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Only if there is still no row.
+                $wpdb->query($wpdb->prepare("INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+                    self::CURSOR, maybe_serialize($known)));
             }
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
-            $wpdb->update($wpdb->options, ['option_value' => maybe_serialize($known)],
-                ['option_name' => self::CURSOR, 'option_value' => $raw], ['%s'], ['%s', '%s']);
             TranslationCache::forgetCursor();
+            return is_array(self::stored(self::CURSOR));
         } finally {
             fclose($writer);
         }
+    }
+
+    /** The first copy after an update of the plugin, or after an older version wrote the position. */
+    private static function keepCopy(array $record): void
+    {
+        if (!$record) return;
+        $settings = get_option(Options::OPTION_KEY, []);
+        // Name the service of a group that an older version stored. See adopt().
+        if (isset($record['blockGeneration'], $record['identity']) && !isset($record['service'])
+            && $record['identity'] === Client::configurationIdentityFor((string) ($settings['api_key'] ?? ''), self::serviceUrl())) {
+            if (get_option(self::CURSOR, []) === $record) self::commit($record, $record + ['service' => self::service()]);
+            return;
+        }
+        $copy = self::stored(self::COPY);
+        // Announced edits stay known until the position names them.
+        if (is_array($copy)) unset($copy['announced']);
+        if ($copy !== $record) self::saveCopy($record);
+    }
+
+    private static function serviceUrl(): string
+    {
+        $settings = get_option(Options::OPTION_KEY, []);
+        return (string) ($settings['api_base_url'] ?? Options::defaults()['api_base_url']);
+    }
+
+    /** Identifies the service without the key. */
+    public static function service(): string
+    {
+        return Client::configurationIdentityFor('any key', self::serviceUrl());
+    }
+
+    private static function saveCopy(array $record): bool
+    {
+        TranslationCache::forget(self::COPY);
+        update_option(self::COPY, $record, false);
+        return self::stored(self::COPY) === $record;
+    }
+
+    /**
+     * A new key for the same project, or back to the previous key. A language
+     * generation belongs to exactly one project, so the same one from the same
+     * service proves that position and groups are still right. A copy of the
+     * service at another address may count its events differently. Without this
+     * proof the feed of the new key starts from the beginning, and nothing of
+     * the old state is shown.
+     */
+    public static function adoptable($record, string $identity): bool
+    {
+        $generation = self::englishGeneration();
+        return is_array($record) && $identity !== '' && $generation && ($record['blockGeneration'] ?? null) === $generation
+            && isset($record['identity'], $record['blockEpoch']) && ($record['service'] ?? null) === self::service()
+            && ($record['identity'] !== $identity || $record['blockEpoch'] !== self::epoch());
+    }
+
+    public static function adopt(array $record, string $identity): bool
+    {
+        $adopted = self::withWriter(static function () use ($record, $identity): bool {
+            if (get_option(self::CURSOR, []) !== $record) return false;
+            $next = ['identity' => $identity, 'blockEpoch' => self::epoch()] + $record;
+            unset($next['switching'], $next['selected']);
+            return self::commit($record, $next);
+        });
+        if ($adopted) update_option(Client::BLOCK_OWNER, $identity, false);
+        return $adopted;
     }
 
     /**
@@ -333,35 +410,6 @@ final class TranslationBlocks
         $next = $finished = ['blocks' => array_diff_key($blocks, array_flip($digests))] + $record;
         // Unreadable groups are requested again. That is slower, but never old.
         return self::pack($record, $next, $finished) ? $next : ['blocks' => []] + $record;
-    }
-
-    private static function saveCopy(array $record): bool
-    {
-        TranslationCache::forget(self::COPY);
-        update_option(self::COPY, $record, false);
-        return self::stored(self::COPY) === $record;
-    }
-
-    /**
-     * A new key for the same project, or back to the previous key. A language generation belongs to exactly
-     * one project, so the same one proves that position and groups are still
-     * right. Without this proof the feed of the new key starts from the
-     * beginning, and nothing of the old state is shown.
-     */
-    public static function adopt(array $record, string $identity): bool
-    {
-        $generation = self::englishGeneration();
-        if ($identity === '' || !$generation || ($record['blockGeneration'] ?? null) !== $generation
-            || !isset($record['identity'], $record['blockEpoch'])
-            || ($record['identity'] === $identity && $record['blockEpoch'] === self::epoch())) return false;
-        $adopted = self::withWriter(static function () use ($record, $identity): bool {
-            if (get_option(self::CURSOR, []) !== $record) return false;
-            $next = ['identity' => $identity, 'blockEpoch' => self::epoch()] + $record;
-            unset($next['switching'], $next['selected']);
-            return self::commit($record, $next);
-        });
-        if ($adopted) update_option(Client::BLOCK_OWNER, $identity, false);
-        return $adopted;
     }
 
     /**
@@ -605,6 +653,7 @@ final class TranslationBlocks
         $next['blocks'] = $changes + $existing;
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
+        $next['service'] = self::service();
         unset($next['resumeGeneration']);
         unset($next['blockReceipt'], $next['switching'], $next['selected']);
         $digests = array_map('strval', array_keys($changes));

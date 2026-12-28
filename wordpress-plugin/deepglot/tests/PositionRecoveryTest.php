@@ -20,12 +20,22 @@ final class RecoveryDb
 {
     public $options = 'test_options';
     public $last_error = '';
-    public function prepare($sql, $key) { return $key; }
-    public function get_var($key) { return $GLOBALS['db'][$key] ?? null; }
+    public function prepare($sql, ...$values) { return count($values) > 1 ? $values : $values[0]; }
+    /** Like WordPress: an empty value looks like a missing row. */
+    public function get_var($key) { return ($GLOBALS['db'][$key] ?? '') === '' ? null : $GLOBALS['db'][$key]; }
+    public function get_row($key) { return isset($GLOBALS['db'][$key]) ? (object) ['option_value' => $GLOBALS['db'][$key]] : null; }
+    /** Only INSERT IGNORE. */
+    public function query($values)
+    {
+        if ($callback = $GLOBALS['atWrite']) $callback($values[0]);
+        if (isset($GLOBALS['db'][$values[0]]) || $GLOBALS['failing'] === $values[0]) return 0;
+        $GLOBALS['db'][$values[0]] = $values[1];
+        return 1;
+    }
     public function update($table, $data, $where)
     {
         if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
-        if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value']) return 0;
+        if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value'] || $GLOBALS['failing'] === $where['option_name']) return 0;
         $GLOBALS['db'][$where['option_name']] = $data['option_value'];
         return 1;
     }
@@ -38,7 +48,7 @@ final class RecoveryDb
 }
 $wpdb = new RecoveryDb();
 $db = $memory = $feed = $asked = [];
-$atWrite = null;
+$atWrite = $atRequest = $failing = null;
 // With a shared object cache all requests remember the same values.
 $shared = $down = false;
 $serviceGeneration = 'generation-1';
@@ -98,6 +108,7 @@ function wp_remote_retrieve_body($response) { return $response['body']; }
 /** Like the service: one group alone, or the following single edits together. */
 function wp_remote_request($url, $args)
 {
+    if ($callback = $GLOBALS['atRequest']) $callback();
     if ($GLOBALS['down']) return new WP_Error();
     parse_str((string) parse_url($url, PHP_URL_QUERY), $query);
     $after = (int) $query['cache_after'];
@@ -132,14 +143,14 @@ $config = new class extends Options {
     public function getSourceLanguage(): string { return 'de'; }
     public function getTargetLanguages(): array { return ['en']; }
     public function getApiKey(): string { return get_option(self::OPTION_KEY)['api_key']; }
-    public function getApiBaseUrl(): string { return 'https://service.invalid'; }
+    public function getApiBaseUrl(): string { return get_option(self::OPTION_KEY)['api_base_url']; }
     public function applyRuntimeConfig(array $runtimeConfig, ?string $key = null, ?string $url = null): bool
     {
         update_option(self::OPTION_KEY, ['target_language_generations' => ['en' => $runtimeConfig['project']]] + get_option(self::OPTION_KEY));
         return true;
     }
 };
-$identityOf = static fn(string $key): string => Client::configurationIdentityFor($key, 'https://service.invalid');
+$identityOf = static fn(string $key): string => Client::configurationIdentityFor($key, $config->getApiBaseUrl());
 $drain = static function () use ($config, $identityOf): void {
     $GLOBALS['scheduled'] = false;
     elsewhere(static fn() => (new SettingsSync($config, new Client($config)))->drainCacheInvalidationsInBackground($identityOf($config->getApiKey())));
@@ -315,7 +326,6 @@ foreach ($damages as $damage => $break) {
     $drain();
     checkRecovery($read() === $expect(['Einzeln' => 6] + $start), "$damage: not repaired after the other writer");
     // Another writer without this lock, for example on a second server, was faster.
-    if ($damage === 'row lost') continue;
     $db = $broken;
     $memory = [];
     $theirs = serialize(['cursor' => '9'] + $position);
@@ -329,6 +339,64 @@ foreach ($damages as $damage => $break) {
     checkRecovery($db[CURSOR] === $theirs, "$damage: another writer was overwritten");
 }
 
+// The repair fails, but the service would answer: the feed is never read from
+// the start instead. A visitor whose page is being stored holds the lock only
+// until the request, or the database refuses the write.
+foreach ([false, true] as $shared) {
+    foreach ($damages as $damage => $break) {
+        foreach (['lock', 'write'] as $obstacle) {
+            foreach (['poll' => $refresh, 'background run' => $drain] as $first => $run) {
+                $db = $begin;
+                $memory = $latest = $asked = [];
+                $feed = $history + [6 => $single(6, 'Einzeln')];
+                $label = "$damage, $first, no repair because of the $obstacle" . ($shared ? ', object cache' : '');
+                if ($shared) get_option(CURSOR);
+                $break();
+                $look($label);
+                $scheduled = false;
+                $visitor = fopen((new ReflectionClass(TranslationBlocks::class))->getFileName(), 'rb');
+                if ($obstacle === 'lock') flock($visitor, LOCK_SH);
+                else $failing = CURSOR;
+                $atRequest = static function () use ($visitor, &$failing) { flock($visitor, LOCK_UN); $failing = null; };
+                $watch($label, $run);
+                $atRequest = $failing = null;
+                fclose($visitor);
+                checkRecovery((bool) $scheduled, "$label: no new run is planned");
+                $asked = [];
+                for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
+                checkRecovery($read() === $expect(['Einzeln' => 6] + $start) && min($asked) >= 5, "$label: not repaired later");
+            }
+        }
+    }
+}
+$shared = false;
+
+// A protected single value was being replaced. A failed poll in between must not forget that.
+for ($stop = 1; ; $stop++) {
+    $db = $begin;
+    $memory = $latest = [];
+    $feed = $history + [6 => $single(6, 'Einzeln')];
+    $writes = 0;
+    $ended = false;
+    $atWrite = static function (string $name) use (&$writes, &$ended, $stop) {
+        if ($name !== 'deepglot_runtime_refresh_lock' && ++$writes === $stop) throw new DomainException($ended = $name);
+    };
+    try { $drain(); } catch (DomainException $error) {}
+    $atWrite = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    $label = "failed poll after an end before write $stop";
+    $look($label);
+    $down = true;
+    $refresh();
+    unset($db[CURSOR]);
+    $look("$label, row lost");
+    $watch("$label, repaired", $refresh);
+    $down = false;
+    for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
+    checkRecovery($read() === $expect(['Einzeln' => 6] + $start), "$label: not recovered");
+    if (!$ended) break;
+}
+
 // Neither copy nor object cache: the feed starts again instead of standing still.
 $db = $begin;
 $db[CURSOR] = 'unreadable';
@@ -338,16 +406,20 @@ for ($i = 0; $i < 4; $i++) $drain();
 checkRecovery($read() === $expect(['Einzeln' => 6] + $start), 'Standing still without a copy');
 
 // After an update of the plugin the first poll creates the copy, without any new event.
-$db = $begin;
-$memory = $latest = $asked = [];
-$feed = $history;
-unset($db[COPY]);
-$refresh();
-unset($db[CURSOR]);
-$look('updated plugin');
-$feed[6] = $single(6, 'Einzeln');
-$watch('updated plugin', $drain);
-checkRecovery($read() === $expect(['Einzeln' => 6] + $start) && min($asked) >= 5, 'No copy after an update');
+foreach ([$position, array_diff_key($position, ['service' => 1])] as $earlier) {
+    $db = $begin;
+    $memory = $latest = $asked = [];
+    $feed = $history;
+    unset($db[COPY]);
+    $db[CURSOR] = serialize($earlier);
+    $refresh();
+    checkRecovery(unserialize($db[CURSOR])['service'] === $position['service'], 'The service of an earlier group is unknown');
+    unset($db[CURSOR]);
+    $look('updated plugin');
+    $feed[6] = $single(6, 'Einzeln');
+    $watch('updated plugin', $drain);
+    checkRecovery($read() === $expect(['Einzeln' => 6] + $start) && min($asked) >= 5, 'No copy after an update');
+}
 
 // Another server stores its position first: the copy follows the stored one.
 $db = $begin;
@@ -369,8 +441,8 @@ checkRecovery(!isset($db[CURSOR]) && !isset($db[COPY]), 'A new installation got 
 // A new key. Until its first poll nothing proves that it belongs to the same
 // project: groups and editions are not shown, and no older text instead.
 foreach ([['renewed', 'generation-1', true], ['fixture', 'generation-1', true], ['renewed', 'generation-2', false]] as [$newKey, $serviceGeneration, $same]) {
-    foreach ([false, true] as $interrupted) {
-        $label = ($newKey === 'fixture' ? 'wrong key and back' : ($same ? 'same project' : 'other project')) . ($interrupted ? ', interrupted switch' : '');
+    foreach ([[false, false], [true, false], [false, true], [true, true]] as [$interrupted, $busy]) {
+        $label = ($newKey === 'fixture' ? 'wrong key and back' : ($same ? 'same project' : 'other project')) . ($interrupted ? ', interrupted switch' : '') . ($busy ? ', lock busy' : '');
         $db = $begin;
         $memory = $latest = [];
         $feed = $history;
@@ -407,7 +479,15 @@ foreach ([['renewed', 'generation-1', true], ['fixture', 'generation-1', true], 
             checkRecovery(Client::cacheCursorFor(elsewhere(static fn() => get_option(CURSOR)), $identityOf($newKey)) === '0', "$label: old position kept");
             continue;
         }
-        $watch("$label, first poll", $refresh);
+        if ($busy) {
+            // The first poll cannot take over the position, the next run can.
+            $visitor = fopen((new ReflectionClass(TranslationBlocks::class))->getFileName(), 'rb');
+            flock($visitor, LOCK_SH);
+            $watch("$label, first poll", $refresh);
+            fclose($visitor);
+            checkRecovery((bool) $scheduled, "$label: no new run is planned");
+            $watch("$label, next run", $drain);
+        } else $watch("$label, first poll", $refresh);
         // Single values are requested again after a new key, as before.
         $expected = array_diff_key($expect($start), ['Einzeln' => 1]);
         checkRecovery($look($label) === $expected, "$label: state not taken over " . json_encode($read()));
@@ -419,4 +499,17 @@ foreach ([['renewed', 'generation-1', true], ['fixture', 'generation-1', true], 
         checkRecovery(min($asked) >= 5 && $read() === $expect(['Einzeln' => 6, 'G1' => 7] + $start), "$label: correction not visible");
     }
 }
+
+// A copy of the service at another address has the same generation, but may
+// count its events differently. Its corrections must not be skipped.
+$serviceGeneration = 'generation-1';
+$db = $begin;
+$memory = [];
+$feed = [1 => $single(1, 'Einzeln'), 2 => $group(2, '/en/group/'), 3 => $single(3, 'G1')];
+elsewhere(static fn() => update_option(Options::OPTION_KEY, ['api_key' => 'renewed', 'api_base_url' => 'https://copy.invalid',
+    'target_language_generations' => []] + $settings));
+$refresh();
+for ($i = 0; $i < 3; $i++) $drain();
+$shown = $read();
+checkRecovery(($shown['G1'] ?? '') === '3 G1' && ($shown['G2'] ?? '') === '2 G2', 'Event of another service skipped ' . json_encode($shown));
 echo "PositionRecoveryTest: OK ($cases recoveries)\n";

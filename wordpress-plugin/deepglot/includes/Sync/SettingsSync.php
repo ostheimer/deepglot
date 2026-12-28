@@ -263,7 +263,7 @@ class SettingsSync
             : untrailingslashit($this->options->getApiBaseUrl());
 
         $identity = Client::configurationIdentityFor($fetchKey, $fetchBaseUrl);
-        if (class_exists(TranslationBlocks::class)) TranslationBlocks::repair();
+        $repaired = !class_exists(TranslationBlocks::class) || TranslationBlocks::repair();
         $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
         $cacheAfter = Client::cacheCursorFor($cursorRecord, $identity);
         $runtimeConfig = $this->client->fetchRuntimeConfig($apiKeyOverride, $baseUrlOverride);
@@ -281,8 +281,6 @@ class SettingsSync
         $previousSettings = get_option(Options::OPTION_KEY, []);
         $previousSettings = is_array($previousSettings) ? $previousSettings : [];
         $previousMedia = get_option(Options::MEDIA_REPLACEMENTS_OPTION_KEY, []);
-        // Decide before a changed generation retires the single values.
-        $current = isset($cursorRecord['blockGeneration']) && !TranslationBlocks::retired($cursorRecord);
         $applied = $this->options->applyRuntimeConfig($runtimeConfig, $fetchKey, $fetchBaseUrl);
 
         if ($applied) {
@@ -326,12 +324,15 @@ class SettingsSync
                 && TranslationEditions::accept($runtimeConfig['editions'])) {
                 $this->scheduleCacheInvalidationDrain($identity);
             }
-            if ($current && TranslationBlocks::adopt($cursorRecord, $identity)) {
-                $cursorRecord = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-            }
             $batch = $runtimeConfig['cacheInvalidations'] ?? null;
             $probe = $apiKeyOverride === null && $baseUrlOverride === null ? ($runtimeConfig['chainProbe'] ?? null) : null;
-            if (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
+            if (!$repaired) {
+                // This answer starts at the beginning of the feed.
+                $this->scheduleCacheInvalidationDrain($identity, 60);
+            } elseif (isset($cursorRecord['blockGeneration']) && TranslationBlocks::adoptable($cursorRecord, $identity)) {
+                // The answer belongs to another position. Without success the next run tries again.
+                $this->scheduleCacheInvalidationDrain($identity, TranslationBlocks::adopt($cursorRecord, $identity) ? 1 : 60);
+            } elseif (isset($cursorRecord['blockEpoch']) && TranslationBlocks::retired($cursorRecord)) {
                 // A response in flight during a generation change must not
                 // repopulate the retired overlay. Refetch at the same cursor.
                 TranslationBlocks::retirePreviousGeneration($identity);
@@ -412,14 +413,21 @@ class SettingsSync
             return;
         }
         try {
-            TranslationBlocks::repair();
+            if (!TranslationBlocks::repair()) {
+                // For example because a page was being stored. Never read the feed from the start instead.
+                $this->scheduleCacheInvalidationDrain($identity, 60);
+                return;
+            }
             for ($page = 0; $page < self::MAX_BACKGROUND_INVALIDATION_PAGES; $page++) {
                 if (Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl()) !== $identity) return;
                 $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
-                if (!is_array($record)) {
-                    // Not repaired, for example because a writer was active.
-                    $this->scheduleCacheInvalidationDrain($identity, 60);
-                    return;
+                if (!is_array($record)) return;
+                if (TranslationBlocks::adoptable($record, $identity)) {
+                    if (!TranslationBlocks::adopt($record, $identity)) {
+                        $this->scheduleCacheInvalidationDrain($identity, 60);
+                        return;
+                    }
+                    $record = get_option(self::CACHE_INVALIDATION_CURSOR_OPTION, []);
                 }
                 if (isset($record['blockEpoch']) && !TranslationBlocks::retirePreviousGeneration($identity)) {
                     $this->scheduleCacheInvalidationDrain($identity, 60);
@@ -541,7 +549,7 @@ class SettingsSync
                 // the old cursor until purge succeeds so a retry is harmless.
                 $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
-                if (isset($prior['blockGeneration'])) $receipt['blockGeneration'] = $prior['blockGeneration'];
+                foreach (['blockGeneration', 'service'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
                 $visible = $receipt;
                 $visible['cursor'] = $cursor;
                 return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);
