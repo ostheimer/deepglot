@@ -549,7 +549,7 @@ class SettingsSync
                 // the old cursor until purge succeeds so a retry is harmless.
                 $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
-                foreach (['blockGeneration', 'service'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
+                foreach (['blockGeneration', 'service', 'site'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
                 $visible = $receipt;
                 $visible['cursor'] = $cursor;
                 return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);

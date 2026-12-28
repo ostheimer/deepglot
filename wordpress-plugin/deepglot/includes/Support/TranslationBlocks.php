@@ -13,8 +13,8 @@ use Deepglot\Config\Options;
 final class TranslationBlocks
 {
     private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
-    /** The same content as the position. Written first, never read by a page. */
-    private const COPY = 'deepglot_cache_position_copy';
+    /** The same content as the position. Written first, read by a page only if the position is lost. */
+    public const COPY = 'deepglot_cache_position_copy';
     private const FENCE_COPY = 'deepglot_switch_tokens';
     private const FENCE_KEY = 6;
     /** Far below the limit of the record, which also holds up to 512 KB of groups. */
@@ -58,6 +58,12 @@ final class TranslationBlocks
 
     public static function values(array $record, ?array $keys = null): array
     {
+        if (isset($record['announced'])) {
+            // These were just being replaced. Their new values may already have been seen.
+            $digests = array_flip((array) $record['announced']);
+            unset($record['announced']);
+            return array_diff_key(self::values($record, $keys), $digests);
+        }
         if (($record['blockEpoch'] ?? null) !== self::epoch() || empty($record['blocks'])) return [];
         $settings = get_option(Options::OPTION_KEY, []);
         $identity = Client::configurationIdentityFor(
@@ -69,7 +75,7 @@ final class TranslationBlocks
         if ($values !== null) return $values;
         // A request may have outlived two switches of the same bucket.
         // Discard the whole attempted read and resolve one current snapshot.
-        $fresh = self::stored(self::CURSOR);
+        $fresh = self::committed();
         if (!is_array($fresh) || ($fresh['identity'] ?? '') !== $identity
             || ($fresh['blockEpoch'] ?? null) !== self::epoch()) return [];
         if (!isset($fresh['blocks']['pages'])) return $fresh['blocks'] ?? [];
@@ -162,6 +168,37 @@ final class TranslationBlocks
     }
 
     /**
+     * The position a page is rendered with. If it is lost or damaged, its copy
+     * takes over: it is written before the position and therefore never older
+     * than what a visitor has seen. It also holds all texts of a switch that
+     * was about to become visible, so that neither the selection nor the
+     * edition alone decides. An intact position costs no additional query.
+     */
+    public static function record()
+    {
+        return self::orCopy(get_option(self::CURSOR, []), static fn(string $name) => get_option($name, null));
+    }
+
+    /** The same from the database, independently of what this request has read before. */
+    public static function committed()
+    {
+        return self::orCopy(self::currentRecord(), [self::class, 'stored']);
+    }
+
+    private static function orCopy($record, callable $read)
+    {
+        // Without an owner there was never a group, and nothing but single values.
+        if ((is_array($record) && $record) || $read(Client::BLOCK_OWNER) === null) return $record;
+        $copy = $read(self::COPY);
+        if (!is_array($copy) || !$copy) return $record;
+        // It speaks only for this site and this language generation, like an edition.
+        $generation = self::englishGeneration();
+        if (isset($copy['site']) && $copy['site'] !== TranslationEditions::site()
+            || isset($copy['blockGeneration'], $generation) && $copy['blockGeneration'] !== $generation) return $record;
+        return ['copied' => true] + $copy;
+    }
+
+    /**
      * Switches whose replaced single values may still exist, oldest first:
      * [token, first use, last use, short keys of the switched texts].
      *
@@ -172,7 +209,7 @@ final class TranslationBlocks
      */
     public static function fences(): ?array
     {
-        $record = get_option(self::CURSOR, []);
+        $record = self::record();
         if (is_array($record) && is_array($record['fence'] ?? null)) return $record['fence'];
         // Lost, or rewritten by an older plugin version that does not know it.
         if (get_option(Client::BLOCK_OWNER, null) !== null) {
@@ -302,12 +339,16 @@ final class TranslationBlocks
                 && (int) ($copy['cursor'] ?? 0) > (int) ($known['cursor'] ?? 0)))) $known = $copy;
             // A new installation, or nothing is left.
             if (!$known && $raw === null) return true;
-            // Without a position, pages already show an edition whose switch was
-            // interrupted. The restored one must not take it back.
+            // Without a position, pages may already show an edition whose switch
+            // was interrupted. The restored one must not take it back.
             if (!$cached && !TranslationEditions::settle([])) return false;
             $known = self::withoutAnnounced($known);
             if ($known === null) return false;
-            if ($known) $known = self::markReplay($known + ['cursor' => '0']);
+            if ($known) {
+                $known = self::markReplay($known + ['cursor' => '0']);
+                // Pages use the copy until the position is back, and after another loss.
+                if (!self::saveCopy($known)) return false;
+            }
             if ($raw !== null) {
                 // phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery -- Replace exactly the damaged content.
                 $wpdb->update($wpdb->options, ['option_value' => maybe_serialize($known)],
@@ -476,7 +517,8 @@ final class TranslationBlocks
                 // Not visible: a later loss must not bring this edition up. Until
                 // that is certain, the mark stays and Rocket stores no page.
                 $stored = self::currentRecord();
-                if (is_array($stored) && TranslationEditions::settle($stored)) {
+                // If the position was lost meanwhile, its copy may already be shown.
+                if (is_array($stored) && $stored && TranslationEditions::settle($stored)) {
                     unset($prior['switching']);
                     self::commit($switching, $prior);
                 }
@@ -662,6 +704,7 @@ final class TranslationBlocks
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
         $next['service'] = self::service();
+        $next['site'] = TranslationEditions::site();
         unset($next['resumeGeneration']);
         unset($next['blockReceipt'], $next['switching'], $next['selected']);
         $digests = array_map('strval', array_keys($changes));

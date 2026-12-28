@@ -352,6 +352,10 @@ try {
     checkEdition($read() === [], 'A copied database shows the edition');
     $site = 'https://example.invalid';
     $db["deepglot_edition_$idA"] = substr($db["deepglot_edition_$idA"], 0, -5);
+    // The copy of the position still holds all texts of A (#503).
+    $db["deepglot_edition_$idA"] = str_replace('A paragraph', 'Damaged paragraph', $db["deepglot_edition_$idA"]);
+    checkEdition($read() === $a, 'The copy of the position does not replace a damaged edition');
+    unset($db['deepglot_cache_position_copy']);
     checkEdition($read() === [], 'A damaged copy was shown');
 
     // A failed write leaves one complete version, and the retry completes the switch.
@@ -508,7 +512,7 @@ try {
     // delivers B, but that switch ends before B is visible. Old single values
     // are back, so the page has no gap that would make it read again.
     $db = $state;
-    unset($db[CURSOR], $db['deepglot_switch_tokens']);
+    unset($db[CURSOR], $db['deepglot_switch_tokens'], $db['deepglot_cache_position_copy']);
     elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en'));
     $memory = [];
     $atRead = static function (string $name) use (&$atRead, &$atWrite, &$db, $run, $switch, $b, $idB) {

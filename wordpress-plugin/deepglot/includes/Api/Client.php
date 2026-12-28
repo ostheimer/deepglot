@@ -403,11 +403,11 @@ class Client
     private function renderedVersion(string $identity): array
     {
         if (!function_exists('get_option') || !class_exists(TranslationBlocks::class)) return [];
-        $record = get_option('deepglot_url_cache_invalidation_cursor', []);
+        $record = TranslationBlocks::record();
         $cursor = self::cacheCursorFor($record, $identity);
         // While the feed is replayed, pages show the selected editions and not
         // the position reached so far. An older one would return older texts.
-        if ($cursor === '0' || !empty($record['replay'])) {
+        if ($cursor === '0' || !empty($record['replay']) || isset($record['copied'])) {
             $cursor = (string) max((int) $cursor, TranslationEditions::position());
         }
         return ['X-Deepglot-Cursor' => $cursor];
