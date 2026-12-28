@@ -394,6 +394,19 @@ class Client
             : self::TRANSLATE_TIMEOUT_SECONDS;
     }
 
+    /**
+     * Name the group state this page is rendered with. Until a new edition has
+     * been switched on here, the service then answers an expired single value
+     * with the previous edition, never with a part of the new one.
+     */
+    private function renderedVersion(string $identity): array
+    {
+        if (!function_exists('get_option') || !class_exists(TranslationBlocks::class)) return [];
+        return ['X-Deepglot-Cursor' => self::cacheCursorFor(
+            get_option('deepglot_url_cache_invalidation_cursor', []), $identity
+        )];
+    }
+
     private function dispatchTranslate(array $payload, string $apiKey, string $baseUrl, ?int $timeout = null)
     {
         return $this->request(
@@ -402,7 +415,8 @@ class Client
             $payload,
             $baseUrl,
             $this->resolveTranslateTimeout($timeout),
-            self::configurationIdentity($apiKey, $baseUrl)
+            self::configurationIdentity($apiKey, $baseUrl),
+            $this->renderedVersion(self::configurationIdentity($apiKey, $baseUrl))
         );
     }
 
@@ -449,7 +463,7 @@ class Client
         $headers = [
             'Accept' => 'application/json',
             'Content-Type' => 'application/json',
-        ];
+        ] + $this->renderedVersion($requestIdentity);
 
         $requests = [];
 
@@ -614,7 +628,10 @@ class Client
             $english = in_array('en', $this->options->getTargetLanguages(), true);
             $capability = '&cache_blocks=1&cache_host=' . rawurlencode(get_site_url())
                 . ($english ? '&cache_ack=1' : '&cache_retire=1');
-            if ($english && class_exists(TranslationChain::class)) $capability .= TranslationChain::query($identity, $cacheAfter);
+            if ($english && class_exists(TranslationChain::class)) {
+                $chain = TranslationChain::query($identity, $cacheAfter);
+                $capability .= $chain . ($chain === '' ? '' : '&cache_editions=1');
+            }
             if ($english && $cacheAfter !== '0' && isset($cursorRecord['blockReceipt']) && !TranslationBlocks::retired($cursorRecord)) {
                 $capability .= '&block_receipt=' . rawurlencode((string) $cursorRecord['blockReceipt']);
             }

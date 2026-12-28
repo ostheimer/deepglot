@@ -500,6 +500,7 @@ class SettingsSync
             if ($cursor !== '0' && isset($prior['resumeGeneration'])) {
                 $receipt['resumeGeneration'] = $prior['resumeGeneration'];
             }
+            if (($fence = TranslationBlocks::fences()) !== null) $receipt['fence'] = $fence;
             $digests = array_column($batch['entries'], 'cacheKey');
             $cache = new TranslationCache();
             if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;

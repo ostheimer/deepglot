@@ -8,6 +8,11 @@ namespace WpOrg\Requests {
 
         public static function request_multiple(array $requests): array
         {
+            foreach ($requests as $request) {
+                if (($request['headers']['X-Deepglot-Cursor'] ?? null) !== '0') {
+                    throw new \Error('A parallel request does not name the state of its page.');
+                }
+            }
             return self::$responses;
         }
     }
@@ -99,6 +104,7 @@ namespace {
 
     require_once __DIR__ . '/../includes/Config/Options.php';
     require_once __DIR__ . '/../includes/Api/Client.php';
+    require_once __DIR__ . '/../includes/Support/TranslationBlocks.php';
 
     use Deepglot\Api\Client;
     use Deepglot\Config\Options;

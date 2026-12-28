@@ -13,6 +13,12 @@ use Deepglot\Config\Options;
 final class TranslationBlocks
 {
     private const CURSOR = 'deepglot_url_cache_invalidation_cursor';
+    private const FENCE_COPY = 'deepglot_switch_tokens';
+    private const FENCE_KEY = 6;
+    /** Far below the limit of the record, which also holds up to 512 KB of groups. */
+    private const FENCE_LIMIT = 384 * 1024;
+    /** No request that began before a switch is still running after this time. */
+    private const FENCE_RESERVE = 2 * DAY_IN_SECONDS;
 
     private static function epoch(): int
     {
@@ -138,6 +144,83 @@ final class TranslationBlocks
         return $wpdb->last_error ? false : maybe_unserialize($raw);
     }
 
+    /** The committed selection, not the copy this request may have read before a switch. False when unreadable. */
+    public static function currentRecord()
+    {
+        $record = self::stored(self::CURSOR);
+        return $record === null ? [] : $record;
+    }
+
+    /**
+     * Switches whose replaced single values may still exist, oldest first:
+     * [token, first use, last use, short keys of the switched texts].
+     *
+     * Single values are stored below the token their request started with. A
+     * request that began before a switch may finish, but its value has a name
+     * nobody reads anymore. Kept beside the groups, so this survives an
+     * unreadable group page. Null if this installation has not switched yet.
+     */
+    public static function fences(): ?array
+    {
+        $record = get_option(self::CURSOR, []);
+        if (is_array($record) && is_array($record['fence'] ?? null)) return $record['fence'];
+        // Lost, or rewritten by an older plugin version that does not know it.
+        if (get_option(Client::BLOCK_OWNER, null) !== null) {
+            $copy = get_option(self::FENCE_COPY, null);
+            return is_array($copy) ? $copy : null;
+        }
+        return null;
+    }
+
+    /** Token of the last switch of this text. Empty if none can matter anymore. */
+    public static function fenceToken(array $fence, string $digest, string $targetLang): string
+    {
+        // Every text of a page asks for the same list. Index it once.
+        static $source = [];
+        static $tokens = [];
+        if ($fence !== $source) {
+            $tokens = [];
+            for ($i = count($fence) - 1; $i >= 0; $i--) {
+                [$token, , , $keys] = $fence[$i];
+                $tokens += array_fill_keys($keys === '*' ? ['*'] : str_split($keys, self::FENCE_KEY), $token);
+            }
+        }
+        $source = $fence;
+        return $tokens[self::fenceKey($digest)] ?? ($targetLang === 'en' ? $tokens['*'] ?? '' : '');
+    }
+
+    private static function fenceKey(string $digest): string
+    {
+        // 36 bits. A collision only causes one additional miss.
+        return substr(base64_encode((string) hex2bin(substr($digest, 0, 10))), 0, self::FENCE_KEY);
+    }
+
+    /**
+     * Add one switch. The list has a fixed upper bound and can never stop later
+     * corrections: a switch is forgotten once every value written before it has
+     * expired. If there are too many within that time, the older ones are
+     * replaced by one token for all English single values. These are then
+     * requested once more, which is slower but never shows an old text.
+     */
+    private static function fence(array $fence, array $digests): array
+    {
+        $now = time();
+        $fence = array_values(array_filter($fence, static fn($entry) => $entry[2] > $now - TranslationCache::TTL - self::FENCE_RESERVE));
+        $keys = array_values(array_unique(array_map([self::class, 'fenceKey'], $digests)));
+        if (!$keys) return $fence;
+        // Switches of different texts share a token for up to one day. A text
+        // that is switched again always needs a new one.
+        $last = $fence ? $fence[count($fence) - 1] : null;
+        if ($last && $last[3] !== '*' && $last[1] > $now - DAY_IN_SECONDS && $last[1] <= $now
+            && !array_intersect_key(array_flip($keys), array_flip(str_split($last[3], self::FENCE_KEY)))) {
+            $fence[count($fence) - 1] = [$last[0], $last[1], $now, $last[3] . implode('', $keys)];
+        } else {
+            $fence[] = [bin2hex(random_bytes(4)), $now, $now, implode('', $keys)];
+        }
+        if (strlen(serialize($fence)) > self::FENCE_LIMIT) $fence = [[bin2hex(random_bytes(4)), $now, $now, '*']];
+        return $fence;
+    }
+
     public static function currentProbe()
     {
         return self::stored(TranslationChain::PROBE);
@@ -187,11 +270,27 @@ final class TranslationBlocks
         }, PHP_INT_MAX);
     }
 
-    /** Do not acknowledge a purge that an older Rocket writer could undo. */
-    public static function publish(array $prior, array $visible, array $finished, Options $options, array $paths): bool
-    {
+    /**
+     * Do not acknowledge a purge that an older Rocket writer could undo.
+     * Once the group is visible, its superseded single values are only a
+     * hazard: a lost or damaged group must become a miss, never an old text.
+     */
+    public static function publish(
+        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = []
+    ): bool {
+        $known = self::fences();
+        // Groups stored by an older plugin version have no token yet, even if a list exists.
+        // A retry of the same values keeps its token, or it would fill the list.
+        $before = self::values($prior);
+        $changed = array_filter($superseded, static fn($digest) => ($before[$digest] ?? null) !== $finished['blocks'][$digest]);
+        $fence = self::fence($known ?? [], !isset($prior['fence'])
+            ? array_map('strval', array_keys($finished['blocks'] + array_flip($superseded))) : $changed);
+        $visible['fence'] = $finished['fence'] = $fence;
         if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
-        if ($paths && !(new TranslationPageCache($options))->purge($paths)) return false;
+        update_option(self::FENCE_COPY, $fence, false);
+        if (self::stored(self::FENCE_COPY) !== $fence) return false;
+        if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
+        if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
     }
 
@@ -266,6 +365,7 @@ final class TranslationBlocks
             unset($next['blockReceipt']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
+            if (($fence = self::fences()) !== null) $next['fence'] = $fence;
             return self::commit($prior, $next);
         }
         if (count($batch['entries']) !== 1) return false;
@@ -315,6 +415,6 @@ final class TranslationBlocks
         $finished = $next;
         $finished['cursor'] = $id;
         $finished['blockReceipt'] = $block['receipt'];
-        return self::publish($prior, $next, $finished, $options, ['en' => [$path]]);
+        return self::publish($prior, $next, $finished, $options, ['en' => [$path]], array_map('strval', array_keys($changes)));
     }
 }
