@@ -439,6 +439,7 @@ class SettingsSync
         }
         if (($batch['entries'] || isset($batch['skippedTo']))
             && !TranslationBlocks::withWriter(fn() => $this->applyLockedPage($batch, $identity, $cursor))) return false;
+        if (!$batch['entries'] && !isset($batch['skippedTo'])) TranslationBlocks::endInterruptedSwitch();
         if (is_array($runtimeConfig['chainProbe'] ?? null) && empty($batch['blocked'])) {
             TranslationChain::arm($runtimeConfig['chainProbe'], $identity);
         }

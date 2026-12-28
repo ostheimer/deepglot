@@ -48,7 +48,7 @@ final class TranslationBlocks
             // Language absence can also mean a pause. Only the exact same
             // generation may replay its groups on reactivation.
             if (isset($record['blockGeneration'])) $next['resumeGeneration'] = $record['blockGeneration'];
-            unset($next['blockReceipt'], $next['blockEpoch'], $next['blockGeneration']);
+            unset($next['blockReceipt'], $next['blockEpoch'], $next['blockGeneration'], $next['switching']);
             $next['blocks'] = [];
             return self::commit($record, $next);
         });
@@ -261,7 +261,8 @@ final class TranslationBlocks
             if (!$allow || $reader) return $allow;
             $handle = fopen(__FILE__, 'rb');
             if (!$handle || !flock($handle, LOCK_SH | LOCK_NB)) return false;
-            if (!self::matchesStorage($record)) {
+            // While a page is being switched, its old HTML must not be stored again.
+            if (isset($record['switching']) || !self::matchesStorage($record)) {
                 fclose($handle);
                 return false;
             }
@@ -286,12 +287,51 @@ final class TranslationBlocks
         $fence = self::fence($known ?? [], !isset($prior['fence'])
             ? array_map('strval', array_keys($finished['blocks'] + array_flip($superseded))) : $changed);
         $visible['fence'] = $finished['fence'] = $fence;
-        if (!self::pack($prior, $visible, $finished) || !self::commit($prior, $visible)) return false;
+        if (!self::pack($prior, $visible, $finished)) return false;
+        if (!$superseded) {
+            if (!self::commit($prior, $visible)) return false;
+        } else {
+            // Rocket serves a stored page before WordPress starts. Remove the old
+            // copies while every request still renders the old group. A failure
+            // or an interruption up to here leaves one version everywhere.
+            $switching = ['switching' => true] + $prior;
+            if (!self::commit($prior, $switching)) return false;
+            if (($paths && !(new TranslationPageCache($options))->purge($paths, true))
+                || !self::commit($switching, $visible)) {
+                unset($prior['switching']);
+                self::commit($switching, $prior);
+                return false;
+            }
+        }
+        // Only now: an owner without any group means that an older plugin version
+        // dropped it, and the whole feed would be replayed after a failed switch.
+        // An interruption right here is repaired by the retry of this page.
+        $owner = $finished['identity'];
+        if (get_option(Client::BLOCK_OWNER, null) !== $owner) {
+            update_option(Client::BLOCK_OWNER, $owner, false);
+            if (get_option(Client::BLOCK_OWNER, null) !== $owner) return false;
+        }
         update_option(self::FENCE_COPY, $fence, false);
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
+    }
+
+    /**
+     * The service no longer offers the page of an interrupted switch, for
+     * example after a new key. Every request still shows the old version, so
+     * Rocket may store pages again. A running switch holds the writer lock.
+     */
+    public static function endInterruptedSwitch(): void
+    {
+        $record = get_option(self::CURSOR, []);
+        if (!is_array($record) || !isset($record['switching'])) return;
+        self::withWriter(static function () use ($record): bool {
+            $next = $record;
+            unset($next['switching']);
+            return self::commit($record, $next);
+        });
     }
 
     /** Reject a late writer even if the refresh lease expired during the request. */
@@ -362,7 +402,7 @@ final class TranslationBlocks
             }
             if ($batch['entries'] !== [] || !is_bool($batch['hasMore'] ?? null)
                 || (!$batch['hasMore'] && ($batch['retired'] ?? null) !== true && !$pause)) return false;
-            unset($next['blockReceipt']);
+            unset($next['blockReceipt'], $next['switching']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
             if (($fence = self::fences()) !== null) $next['fence'] = $fence;
@@ -403,15 +443,11 @@ final class TranslationBlocks
         if (!empty($next['blocks']) && !$existing) return false;
         // Keep the old cursor until the exact page has been invalidated. An
         // interruption between the two commits replays the full page safely.
-        if (get_option(Client::BLOCK_OWNER, null) !== $identity) {
-            update_option(Client::BLOCK_OWNER, $identity, false);
-            if (get_option(Client::BLOCK_OWNER, null) !== $identity) return false;
-        }
         $next['blocks'] = $changes + $existing;
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
         unset($next['resumeGeneration']);
-        unset($next['blockReceipt']);
+        unset($next['blockReceipt'], $next['switching']);
         $finished = $next;
         $finished['cursor'] = $id;
         $finished['blockReceipt'] = $block['receipt'];
