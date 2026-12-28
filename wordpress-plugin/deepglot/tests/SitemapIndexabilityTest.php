@@ -34,12 +34,20 @@ namespace {
     $map = makeSitemap();
     $GLOBALS['_deepglot_sitemap_injected_entries'] = [['loc' => 'https://example.com/added/']];
     $all = $map->collectSourceEntries();
+    $groups = ['noindex-post' => true, 'noindex-page' => true, 'noindex-tax-category' => true,
+        'noindex_post_types' => ['post', 'page'], 'noindex_taxonomies' => ['category']];
     sitemapAssert($map->collectSitemapEntries() === $all, 'Inactive plugins have no effect');
     define('WPSEO_VERSION', 'test');
     $groups = ['noindex-post' => true, 'noindex-page' => true, 'noindex-tax-category' => true];
     $visible = fn() => array_column($map->collectSitemapEntries(), 'loc');
     $remaining = ['https://example.com/', 'https://example.com/added/'];
-    sitemapAssert($visible() === $remaining, 'Yoast excludes post types and taxonomy before the filter');
+    $entries = $map->collectSitemapEntries();
+    sitemapAssert(array_column($entries, 'loc') === $remaining, 'Yoast excludes post types and taxonomy before the filter');
+    $xml = $map->buildXml($entries);
+    sitemapAssert(!str_contains($xml, '/news/') && !str_contains($xml, '/category/tipps/'),
+        'No language variant or alternate leaks into XML');
+    sitemapAssert(str_contains($xml, '/en/added/') && str_contains($xml, '/fr/added/'),
+        'Filter additions still expand into all target languages');
     sitemapAssert($batches['post'] === [[11,12,13], [11,12,13]], 'Batch metadata per type');
     $batches = [];
     (new \Deepglot\Frontend\SitemapIndexability())->primePosts(range(1, 1200));
