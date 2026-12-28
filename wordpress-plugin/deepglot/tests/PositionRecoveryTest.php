@@ -66,6 +66,7 @@ function update_option($key, $value, $autoload = null)
     $old = get_option($key, null);
     if ($old === $value || ($old !== null && !isset($GLOBALS['db'][$key]))) return false;
     if ($callback = $GLOBALS['atWrite']) $callback($key);
+    if ($GLOBALS['failing'] === $key) return false;
     $GLOBALS['db'][$key] = $GLOBALS['memory'][$key] = maybe_serialize($value);
     return true;
 }
@@ -400,6 +401,36 @@ for ($stop = 1; ; $stop++) {
     for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
     checkRecovery($read() === $expect(['Einzeln' => 6] + $start), "$label: not recovered");
     if (!$ended) break;
+}
+
+// The database refuses any single write of an event, then the row is lost.
+foreach ($next as $kind => [$event, $changes]) {
+    for ($refused = 1; ; $refused++) {
+        $db = strpos($kind, 'large') ? $beginLarge : $begin;
+        $memory = $latest = [];
+        $feed = $history;
+        elsewhere(static fn() => TranslationEditions::accept($offer(hash('sha256', 'B'), 6)));
+        $feed[6] = $event;
+        $writes = 0;
+        $which = '';
+        $atWrite = static function (string $name) use (&$writes, &$failing, &$which, $refused) {
+            $failing = null;
+            if ($name !== 'deepglot_runtime_refresh_lock' && ++$writes === $refused) $failing = $which = $name;
+        };
+        $drain();
+        $atWrite = $failing = null;
+        $label = "$kind, write $refused refused ($which), row lost";
+        $look($label);
+        unset($db[CURSOR]);
+        $look("$label, damaged");
+        $down = true;
+        $watch("$label, repaired", $drain);
+        $down = false;
+        for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
+        checkRecovery($read() === $expect($changes + $start), "$label: not recovered " . json_encode($read()));
+        if (!$which) break;
+    }
+    checkRecovery($refused > 3, 'Fixture refused nothing');
 }
 
 // The replaced protected value cannot be removed: no repair yet, instead of showing it again.

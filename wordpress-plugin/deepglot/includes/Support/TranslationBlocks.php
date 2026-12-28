@@ -537,6 +537,8 @@ final class TranslationBlocks
         if (isset($wpdb->options) && method_exists($wpdb, 'update')) {
             // First the copy: if the position is lost at any time after this
             // write, the copy is never older than what a visitor has seen.
+            $before = self::stored(self::COPY);
+            $announced = is_array($before) && isset($before['announced']) ? ['announced' => $before['announced']] : [];
             if (!self::saveCopy($next)) return false;
             if (!$prior && get_option(self::CURSOR, false) === false) {
                 if (!add_option(self::CURSOR, $next, '', false)) return false;
@@ -549,8 +551,11 @@ final class TranslationBlocks
                 );
                 wp_cache_delete(self::CURSOR, 'options');
                 if ((int) $changed !== 1) {
-                    // Another state is stored. The copy must not get ahead of it.
-                    if (is_array($current = self::currentRecord()) && $current) self::saveCopy($current);
+                    // The copy must not get ahead of the stored state. If that is
+                    // still the prior one, edits announced for it stay known.
+                    if (is_array($current = self::currentRecord()) && $current) {
+                        self::saveCopy(($current === $prior ? $announced : []) + $current);
+                    }
                     return false;
                 }
             }
