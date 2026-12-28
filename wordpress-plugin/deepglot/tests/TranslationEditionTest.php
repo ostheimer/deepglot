@@ -28,6 +28,8 @@ final class EditionDb
     public function update($table, $data, $where)
     {
         if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value']) return 0;
+        if ($GLOBALS['failVisible'] && strpos($data['option_value'], '"selected"') !== false) return 0;
+        if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
         $GLOBALS['db'][$where['option_name']] = $data['option_value'];
         return 1;
     }
@@ -35,8 +37,8 @@ final class EditionDb
 $wpdb = new EditionDb();
 $db = $memory = $filters = $requests = [];
 $site = 'https://example.invalid';
-$atRead = $failOption = $service = null;
-$cron = false;
+$atRead = $atWrite = $failOption = $service = null;
+$cron = $failVisible = false;
 
 /** Like WordPress: a cron job on the command line does not see that the site uses https. */
 function get_site_url() { return $GLOBALS['cron'] ? str_replace('https://', 'http://', $GLOBALS['site']) : $GLOBALS['site']; }
@@ -58,6 +60,7 @@ function update_option($key, $value, $autoload = null)
     // as long as an object cache still knows it.
     $old = get_option($key, null);
     if ($old === $value || ($old !== null && !isset($GLOBALS['db'][$key]))) return false;
+    if ($callback = $GLOBALS['atWrite']) $callback($key);
     $GLOBALS['db'][$key] = $GLOBALS['memory'][$key] = maybe_serialize($value);
     return true;
 }
@@ -68,6 +71,7 @@ function add_option($key, $value, $deprecated = '', $autoload = null)
 function delete_option($key)
 {
     if (!isset($GLOBALS['db'][$key])) return false;
+    if ($callback = $GLOBALS['atWrite']) $callback($key);
     unset($GLOBALS['db'][$key], $GLOBALS['memory'][$key]);
     return true;
 }
@@ -247,6 +251,17 @@ try {
     checkEdition($reads['complete'][0] === $reads['complete'][1], 'A complete page reads more than before');
     checkEdition($reads['new text'][1] - $reads['new text'][0] <= 2, 'A page with new texts reads too much');
 
+    // The same for a page of single values, without and with groups of other pages.
+    foreach ([41, 40] as $groups => $limit) {
+        $reset($old);
+        if ($groups) $foreign();
+        elsewhere(static function () use ($wpdb, $source, $limit) {
+            $wpdb->reads = 0;
+            checkEdition(count((new TranslationCache())->getMany($source, 'de', 'en')) === 36, 'Page incomplete');
+            checkEdition($wpdb->reads <= $limit, "A complete page reads {$wpdb->reads} times");
+        });
+    }
+
     // Each stored copy has its own receipt. Nothing is visible before the event.
     $reset($old);
     checkEdition($receipts() === '', 'Receipt without a copy');
@@ -339,14 +354,189 @@ try {
     $db["deepglot_edition_$idA"] = substr($db["deepglot_edition_$idA"], 0, -5);
     checkEdition($read() === [], 'A damaged copy was shown');
 
-    // An interruption after the values are visible is completed by the retry.
+    // A failed write leaves one complete version, and the retry completes the switch.
+    // Without the durable selection nothing becomes visible.
     foreach ([ACTIVE, 'deepglot_switch_tokens', Client::BLOCK_OWNER] as $failOption) {
         $reset($old);
         $accept($offer($idA, $a));
-        checkEdition(!$run($switch(2, $a, $idA), '0') && $read() === $a, "$failOption: interrupted switch is not complete");
+        checkEdition(!$run($switch(2, $a, $idA), '0')
+            && $read() === ($failOption === 'deepglot_switch_tokens' ? $a : $old), "$failOption: interrupted switch is not complete");
         $failOption = null;
         checkEdition($run($switch(2, $a, $idA), '0') && $read() === $a && isset($db[ACTIVE]), 'Retry failed');
     }
+
+    // The process ends before each single write of a switch, and storage is
+    // damaged afterwards. An edition that was visible once stays visible, a
+    // selection that never was does not replace an intact older state.
+    $crashes = 0;
+    $big = static function () use ($identity): void {
+        $blocks = $pages = [];
+        for ($i = 0; $i < 605; $i++) $blocks[sha1("other group $i")] = base64_encode(str_repeat("Other $i. ", 90));
+        foreach ($blocks as $digest => $value) $pages[$digest[0]][$digest] = $value;
+        foreach ($pages as $prefix => $items) {
+            $json = json_encode($items, JSON_UNESCAPED_SLASHES);
+            update_option("deepglot_group_{$prefix}_0_0", $json);
+            $pages[$prefix] = ['slot' => 0, 'count' => 1, 'hash' => hash('sha256', $json)];
+        }
+        update_option(CURSOR, ['identity' => $identity, 'cursor' => '1', 'blocks' => ['pages' => $pages], 'blockEpoch' => 0,
+            'blockGeneration' => 'generation-1', 'blockReceipt' => hash('sha256', 'other'), 'fence' => []]);
+        update_option(Client::BLOCK_OWNER, $identity);
+    };
+    $damages = [
+        'position lost' => static function () use (&$db) { unset($db[CURSOR]); },
+        'position unreadable' => static function () use (&$db) { $db[CURSOR] = 'unreadable'; },
+        'group page damaged' => static function () use (&$db, $key, $source) {
+            $pages = unserialize($db[CURSOR] ?? 'a:0:{}')['blocks']['pages'] ?? [];
+            $prefix = $key($source[0])[0];
+            if (isset($pages[$prefix])) $db["deepglot_group_{$prefix}_{$pages[$prefix]['slot']}_0"] = 'damaged';
+        },
+    ];
+    foreach (['none' => null, 'some' => $foreign, 'large' => $big] as $others => $prepare) {
+        foreach (['single values', 'group', 'edition'] as $start) {
+            $reset($old);
+            if ($prepare) $prepare();
+            $cursor = $prepare ? 1 : 0;
+            [$from, $to, $id] = $start === 'edition' ? [$a, $b, $idB] : [$old, $a, $idA];
+            if ($start === 'edition') $accept($offer($idA, $a, [$idA, $idB]));
+            $accept($offer($id, $to, [$idA, $idB]));
+            if ($start !== 'single values') {
+                checkEdition($run($switch(++$cursor, $from, $start === 'edition' ? $idA : null), (string) $cursor - 1), 'Start failed');
+            }
+            $event = $switch($cursor + 1, $to, $id);
+            $begin = $db;
+            $seen = [];
+            for ($stop = 1; ; $stop++) {
+                $db = $begin;
+                file_put_contents($file, 'old page');
+                touch($file, time() - 60);
+                $writes = 0;
+                $ended = null;
+                $atWrite = static function (string $name) use (&$writes, &$ended, $stop) {
+                    if (++$writes === $stop) throw new DomainException($ended = $name);
+                };
+                try { $done = $run($event, (string) $cursor); } catch (DomainException $error) {} finally { $atWrite = null; }
+                $label = "$others other groups, $start, " . ($ended ? "ended before write $stop ($ended)" : 'finished');
+                $kept = $db;
+                $shown = $read();
+                checkEdition($shown === $from || $shown === $to, "$label: page is not complete");
+                $visible = $shown === $to;
+                $seen[] = $visible;
+                checkEdition(!$visible || !is_file($file), "$label: old page copy beside the new text");
+                foreach ($damages as $damage => $break) {
+                    $db = $kept;
+                    $break();
+                    $after = $read();
+                    $crashes++;
+                    if ($visible) checkEdition($after === $to, "$label, $damage: the visible edition is gone");
+                    // Never seen: the earlier version, what is left of it, or the new one, but no mixture.
+                    else checkEdition($after === $to ? !is_file($file) : array_diff($after, $from) === [], "$label, $damage: mixed page");
+                    if ($start === 'edition') checkEdition(count($after) === 36, "$label, $damage: incomplete page");
+                }
+                $db = $kept;
+                if (!$ended) break;
+                checkEdition(!$visible || !isset(unserialize($db[CURSOR] ?? 'a:0:{}')['switching']), "$label: visible too early");
+                if (!$visible) {
+                    // Neither a missing copy nor a new key may bring it up.
+                    unset($db["deepglot_edition_$id"]);
+                    checkEdition($read() === $from, "$label: an intact page depends on the new copy");
+                    $db = $kept;
+                    elsewhere(static fn() => update_option(Options::OPTION_KEY, ['api_key' => 'renewed'] + $settings));
+                    checkEdition(!array_intersect($read(), $to), "$label: a new key selects the edition");
+                    $db = $kept;
+                    // The service withdraws the event: the edition must not appear later on its own.
+                    elsewhere(static fn() => $apply->invoke($sync, ['cacheInvalidations' => ['entries' => []]], $identity, (string) $cursor));
+                    checkEdition($read() === $from, "$label: withdrawn switch changed the page");
+                    unset($db[CURSOR]);
+                    checkEdition(!array_intersect($read(), $to), "$label: withdrawn edition appears after a loss");
+                    $db = $kept;
+                }
+                checkEdition($run($event, (string) $cursor) && $read() === $to && !is_file($file), "$label: retry failed");
+                checkEdition(strpos($db[ACTIVE], '"before"') === false && !isset(unserialize($db[CURSOR])['selected']), "$label: switch not settled");
+            }
+            checkEdition($done && $visible && in_array(false, $seen, true), "$others other groups, $start: switch failed");
+            $sorted = $seen;
+            sort($sorted);
+            checkEdition($sorted === $seen, "$others other groups, $start: visible edition disappeared again");
+        }
+    }
+    checkEdition($requests === [], 'An interrupted switch used the service');
+
+    // Another event arrives instead of the interrupted one: the selection is dropped.
+    $reset($old);
+    $foreign();
+    $accept($offer($idA, $a));
+    $atWrite = static function (string $name) use (&$atWrite) {
+        // The process ends between the durable selection and the visible commit.
+        if ($name !== CURSOR || !isset($GLOBALS['db'][ACTIVE])) return;
+        $atWrite = null;
+        throw new DomainException('ended');
+    };
+    try { $run($switch(2, $a, $idA), '1'); } catch (DomainException $error) {}
+    $atWrite = null;
+    checkEdition(isset($db[ACTIVE]) && $read() === $old, 'Undecided selection is visible');
+    checkEdition($run($edit(2, sha1('unrelated'), null), '1') && $read() === $old, 'Another event failed');
+    unset($db[CURSOR]);
+    checkEdition(!array_intersect($read(), $a), 'Another event activated the undecided selection');
+
+    // The commit that would make the edition visible fails, also on the first
+    // event of a site and if the process ends before the selection is dropped.
+    foreach ([false, true] as $groups) {
+        foreach ([false, true] as $ends) {
+            $reset($old);
+            if ($groups) $foreign();
+            $accept($offer($idA, $a));
+            $failVisible = true;
+            $selected = 0;
+            if ($ends) $atWrite = static function (string $name) use (&$selected) {
+                if ($name === ACTIVE && ++$selected === 2) throw new DomainException('ended');
+            };
+            try { checkEdition(!$run($switch(2, $a, $idA), $groups ? '1' : '0'), 'Failed commit reported as done'); }
+            catch (DomainException $error) {}
+            $atWrite = null;
+            $failVisible = false;
+            checkEdition($read() === $old, 'Failed commit changed the page');
+            if ($ends) {
+                checkEdition($selected === 2 && isset(unserialize($db[CURSOR])['switching']), 'Rocket may store pages before the selection is dropped');
+                elsewhere(static fn() => $apply->invoke($sync, ['cacheInvalidations' => ['entries' => []]], $identity, $groups ? '1' : '0'));
+            }
+            unset($db[CURSOR]);
+            checkEdition(!array_intersect($read(), $a), 'An edition that was never visible appears after a loss');
+        }
+    }
+
+    // The position is lost. While a request renders A from its copy, the feed
+    // delivers B, but that switch ends before B is visible. Old single values
+    // are back, so the page has no gap that would make it read again.
+    $db = $state;
+    unset($db[CURSOR], $db['deepglot_switch_tokens']);
+    elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en'));
+    $memory = [];
+    $atRead = static function (string $name) use (&$atRead, &$atWrite, &$db, $run, $switch, $b, $idB) {
+        if (strpos($name, 'dgv1_') !== 0) return;
+        $atRead = null;
+        $atWrite = static function (string $name) use (&$db) {
+            if ($name === CURSOR && strpos($db[ACTIVE], '"before"') !== false) throw new DomainException('ended');
+        };
+        try { $run($switch(3, $b, $idB), '0'); } catch (DomainException $error) {}
+        $atWrite = null;
+    };
+    $page = $ordered((new TranslationCache())->getMany($source, 'de', 'en'));
+    checkEdition(strpos($db[ACTIVE], '"before"') !== false && $page === $a, 'A running request shows B too early');
+
+    // B is interrupted right before it becomes visible, and the service
+    // withdraws both. The copy of the visible A must stay.
+    $db = $state;
+    $atWrite = static function (string $name) use (&$db) {
+        if ($name === CURSOR && strpos($db[ACTIVE], '"before"') !== false) throw new DomainException('ended');
+    };
+    try { $run($switch(3, $b, $idB), '2'); } catch (DomainException $error) {}
+    $atWrite = null;
+    checkEdition(strpos($db[ACTIVE], '"before"') !== false, 'Fixture was not interrupted');
+    $accept(['open' => []]);
+    $record = unserialize($db[CURSOR]);
+    unset($record['blocks'][$key($source[4])]);
+    $db[CURSOR] = serialize($record);
+    checkEdition($read() === $a, 'The copy of the visible edition was removed');
 
     // Later manual corrections survive the loss, and so does a withdrawn text.
     $db = $state;
@@ -516,5 +706,5 @@ try {
         for ($dir = dirname($path); strpos($dir, WP_ROCKET_CACHE_PATH) === 0 && @rmdir($dir); $dir = dirname($dir)) {}
     }
 }
-echo "TranslationEditionTest: OK ($matrix matrix checks; " . 'reads per page before/after: complete ' . implode('/', $reads['complete'])
+echo "TranslationEditionTest: OK ($matrix matrix checks, $crashes losses after an interruption; " . 'reads per page before/after: complete ' . implode('/', $reads['complete'])
     . ', one new text ' . implode('/', $reads['new text']) . ")\n";

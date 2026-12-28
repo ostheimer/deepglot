@@ -48,7 +48,7 @@ final class TranslationBlocks
             // Language absence can also mean a pause. Only the exact same
             // generation may replay its groups on reactivation.
             if (isset($record['blockGeneration'])) $next['resumeGeneration'] = $record['blockGeneration'];
-            unset($next['blockReceipt'], $next['blockEpoch'], $next['blockGeneration'], $next['switching']);
+            unset($next['blockReceipt'], $next['blockEpoch'], $next['blockGeneration'], $next['switching'], $next['selected']);
             $next['blocks'] = [];
             return self::commit($record, $next);
         });
@@ -239,7 +239,8 @@ final class TranslationBlocks
         try {
             if (!flock($writer, LOCK_EX | LOCK_NB)) return false;
             $prior = get_option(self::CURSOR, []);
-            return is_array($prior) && self::matchesStorage($prior) && $apply();
+            return is_array($prior) && self::matchesStorage($prior)
+                && TranslationEditions::settle($prior) && $apply();
         } finally {
             fclose($writer);
         }
@@ -296,10 +297,20 @@ final class TranslationBlocks
             // or an interruption up to here leaves one version everywhere.
             $switching = ['switching' => true] + $prior;
             if (!self::commit($prior, $switching)) return false;
+            // The durable selection comes last before the commit that names its
+            // event. From the first visible text on, a lost position or a
+            // damaged group page can therefore only lead to the same edition.
+            if ($select) $visible['selected'] = (int) $finished['cursor'];
             if (($paths && !(new TranslationPageCache($options))->purge($paths, true))
+                || ($select && !(self::announceOwner() && $select($prior)))
                 || !self::commit($switching, $visible)) {
-                unset($prior['switching']);
-                self::commit($switching, $prior);
+                // Not visible: a later loss must not bring this edition up. Until
+                // that is certain, the mark stays and Rocket stores no page.
+                $stored = self::currentRecord();
+                if (is_array($stored) && TranslationEditions::settle($stored)) {
+                    unset($prior['switching']);
+                    self::commit($switching, $prior);
+                }
                 return false;
             }
         }
@@ -314,10 +325,22 @@ final class TranslationBlocks
         TranslationCache::forget(self::FENCE_COPY);
         update_option(self::FENCE_COPY, $fence, false);
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
-        if ($select && !$select()) return false;
+        if ($select && !TranslationEditions::settle($visible)) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
+    }
+
+    /**
+     * If the position is lost right after the first switch, readers must know
+     * that there may be a selection. This is not yet the owner of any group,
+     * so a failed switch does not replay the feed.
+     */
+    private static function announceOwner(): bool
+    {
+        if (get_option(Client::BLOCK_OWNER, null) !== null) return true;
+        update_option(Client::BLOCK_OWNER, 'switching', false);
+        return self::stored(Client::BLOCK_OWNER) !== null;
     }
 
     /**
@@ -404,7 +427,7 @@ final class TranslationBlocks
             }
             if ($batch['entries'] !== [] || !is_bool($batch['hasMore'] ?? null)
                 || (!$batch['hasMore'] && ($batch['retired'] ?? null) !== true && !$pause)) return false;
-            unset($next['blockReceipt'], $next['switching']);
+            unset($next['blockReceipt'], $next['switching'], $next['selected']);
             if (get_option(Client::BLOCK_OWNER, null) === $identity) $next['blocks'] ??= [];
             $next['cursor'] = $id;
             $next = self::markReplay($next);
@@ -458,7 +481,7 @@ final class TranslationBlocks
         $next['blockEpoch'] = self::epoch();
         $next['blockGeneration'] = self::englishGeneration();
         unset($next['resumeGeneration']);
-        unset($next['blockReceipt'], $next['switching']);
+        unset($next['blockReceipt'], $next['switching'], $next['selected']);
         $digests = array_map('strval', array_keys($changes));
         if ($edition === null && !TranslationEditions::edit(
             array_map(static fn($value) => [(int) $id, $value], $changes)
@@ -468,7 +491,7 @@ final class TranslationBlocks
         $next['cursor'] = $cursor;
         $finished['blockReceipt'] = $block['receipt'];
         return self::publish($prior, $next, $finished, $options, ['en' => array_values(array_unique($paths))], $digests,
-            $edition === null ? null : static fn() => TranslationEditions::select($edition, $path, (int) $id, $digests));
+            $edition === null ? null : static fn(array $record) => TranslationEditions::select($edition, $path, (int) $id, $digests, $record));
     }
 
     /** Until a replay has caught up, readers use the copies of the selected editions. */
