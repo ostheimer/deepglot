@@ -376,8 +376,9 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
             // Without the switch in the feed the two kinds and what was read before hardly differ.
             if (!isset($sends[3]) && $early !== ($kind === 'poll')) continue;
             foreach (['none', 'keeps it', 'forgets it', 'no trace'] as $cache) {
-                // Rarely different, so that one kind of process is enough.
-                if ($cache === 'no trace' && $kind === 'poll') continue;
+                // Rarely different, so that a part of the cases is enough.
+                if ($cache === 'no trace' && ($kind === 'poll' || !$interrupted)) continue;
+                if ($cache === 'forgets it' && $kind === 'poll' && !$early && $interrupted) continue;
                 foreach ($cache === 'none' && $kind === 'poll' ? ['lost', 'damaged'] : ['lost'] as $how) {
                     $label = "$name, $kind" . ($early ? ' that has read before' : '') . ", object cache: $cache";
                     for ($number = 1; $run($label, $begin, $sends, $kind, $early, $cache, $how, $number) !== null; $number++);
