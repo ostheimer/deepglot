@@ -100,7 +100,8 @@ class TranslationCache
         wp_cache_delete($name, 'options');
         // The first group of a site creates the option while this request
         // still remembers that it does not exist.
-        $absent = function_exists('wp_cache_get') ? wp_cache_get('notoptions', 'options') : null;
+        // Another request may have added it to a shared list since this one has read that.
+        $absent = function_exists('wp_cache_get') ? wp_cache_get('notoptions', 'options', true) : null;
         if (is_array($absent) && isset($absent[$name])) {
             unset($absent[$name]);
             wp_cache_set('notoptions', $absent, 'options');

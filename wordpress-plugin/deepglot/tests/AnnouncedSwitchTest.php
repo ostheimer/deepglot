@@ -19,20 +19,12 @@ const UUID = '00000000-0000-4000-8000-000000000001';
 
 final class LossDb
 {
+    use DeepglotInsertStatements;
     public $options = 'test_options';
     public $last_error = '';
-    public function prepare($sql, ...$values) { return count($values) > 1 ? $values : $values[0]; }
     /** Like WordPress: an empty value looks like a missing row. */
     public function get_var($key) { if ($callback = $GLOBALS['atRead']) $callback($key); return ($GLOBALS['db'][$key] ?? '') === '' ? null : $GLOBALS['db'][$key]; }
     public function get_row($key) { return isset($GLOBALS['db'][$key]) ? (object) ['option_value' => $GLOBALS['db'][$key]] : null; }
-    /** Only INSERT IGNORE. */
-    public function query($values)
-    {
-        if ($callback = $GLOBALS['atWrite']) $callback($values[0]);
-        if (isset($GLOBALS['db'][$values[0]]) || $GLOBALS['failing'] === $values[0]) return 0;
-        $GLOBALS['db'][$values[0]] = $values[1];
-        return 1;
-    }
     public function update($table, $data, $where)
     {
         if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
@@ -504,8 +496,8 @@ checkLoss($read() === $a, 'Group part lost: A is gone');
 elsewhere(static fn() => (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en'));
 checkLoss($read() === $a, 'Group part lost: late answers replaced A');
 
-// A shared object cache still knows the position: visitors see the old version,
-// so the new one does not count as seen and is not brought up by any loss.
+// A shared object cache still knows the position: no loss changes the page. The
+// cache may forget at any time, so the repair may finish the switch, completely.
 foreach (['single values', 'group', 'edition'] as $start) {
     foreach ($second as $what => $name) {
         for ($stop = 1, $at = ''; $at !== null; $stop++) {
@@ -523,7 +515,7 @@ foreach (['single values', 'group', 'edition'] as $start) {
             checkLoss($look("$label, lost") === $before, "$label: the page changed");
             $down = true;
             $refresh();
-            checkLoss($look("$label, repaired") === $before, "$label: the repair changed the page");
+            checkLoss(in_array($look("$label, repaired"), [$before, $to], true), "$label: the repair did not leave a complete page");
             $down = false;
             for ($i = 0; $i < 2; $i++) $watch("$label, run $i", $drain);
             checkLoss($read() === $to, "$label: standing still");

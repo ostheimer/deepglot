@@ -83,7 +83,16 @@ jobs:
           php-version: "8.3"
           coverage: none
 
+      # MySQL 8.0 ships with the runner image too, stopped and with a documented default password.
+      - name: Start MySQL
+        run: |
+          sudo systemctl start mysql.service
+          timeout 60 bash -c 'until mysqladmin -uroot -proot --silent ping; do sleep 1; done'
+          mysql -uroot -proot -e "CREATE DATABASE deepglot_wp; CREATE USER 'ci'@'%' IDENTIFIED BY 'ci'; GRANT ALL ON deepglot_wp.* TO 'ci'@'%'"
+
       - name: Run WordPress PHP tests
+        env:
+          DEEPGLOT_TEST_MYSQL: "ci:ci@127.0.0.1/deepglot_wp"
         run: npm run test:wp
 
       - name: Verify advertised WordPress installer

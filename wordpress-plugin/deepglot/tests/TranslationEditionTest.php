@@ -20,10 +20,10 @@ const UUID = '00000000-0000-4000-8000-000000000001';
 /** Like WordPress: options are remembered per request, also that one is absent. */
 final class EditionDb
 {
+    use DeepglotInsertStatements;
     public $options = 'test_options';
     public $last_error = '';
     public int $reads = 0;
-    public function prepare($sql, $key) { return $key; }
     public function get_var($key) { $this->reads++; return $GLOBALS['db'][$key] ?? null; }
     public function update($table, $data, $where)
     {
@@ -37,7 +37,7 @@ final class EditionDb
 $wpdb = new EditionDb();
 $db = $memory = $filters = $requests = [];
 $site = 'https://example.invalid';
-$atRead = $atWrite = $failOption = $service = null;
+$atRead = $atWrite = $failing = $failOption = $service = null;
 $cron = $failVisible = false;
 
 /** Like WordPress: a cron job on the command line does not see that the site uses https. */
@@ -563,6 +563,8 @@ try {
     $final[1] = 'Corrected in B.';
     checkEdition($run($edit(5, $source[1], $final[1]), '4') && $read() === $final, 'Correction of B failed');
     unset($db[CURSOR]);
+    checkEdition(!$run($switch(2, $a, $idA), '0') && $read() === $final, 'A lost position counts as a new installation although its copy exists');
+    unset($db['deepglot_cache_position_copy']);
     foreach ([[$switch(2, $a, $idA), '0'], [$edit(3, $source[6], $fixed[6]), '2'], [$switch(4, $b, $idB), '3'],
         [$edit(5, $source[1], $final[1]), '4']] as [$event, $cursor]) {
         checkEdition($run($event, $cursor), "Replay after $cursor failed");
@@ -571,7 +573,7 @@ try {
     checkEdition(!isset(unserialize($db[CURSOR])['replay']), 'Replay never ends');
 
     // The copy of B is lost, too: the replay must not show A again meanwhile.
-    unset($db[CURSOR], $db["deepglot_edition_$idB"]);
+    unset($db[CURSOR], $db['deepglot_cache_position_copy'], $db["deepglot_edition_$idB"]);
     checkEdition($run($switch(2, $a, $idA), '0'), 'Replay without the copy failed');
     checkEdition($read() === [$final[1]], 'A replaced edition is shown while the copy of B is missing');
 
@@ -645,6 +647,8 @@ try {
                         && $name !== Options::OPTION_KEY)) unset($db[$name]);
                 }
                 $verify("$lost lost", true);
+                // The feed starts again only if the copy of the position is gone as well.
+                unset($db['deepglot_cache_position_copy']);
                 foreach ($events as $i => $event) {
                     if (!$withValues) unset($event['replacement']);
                     checkEdition($run($event, (string) $i), "$label, $lost lost: replay failed");
