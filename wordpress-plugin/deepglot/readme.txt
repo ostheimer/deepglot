@@ -2,9 +2,9 @@
 Contributors: helpstring
 Tags: translation, multilingual, language switcher, localization, machine translation
 Requires at least: 6.0
-Tested up to: 7.1
+Tested up to: 7.2
 Requires PHP: 8.0
-Stable tag: 0.12.23
+Stable tag: 0.12.24
 License: GPLv2 or later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -94,6 +94,8 @@ Runtime refresh sends the configured API key and receives one atomic project sna
 
 For German to English corrections, the regular runtime request also reports a hashed installation identifier and language generation. When a project manager requests a check of one page, the plugin compares the selected text on a complete public render. It returns two hashes for the displayed values, their order and the surrounding text during the next settings refresh. This check does not send the text or visitor identifiers.
 
+For a reviewed revision of a German to English page, the runtime request also reports which revisions this installation has stored, as identifier, number of passages and checksum. The runtime response can contain the translated texts of such a revision before it becomes visible. Translation requests report the number of the last applied update, so that the service does not answer with a text from another revision.
+
 Starting the Visual Editor verifies its token through the project-scoped `editor-sessions/verify` endpoint. Saving a manual translation sends the token, original and translated text, source and target language codes, and the request URL to the project-scoped `manual-translations` endpoint.
 
 Deepglot returns translated text, language and quota status, and the synchronized project configuration described above. Review the service policies before enabling the hosted service:
@@ -102,6 +104,13 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Privacy policy: https://deepglot.ai/privacy
 
 == Changelog ==
+
+= 0.12.24 =
+* Stores a reviewed revision of a German to English page completely before showing it, then switches all of its texts together.
+* Recovers page revisions after an interrupted update and after lost or damaged synchronization data.
+* Keeps WP Rocket from storing German to English pages while the synchronization data is missing or damaged.
+* The multilingual sitemap respects Yoast SEO and Ostheimer SEO noindex settings and explicit index overrides. Translation and URL synchronization still include these pages.
+* No longer adds a missing canonical on pages marked noindex. Existing canonicals and language links are preserved.
 
 = 0.12.23 =
 * Preserves embedded JavaScript and CSS containing closing HTML tags on original and translated pages.
@@ -269,6 +278,9 @@ Deepglot returns translated text, language and quota status, and the synchronize
 * Added independent switcher instances, templates, visual placement, AMP handling, and a multilingual sitemap.
 
 == Upgrade Notice ==
+
+= 0.12.24 =
+Update the hosted service first. Keep WP-Cron enabled. The sitemap no longer lists pages that Yoast SEO or Ostheimer SEO mark as noindex. Do not downgrade while a page revision is active.
 
 = 0.12.23 =
 Fixes broken inline scripts and styles. Existing translations stay cached. Newly recovered text stays in the source language until an exact local translation is available.
