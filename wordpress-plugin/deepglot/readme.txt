@@ -90,7 +90,7 @@ For translation requests, the plugin sends the configured API key, text fragment
 
 Settings synchronization sends the configured API key, site URL, WordPress-owned routing mode and domain mappings, and the feature flags for email translation, search translation, AMP translation, and dynamic translation. It also sends bootstrap mirrors for source language, target languages, and automatic redirect; the authenticated SaaS project remains authoritative for those three project-wide values. Version 0.12.11 additionally sends the saved switcher instance configuration, custom labels and flags, CSS, placement selectors, and last applied revision so the dashboard can show drift and conflicts.
 
-Runtime refresh sends the configured API key and receives one atomic project snapshot containing its version, source and target languages, automatic redirect, AI disclosure, and automatic-translation policy, plus URL and selector exclusions, regular-expression exclusions, translated URL-slug mappings, and active-language media URL replacements scoped to that API key's project. When a project manager explicitly adopts the switcher in the dashboard, runtime refresh returns a versioned switcher configuration and revision; local WordPress edits are preserved and reported as conflicts. The plugin can also request the public supported-languages list without an API key.
+Runtime refresh sends the configured API key and receives one atomic project snapshot containing its version, source and target languages, automatic redirect, AI disclosure, and automatic-translation policy, plus URL and selector exclusions, regular-expression exclusions, translated URL-slug mappings, and active-language media URL replacements scoped to that API key's project. When a project manager explicitly adopts the switcher in the dashboard, runtime refresh returns a versioned switcher configuration and revision; local WordPress edits are preserved and reported as conflicts. The plugin can also request the public supported-languages list without an API key. Each runtime request also reports the number of the last applied update. If the source language is German, it includes the site address and, after a completed group of corrections, a receipt.
 
 For German to English corrections, the regular runtime request also reports a hashed installation identifier and language generation. When a project manager requests a check of one page, the plugin compares the selected text on a complete public render. It returns two hashes for the displayed values, their order and the surrounding text during the next settings refresh. This check does not send the text or visitor identifiers.
 
@@ -107,6 +107,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 
 = 0.12.24 =
 * Stores a reviewed revision of a German to English page completely before showing it, then switches all of its texts together.
+* Purges the old copies of that page from WP Rocket, W3 Total Cache, and LiteSpeed Cache before the switch. WP Super Cache, CDNs, and other page caches can show the previous revision until their copy expires.
 * Recovers page revisions after an interrupted update and after lost or damaged synchronization data.
 * Keeps WP Rocket from storing German to English pages while the synchronization data is missing or damaged.
 * The multilingual sitemap respects Yoast SEO and Ostheimer SEO noindex settings and explicit index overrides. Translation and URL synchronization still include these pages.
@@ -280,7 +281,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 == Upgrade Notice ==
 
 = 0.12.24 =
-Update the hosted service first. Keep WP-Cron enabled. The sitemap no longer lists pages that Yoast SEO or Ostheimer SEO mark as noindex. Do not downgrade while a page revision is active.
+Self-hosted services: update the service first. Keep WP-Cron enabled. WP Super Cache and CDNs can show a previous page revision until their copy expires. The sitemap omits pages set to noindex in Yoast SEO or Ostheimer SEO. Do not downgrade while a page revision is active.
 
 = 0.12.23 =
 Fixes broken inline scripts and styles. Existing translations stay cached. Newly recovered text stays in the source language until an exact local translation is available.
