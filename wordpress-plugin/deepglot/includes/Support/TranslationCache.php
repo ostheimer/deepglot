@@ -78,7 +78,7 @@ class TranslationCache
         $this->fences = $this->currentFences();
         if ($source !== 'de' || $target !== 'en' || !function_exists('get_option')) return [];
         $record = $this->position();
-        if ($render && defined('WP_ROCKET_CACHE_PATH') && is_array($record) && function_exists('add_filter')) {
+        if ($render && defined('WP_ROCKET_CACHE_PATH') && function_exists('add_filter')) {
             TranslationBlocks::guardRocket($record);
         }
         if (empty($record['blocks'])) return [];

@@ -279,7 +279,8 @@ final class TranslationEditions
                 || (isset($record['copied']) && max(array_merge([0], array_column(self::active($record), 'last'))) > $known);
             return $behind ? $known : null;
         }
-        return get_option(Client::BLOCK_OWNER, null) === null ? null : 0;
+        // A selection proves a switch as well, if the owner is lost with the position.
+        return get_option(Client::BLOCK_OWNER, null) === null && !self::rows() ? null : 0;
     }
 
     /**
