@@ -5,7 +5,7 @@
  * another process. A complete page with all 39 uses is rendered before and
  * after every single change of the storage, and the position is lost at every
  * such moment. EarlierProcessTest looks at the end of a process instead, but
- * loses more records.
+ * loses more records. Issue #513: neither may WP Rocket store the old page then.
  */
 
 use Deepglot\Api\Client;
@@ -128,7 +128,8 @@ function set_transient($key, $value, $ttl) { return update_option('_transient_' 
 function delete_transient($key) { return delete_option('_transient_' . $key); }
 function add_action($hook, $callback) {}
 function apply_filters($hook, $value) { return $value; }
-function do_action($hook, $url = null) {}
+/** The purge of a page announces its address to another cache. Here it stands for the files of WP Rocket. */
+function do_action($hook, $url = null) { if ($hook === 'litespeed_purge_url' && strpos($url, '/en/article/')) $GLOBALS['file'] = null; }
 function untrailingslashit($value) { return rtrim($value, '/'); }
 function wp_parse_args($value, $defaults) { return $value + $defaults; }
 function wp_json_encode($value) { return json_encode($value); }
@@ -243,9 +244,17 @@ $prepare = static function (string $start) use (&$db, &$memory, &$persistent, &$
         $drain();
     }
 };
+/** The switch ends right after its selection is stored. Neither the position nor its copy names it. */
+$stop = static function () use ($drain, &$db, &$atMoment): void {
+    $atMoment = static function (string $what) { if ($what === 'after ' . ACTIVE) throw new DomainException(); };
+    try { $drain(); } catch (DomainException $error) {}
+    $atMoment = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    checkEvery(strpos($db[ACTIVE], '"before"') && !isset(unserialize($db[COPY])['selected']), 'The switch was not stopped there');
+};
 /** The switch ends right before it becomes visible. Only the copy of the position names it. */
 $interrupt = static function () use ($drain, $key, $source, &$db, &$atMoment): void {
-    $text = static function (string $name) use (&$db, $key, $source) { return unserialize($db[$name])['blocks'][$key($source[0])] ?? null; };
+    $text = static function (string $name) use (&$db, $key, $source) { return unserialize($db[$name] ?? '')['blocks'][$key($source[0])] ?? null; };
     $ahead = static fn(): bool => $text(COPY) !== $text(CURSOR);
     $atMoment = static function (string $what) use ($ahead) {
         if ($what === 'before ' . CURSOR && $ahead()) throw new DomainException();
@@ -281,17 +290,35 @@ $cases['interrupted first event, no edition'] = ['no position', $old, $a, true, 
 $from = $to = [];
 $seen = $lost = false;
 $looks = $processes = 0;
-$last = null;
+$last = $file = null;
+// Every page rendered so far, with the position it was rendered with. A slow request may store it at any later moment.
+$stores = false;
+$rendered = [];
+// A writer holds this lock. Rocket stores nothing meanwhile.
+$unlocked = static function (): bool {
+    $reader = fopen(__DIR__ . '/../includes/Support/TranslationBlocks.php', 'rb');
+    return flock($reader, LOCK_SH | LOCK_NB);
+};
 // A single correction replaces its text before the position names it.
 $group = true;
 $first = $key($source[0]);
-$look = static function (string $when, bool $trace) use ($read, $page, &$from, &$to, &$seen, &$lost, &$looks, &$last, &$group, $first, &$atMoment, &$db, &$persistent): void {
+$look = static function (string $when, bool $trace) use ($read, $page, &$from, &$to, &$seen, &$lost, &$looks, &$last, &$group, $first, &$atMoment, &$db, &$persistent, &$stores, &$rendered, &$file, $unlocked): void {
     // Without any change the page is the same.
-    if ($last === [$db, $persistent, $seen]) return;
+    $free = $stores && $unlocked();
+    if ($last === [$db, $persistent, $seen, $free]) return;
     $hook = $atMoment;
     $atMoment = null;
     $before = $persistent;
     $shown = $read();
+    if ($stores) {
+        $record = elsewhere(static fn() => TranslationBlocks::record());
+        $rendered[md5(serialize([$record, $shown]))] = [$record, $shown];
+        foreach ($free ? $rendered : [] as [$position, $slow]) {
+            // The latest version is already seen or shown right now. An older file would hide it.
+            if (TranslationBlocks::storable($position) && ($file === null || $slow === $page($from))) $file = $slow;
+        }
+        checkEvery($file === null || $file === $page($to) || !$seen && $shown === $page($from), "$when: Rocket serves the old page");
+    }
     // A visitor also fills the object cache. Without that, the next one starts where this one did.
     if (!$trace) $persistent = $before;
     $atMoment = $hook;
@@ -303,7 +330,7 @@ $look = static function (string $when, bool $trace) use ($read, $page, &$from, &
     $position = maybe_unserialize($db[CURSOR] ?? '');
     checkEvery($lost || !$new || !$group || ($position['blocks'][$first] ?? null) === base64_encode($to[0]), "$when: visible too early");
     $seen = $seen || $new;
-    $last = [$db, $persistent, $seen];
+    $last = [$db, $persistent, $seen, $free];
 };
 
 /**
@@ -313,12 +340,13 @@ $look = static function (string $when, bool $trace) use ($read, $page, &$from, &
  * moment does not exist.
  */
 $run = static function (string $label, array $begin, array $history, string $kind, bool $early, string $cache, string $how, int $number, ?int $forgets = null, bool $overtaken = false)
-    use (&$db, &$memory, &$persistent, &$shared, &$feed, &$down, &$unknownStatement, &$refuseVisible, &$from, &$to, &$seen, &$lost, &$last, &$atMoment, &$atRequest, &$processes, $look, $read, $page, $process, $drain, $uses): ?string {
+    use (&$db, &$memory, &$persistent, &$shared, &$feed, &$down, &$unknownStatement, &$refuseVisible, &$from, &$to, &$seen, &$lost, &$last, &$atMoment, &$atRequest, &$processes, &$rendered, &$file, $look, $read, $page, $process, $drain, $uses): ?string {
     $db = $begin;
     $memory = $persistent = [];
     $feed = $history;
     $seen = $lost = false;
-    $last = null;
+    $last = $file = null;
+    $rendered = [];
     $shared = $cache !== 'none';
     $trace = $cache !== 'no trace';
     if ($shared) elsewhere(static fn() => array_map('get_option', [CURSOR, COPY, ACTIVE]));
@@ -335,8 +363,9 @@ $run = static function (string $label, array $begin, array $history, string $kin
             // Without it a gap stays if another event follows a withdrawn switch, or for a group without an edition.
             if ($unknownStatement && $what === 'before ' . COPY && preg_match('/correction elsewhere|no edition/', $label)) return;
             $lost = true;
-            if ($how === 'lost') unset($db[CURSOR]);
+            if ($how !== 'damaged') unset($db[CURSOR]);
             elseif (isset($db[CURSOR])) $db[CURSOR] = substr($db[CURSOR], 0, (int) (strlen($db[CURSOR]) / 2));
+            if ($how === 'lost with its copy') unset($db[COPY], $persistent[COPY]);
             if ($cache !== 'keeps it') unset($persistent[CURSOR]);
             $look("$when, lost", $trace);
         }
@@ -401,6 +430,26 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
     $unknownStatement = false;
 }
 $group = true;
+
+// WP Rocket stores pages, also slow ones that began earlier. The copy of the position may be lost with it.
+$stores = true;
+foreach (['first switch to A', 'A to B', 'first event of the site', 'interrupted switch to A', 'interrupted switch to B', 'interrupted first event',
+    'first switch to A, stopped earlier', 'A to B, stopped earlier'] as $name) {
+    [$start, $from, $to, $interrupted, $sends] = $cases[str_replace(', stopped earlier', '', $name)];
+    $prepare($start);
+    $feed += $sends;
+    if ($interrupted) $interrupt();
+    elseif (strpos($name, 'stopped')) $stop();
+    $begin = $db;
+    foreach (['lost', 'lost with its copy'] as $how) {
+        foreach ([true, false] as $early) {
+            $label = "$name, pages are stored" . ($early ? ', has read before' : '');
+            for ($number = 1; $run($label, $begin, $sends, 'poll', $early, 'none', $how, $number) !== null; $number++);
+            checkEvery($number > 10, "$label: no moment was reached");
+        }
+    }
+}
+$stores = false;
 
 // The object cache still knows the position when its row is lost, and forgets it at any later moment.
 foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted switch to A, no edition',

@@ -554,14 +554,24 @@ final class TranslationBlocks
             if (!$allow || $reader) return $allow;
             $handle = fopen(__FILE__, 'rb');
             if (!$handle || !flock($handle, LOCK_SH | LOCK_NB)) return false;
-            // While a page is being switched, its old HTML must not be stored again.
-            if (isset($record['switching']) || !self::matchesStorage($record)) {
+            if (!self::storable($record)) {
                 fclose($handle);
                 return false;
             }
             $reader = $handle;
             return true;
         }, PHP_INT_MAX);
+    }
+
+    /** Whether a page rendered with this record may be stored now. Reads the database, so ask only right before storing it. */
+    public static function storable(array $record): bool
+    {
+        // While a page is being switched, its old HTML must not be stored again.
+        if (isset($record['switching']) || !self::matchesStorage($record)) return false;
+        // Without a position, only a site that never had a group may store pages.
+        // If the copy or an owner exists, the position is lost: visitors may by
+        // now see a selection that this page was rendered without.
+        return $record || (self::stored(self::COPY) === null && self::stored(Client::BLOCK_OWNER) === null);
     }
 
     /**
