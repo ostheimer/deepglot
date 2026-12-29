@@ -376,7 +376,8 @@ final class TranslationBlocks
             $copy = self::stored(self::COPY);
             // Not readable right now. A damaged copy, however, never becomes readable again.
             if ($copy === false && self::raw(self::COPY) === false) return false;
-            if (is_array($copy) && (!$known || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
+            // Before its first event has ended, a position names no service yet.
+            if (is_array($copy) && (!isset($known['identity']) || (($copy['identity'] ?? null) === ($known['identity'] ?? null)
                 && self::reach($copy) >= self::reach($known)))) $known = $copy;
             // A new installation, or nothing is left. No writer could work with what a cache still claims.
             if (!$known && $raw === null) {
@@ -459,7 +460,9 @@ final class TranslationBlocks
                 LOCK IN SHARE MODE
                 ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
                 $name, maybe_serialize($value), self::CURSOR, maybe_serialize($position)));
-            // Only busy: the next run tries again.
+            // Only busy: the next run tries again. The server may answer in any language.
+            $error = $done === false && ($wpdb->dbh ?? null) instanceof \mysqli ? mysqli_errno($wpdb->dbh) : 0;
+            if (in_array($error, [1205, 1213, 2006, 2013], true)) return false;
             if ($done === false && preg_match('/deadlock|lock wait|gone away|lost connection/i', (string) $wpdb->last_error)) return false;
         }
         if ($done === false) {

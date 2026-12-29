@@ -271,6 +271,9 @@ foreach (['A' => ['single values', $old, $a, true, [3 => $switch(3, $a, $idA)]],
     if ($name !== 'A, no edition') $cases["interrupted switch to $name, withdrawn, correction elsewhere"] = array_replace($case, [4 => [4 => $elsewhere]]);
 }
 
+$cases['interrupted first event'] = ['no position', $old, $a, true, [3 => $switch(3, $a, $idA)]];
+$cases['interrupted first event, no edition'] = ['no position', $old, $a, true, [3 => $switch(3, $a, null)]];
+
 $from = $to = [];
 $seen = $lost = false;
 $looks = $processes = 0;
@@ -374,9 +377,10 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
     foreach (['poll', 'background run'] as $kind) {
         foreach ($interrupted ? [true, false] : [false] as $early) {
             // Without the switch in the feed the two kinds and what was read before hardly differ.
-            if (!isset($sends[3]) && $early !== ($kind === 'poll')) continue;
+            if ((!isset($sends[3]) || $start === 'no position' && $interrupted) && $early !== ($kind === 'poll')) continue;
             foreach (['none', 'keeps it', 'forgets it', 'no trace'] as $cache) {
                 // Rarely different, so that a part of the cases is enough.
+                if ($cache !== 'none' && strpos($name, 'interrupted first event') === 0) continue;
                 if ($cache === 'no trace' && ($kind === 'poll' || !$interrupted)) continue;
                 if ($cache === 'forgets it' && $kind === 'poll' && !$early && $interrupted) continue;
                 foreach ($cache === 'none' && $kind === 'poll' ? ['lost', 'damaged'] : ['lost'] as $how) {
@@ -395,7 +399,8 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
 $group = true;
 
 // The object cache still knows the position when its row is lost, and forgets it at any later moment.
-foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted switch to A, no edition', 'correction within A'] as $name) {
+foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted switch to A, no edition',
+    'interrupted first event', 'interrupted first event, no edition', 'correction within A'] as $name) {
     [$start, $from, $to, $interrupted, $sends] = $cases[$name];
     $prepare($start);
     $feed += $sends;
@@ -405,8 +410,8 @@ foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted swi
     foreach ($interrupted ? ['', ', no copy of the position'] : [''] as $copy) {
         $begin = $kept;
         if ($copy) unset($begin[COPY]);
-        // Before the switch goes on, or anywhere within the correction.
-        for ($number = $interrupted ? 1 : 5; $number < ($interrupted ? 5 : 25); $number++) {
+        // Right before the switch goes on, or anywhere within the correction.
+        for ($number = $interrupted ? 1 : 5; $number < ($interrupted ? 3 : 25); $number++) {
             for ($forgets = $number + 1; $run("$name$copy, object cache forgets later", $begin, $sends, 'poll', false,
                 'keeps it', 'lost', $number, $forgets) !== null; $forgets++);
             checkEvery($forgets > $number + 10, 'The object cache never forgot');

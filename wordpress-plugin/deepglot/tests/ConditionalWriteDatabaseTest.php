@@ -28,12 +28,14 @@ final class MysqlDb
     public string $last_error = '';
     public string $written = '';
     public mysqli $link;
+    public mysqli $dbh;
     public function __construct(string $server)
     {
         preg_match('~^([^:]+):([^@]*)@([^/]+)/(\w+)$~', $server, $part);
         mysqli_report(MYSQLI_REPORT_OFF);
         $this->link = new mysqli($part[3], $part[1], $part[2], $part[4]);
         checkWrite(!$this->link->connect_error, (string) $this->link->connect_error);
+        $this->dbh = $this->link;
         $this->link->set_charset('utf8mb4');
         $this->run('SET SESSION innodb_lock_wait_timeout = 1');
     }
@@ -145,7 +147,10 @@ try {
             $store(COPY, $late);
             $other->run('START TRANSACTION');
             $other->run($other->prepare("DELETE FROM {$other->options} WHERE option_name = %s", CURSOR));
+            $wpdb->run("SET SESSION lc_messages = 'de_DE'");
             checkWrite(!$write($early), "$label: written although the row was locked");
+            $wpdb->run("SET SESSION lc_messages = 'en_US'");
+            checkWrite(!$write($early), "$label: written although the row was locked, English message");
             $other->run('ROLLBACK');
             checkWrite(get_option(COPY) === $late, "$label: a refused write changed the copy");
         }
