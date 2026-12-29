@@ -37,23 +37,6 @@ final class TranslationEditions
         return hash('sha256', (string) preg_replace('~^https?://~i', '', get_site_url()));
     }
 
-    /**
-     * Write to the database even if an object cache still knows a lost row.
-     *
-     * @param callable|null $current Only while this holds. Nothing else is read between check and write.
-     */
-    private static function write(string $name, $value, ?callable $current = null): bool
-    {
-        TranslationCache::forget($name);
-        $before = $current ? get_option($name, null) : null;
-        if ($current && !$current()) return false;
-        update_option($name, $value, false);
-        if (TranslationBlocks::stored($name) !== $value) return false;
-        if (!$current || $current()) return true;
-        update_option($name, $before, false);
-        return false;
-    }
-
     private static function remove(string $id): void
     {
         TranslationCache::forget(self::COPY . $id);
@@ -124,7 +107,7 @@ final class TranslationEditions
         if ($stored !== null) $kept[] = $stored;
         // Editions that are only kept for display must not displace open ones.
         $kept = array_values(array_unique(array_merge(array_intersect($open, $kept), $kept)));
-        return ($kept === $index || self::write(self::INDEX, $kept)) && $stored !== null;
+        return ($kept === $index || TranslationBlocks::write(self::INDEX, $kept)) && $stored !== null;
     }
 
     private static function store(array $offer, array $open): ?string
@@ -153,7 +136,7 @@ final class TranslationEditions
             'checksum' => $offer['checksum'] ?? null, 'order' => array_values($offer['order']), 'texts' => $texts,
         ]);
         if (!is_string($json) || strlen($json) > self::MAX_BYTES) return null;
-        if (self::write(self::COPY . $id, $json) && self::copy($id)) return $id;
+        if (TranslationBlocks::write(self::COPY . $id, $json) && self::copy($id)) return $id;
         self::remove($id);
         return null;
     }
@@ -200,21 +183,13 @@ final class TranslationEditions
         return $entries;
     }
 
-    /** A switch was interrupted, and no writer has decided yet whether its selection counts. */
-    public static function undecided(): bool
-    {
-        foreach (self::rows() as $entry) if (array_key_exists('before', $entry)) return true;
-        return false;
-    }
-
     /** Drop the undecided part of an interrupted or finished switch. Only for the owner of the writer lock. */
-    public static function settle($record): bool
+    public static function settle(array $record): bool
     {
         foreach (self::rows() as $entry) {
             if (!array_key_exists('before', $entry)) continue;
             // If the position is lost since it was read, pages may show the new selection by now.
-            return self::write(self::ACTIVE, self::entries($record),
-                $record ? static fn(): bool => TranslationBlocks::currentRecord() === $record : null);
+            return TranslationBlocks::write(self::ACTIVE, self::entries($record), $record);
         }
         return true;
     }
@@ -241,7 +216,7 @@ final class TranslationEditions
         $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site(),
             'generation' => TranslationBlocks::englishGeneration(), 'keys' => implode('', $keys), 'edits' => [],
             'before' => $active[$path] ?? null];
-        return self::write(self::ACTIVE, $active);
+        return TranslationBlocks::write(self::ACTIVE, $active);
     }
 
     /**
@@ -263,7 +238,7 @@ final class TranslationEditions
                 $next[$path]['last'] = max($next[$path]['last'], $event);
             }
         }
-        return $next === $entries || self::write(self::ACTIVE, $next);
+        return $next === $entries || TranslationBlocks::write(self::ACTIVE, $next);
     }
 
     private static function contains(array $entry, string $digest): bool

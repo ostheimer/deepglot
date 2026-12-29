@@ -19,20 +19,12 @@ const UUID = '00000000-0000-4000-8000-000000000001';
 
 final class EarlierDb
 {
+    use DeepglotInsertStatements;
     public $options = 'test_options';
     public $last_error = '';
-    public function prepare($sql, ...$values) { return count($values) > 1 ? $values : $values[0]; }
     /** Like WordPress: an empty value looks like a missing row. */
     public function get_var($key) { if ($callback = $GLOBALS['atRead']) $callback($key); return ($GLOBALS['db'][$key] ?? '') === '' ? null : $GLOBALS['db'][$key]; }
     public function get_row($key) { return isset($GLOBALS['db'][$key]) ? (object) ['option_value' => $GLOBALS['db'][$key]] : null; }
-    /** Only INSERT IGNORE. */
-    public function query($values)
-    {
-        if ($callback = $GLOBALS['atWrite']) $callback($values[0]);
-        if (isset($GLOBALS['db'][$values[0]]) || $GLOBALS['failing'] === $values[0]) return 0;
-        $GLOBALS['db'][$values[0]] = $values[1];
-        return 1;
-    }
     public function update($table, $data, $where)
     {
         if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
@@ -456,11 +448,12 @@ checkEarlier(isset($fired['read'][CURSOR]['not seen']), 'An intact object cache 
 
 // A persistent object cache decides, not what this request remembers of it.
 foreach (['single values', 'edition'] as $start) {
-    foreach (['known' => $from, 'gone' => $to, 'newer' => $to, 'newer, no copy' => $to] as $cache => $_) {
+    foreach (['known', 'gone', 'newer', 'newer, no copy'] as $cache) {
         $announce(33, $start);
         $shared = true;
         $forget();
         $expected = $cache === 'known' ? $from : $to;
+        // The cache may forget at any time, and pages then show the copy. The repair therefore only goes forwards.
         elsewhere(static function () use ($cache, $expected, $start, $drain, $read, &$db, &$persistent, &$memory) {
             get_option(CURSOR);
             if (strpos($cache, 'newer') === 0) {
@@ -473,9 +466,9 @@ foreach (['single values', 'edition'] as $start) {
             checkEarlier($read() === $expected, "$start, object cache $cache: fixture");
             checkEarlier(TranslationBlocks::repair() && isset($db[CURSOR]), "$start, object cache $cache: no repair");
         });
-        checkEarlier($read() === $expected, "$start, object cache $cache: the repair changed the page");
+        checkEarlier($read() === $to, "$start, object cache $cache: the repair did not finish the switch");
         $forget();
-        checkEarlier($read() === $expected, "$start, object cache $cache: the next request shows another version");
+        checkEarlier($read() === $to, "$start, object cache $cache: the next request shows another version");
         $drain();
         $drain();
         checkEarlier($read() === $to, "$start, object cache $cache: standing still");

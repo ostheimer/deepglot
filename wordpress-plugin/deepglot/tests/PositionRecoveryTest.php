@@ -18,20 +18,12 @@ const UUID = '00000000-0000-4000-8000-000000000001';
 
 final class RecoveryDb
 {
+    use DeepglotInsertStatements;
     public $options = 'test_options';
     public $last_error = '';
-    public function prepare($sql, ...$values) { return count($values) > 1 ? $values : $values[0]; }
     /** Like WordPress: an empty value looks like a missing row. */
     public function get_var($key) { return ($GLOBALS['db'][$key] ?? '') === '' ? null : $GLOBALS['db'][$key]; }
     public function get_row($key) { return isset($GLOBALS['db'][$key]) ? (object) ['option_value' => $GLOBALS['db'][$key]] : null; }
-    /** Only INSERT IGNORE. */
-    public function query($values)
-    {
-        if ($callback = $GLOBALS['atWrite']) $callback($values[0]);
-        if (isset($GLOBALS['db'][$values[0]]) || $GLOBALS['failing'] === $values[0]) return 0;
-        $GLOBALS['db'][$values[0]] = $values[1];
-        return 1;
-    }
     public function update($table, $data, $where)
     {
         if ($callback = $GLOBALS['atWrite']) $callback($where['option_name']);
