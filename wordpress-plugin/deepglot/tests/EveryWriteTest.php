@@ -106,6 +106,10 @@ function delete_option($key)
 function wp_cache_get($key, $group, $force = false)
 {
     $known = $force && $GLOBALS['shared'] ? $GLOBALS['persistent'] : $GLOBALS['memory'];
+    // The list is one entry: read again, it replaces what this request has remembered.
+    if ($force && $GLOBALS['shared'] && $key === 'notoptions') {
+        $GLOBALS['memory'] = array_filter($GLOBALS['memory'], static fn($value) => $value !== null) + array_fill_keys(array_keys($known, null, true), null);
+    }
     return $key === 'notoptions' ? array_fill_keys(array_keys($known, null, true), true) : ($known[$key] ?? false);
 }
 function wp_cache_set($key, $value, $group)
@@ -455,5 +459,23 @@ checkEvery(!TranslationBlocks::write(COPY, $position, $position) && $db === $kep
 $atWrite = $writes;
 $failing = null;
 checkEvery(TranslationBlocks::write(COPY, $position, $position) && $db[COPY] === $db[CURSOR], 'An intact position does not allow the write');
+
+// Another request reads the copy right before it is written, and the object cache keeps what it has read.
+foreach (['former copy' => $kept[COPY], 'no copy' => null] as $what => $former) {
+    [$db, $memory, $persistent, $shared] = [$kept, [], [], true];
+    $db[COPY] = $former;
+    if ($former === null) unset($db[COPY]);
+    get_option('deepglot_never_stored');
+    $between = false;
+    $atMoment = static function (string $at) use (&$between, $former) {
+        if ($at !== 'before ' . COPY) return;
+        $between = true;
+        checkEvery(elsewhere(static fn() => get_option(COPY, null)) === maybe_unserialize($former), 'Fixture: another copy was read');
+    };
+    checkEvery(TranslationBlocks::write(COPY, $position, $position) && $between, "$what: not written");
+    $atMoment = null;
+    checkEvery(elsewhere(static fn() => get_option(COPY, null)) === $position, "$what: the object cache keeps the state before the write");
+}
+$shared = false;
 
 echo "EveryWriteTest: OK ($processes processes, $looks pages)\n";

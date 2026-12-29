@@ -155,6 +155,28 @@ try {
             checkWrite(get_option(COPY) === $late, "$label: a refused write changed the copy");
         }
     }
+    // Tables and connections of old installations. The position may contain any text a site uses.
+    foreach (['latin1', 'utf8', 'utf8mb4'] as $column) {
+        foreach (['utf8mb4', 'latin1'] as $charset) {
+            $label = "table $column, connection $charset";
+            $wpdb->options = $other->options = 'deepglot_conditional_write_InnoDB';
+            foreach ([$wpdb, $other] as $connection) $connection->link->set_charset($charset);
+            $wpdb->run("ALTER TABLE {$wpdb->options} CONVERT TO CHARACTER SET $column");
+            checkWrite($wpdb->last_error === '', $wpdb->last_error);
+            $german = ['text' => 'Größe „Übergang“ für é'] + $early;
+            $store(CURSOR, $german);
+            checkWrite(get_option(CURSOR) === $german, "$label: fixture");
+            foreach ([$late, null] as $before) {
+                $store(COPY, $before);
+                checkWrite(TranslationBlocks::write(COPY, $german, $german) && get_option(COPY) === $german, "$label: never written {$wpdb->last_error}");
+            }
+            foreach (['größe „Übergang“ für é', 'Größe „Übergang“ für è', 'Grösse „Übergang“ für é'] as $text) {
+                $store(COPY, $late);
+                $store(CURSOR, ['text' => $text] + $early);
+                checkWrite(!TranslationBlocks::write(COPY, $german, $german) && get_option(COPY) === $late, "$label: the copy was taken back");
+            }
+        }
+    }
     checkWrite($fallbacks === 0, 'This database does not know the statement');
     echo "ConditionalWriteDatabaseTest: OK ({$wpdb->link->server_info})\n";
 } finally {

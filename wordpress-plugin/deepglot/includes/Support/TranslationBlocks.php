@@ -453,10 +453,10 @@ final class TranslationBlocks
         TranslationCache::forget($name);
         $done = false;
         if ($position && isset($wpdb->options) && method_exists($wpdb, 'query')) {
-            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Compare the position byte by byte in the same write.
+            // phpcs:ignore WordPress.DB.DirectDatabaseQuery -- Compare the position byte by byte in the same write, whatever character set the table has.
             $done = $wpdb->query($wpdb->prepare("INSERT INTO {$wpdb->options} (option_name, option_value, autoload)
                 SELECT %s, %s, 'no' FROM {$wpdb->options} AS stored_position
-                WHERE stored_position.option_name = %s AND CAST(stored_position.option_value AS BINARY) = CAST(%s AS BINARY)
+                WHERE stored_position.option_name = %s AND CAST(CONVERT(stored_position.option_value USING utf8mb4) AS BINARY) = CAST(CONVERT(%s USING utf8mb4) AS BINARY)
                 LOCK IN SHARE MODE
                 ON DUPLICATE KEY UPDATE option_value = VALUES(option_value)",
                 $name, maybe_serialize($value), self::CURSOR, maybe_serialize($position)));
@@ -465,6 +465,8 @@ final class TranslationBlocks
             if (in_array($error, [1205, 1213, 2006, 2013], true)) return false;
             if ($done === false && preg_match('/deadlock|lock wait|gone away|lost connection/i', (string) $wpdb->last_error)) return false;
         }
+        // Another request may have remembered the former state, or that there is none, right before the write.
+        if ($done !== false) TranslationCache::forget($name);
         if ($done === false) {
             // This database does not know the statement. Check right before the
             // write, and rather leave the copy ahead than take it back.
