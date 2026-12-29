@@ -281,7 +281,7 @@ Deepglot returns translated text, language and quota status, and the synchronize
 == Upgrade Notice ==
 
 = 0.12.24 =
-Self-hosted services: update the service first. Keep WP-Cron enabled. WP Super Cache and CDNs can show a previous page revision until their copy expires. The sitemap omits pages set to noindex in Yoast SEO or Ostheimer SEO. Do not downgrade while a page revision is active.
+Self-hosted services: update the service first. Keep WP-Cron enabled. WP Super Cache and CDNs can show a previous page revision until their copy expires. The sitemap omits pages set to noindex in Yoast SEO or Ostheimer SEO. Avoid downgrading: corrected texts can fall back to the source language.
 
 = 0.12.23 =
 Fixes broken inline scripts and styles. Existing translations stay cached. Newly recovered text stays in the source language until an exact local translation is available.
