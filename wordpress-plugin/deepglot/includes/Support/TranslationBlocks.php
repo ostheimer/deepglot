@@ -543,7 +543,7 @@ final class TranslationBlocks
      * storage again at its final write filter, bypassing request-local options.
      * Hold a shared lock through the file write (end of this PHP request).
      */
-    public static function guardRocket(array $record): void
+    public static function guardRocket($record): void
     {
         if (!defined('WP_ROCKET_CACHE_PATH') || !function_exists('add_filter')) return;
         static $pinned = false;
@@ -564,10 +564,11 @@ final class TranslationBlocks
     }
 
     /** Whether a page rendered with this record may be stored now. Reads the database, so ask only right before storing it. */
-    public static function storable(array $record): bool
+    public static function storable($record): bool
     {
         // While a page is being switched, its old HTML must not be stored again.
-        if (isset($record['switching']) || !self::matchesStorage($record)) return false;
+        // A damaged position says nothing about what the page was rendered with.
+        if (!is_array($record) || isset($record['switching']) || !self::matchesStorage($record)) return false;
         // Without a position, only a site that never had a group may store pages.
         // If the copy or an owner exists, the position is lost: visitors may by
         // now see a selection that this page was rendered without.

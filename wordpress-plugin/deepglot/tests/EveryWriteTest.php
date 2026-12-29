@@ -363,9 +363,11 @@ $run = static function (string $label, array $begin, array $history, string $kin
             // Without it a gap stays if another event follows a withdrawn switch, or for a group without an edition.
             if ($unknownStatement && $what === 'before ' . COPY && preg_match('/correction elsewhere|no edition/', $label)) return;
             $lost = true;
-            if ($how !== 'damaged') unset($db[CURSOR]);
+            if (strpos($how, 'damaged') === false) unset($db[CURSOR]);
             elseif (isset($db[CURSOR])) $db[CURSOR] = substr($db[CURSOR], 0, (int) (strlen($db[CURSOR]) / 2));
-            if ($how === 'lost with its copy') unset($db[COPY], $persistent[COPY]);
+            foreach (['copy' => COPY, 'owner' => Client::BLOCK_OWNER, 'selection' => ACTIVE] as $other => $name) {
+                if (strpos($how, $other)) unset($db[$name], $persistent[$name]);
+            }
             if ($cache !== 'keeps it') unset($persistent[CURSOR]);
             $look("$when, lost", $trace);
         }
@@ -431,7 +433,7 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
 }
 $group = true;
 
-// WP Rocket stores pages, also slow ones that began earlier. The copy of the position may be lost with it.
+// WP Rocket stores pages, also slow ones that began earlier. Another record may be lost with the position.
 $stores = true;
 foreach (['first switch to A', 'A to B', 'first event of the site', 'interrupted switch to A', 'interrupted switch to B', 'interrupted first event',
     'first switch to A, stopped earlier', 'A to B, stopped earlier'] as $name) {
@@ -441,12 +443,11 @@ foreach (['first switch to A', 'A to B', 'first event of the site', 'interrupted
     if ($interrupted) $interrupt();
     elseif (strpos($name, 'stopped')) $stop();
     $begin = $db;
-    foreach (['lost', 'lost with its copy'] as $how) {
-        foreach ([true, false] as $early) {
-            $label = "$name, pages are stored" . ($early ? ', has read before' : '');
-            for ($number = 1; $run($label, $begin, $sends, 'poll', $early, 'none', $how, $number) !== null; $number++);
-            checkEvery($number > 10, "$label: no moment was reached");
-        }
+    foreach (['lost', 'lost with its copy', 'lost with the owner', 'lost with the selection',
+        'damaged', 'damaged and its copy lost', 'damaged and the owner lost', 'damaged and the selection lost'] as $how) {
+        // What the process has read before makes no difference here, so each half of the cases covers one of both.
+        for ($number = 1; $run("$name, pages are stored", $begin, $sends, 'poll', strpos($how, 'lost') === 0, 'none', $how, $number) !== null; $number++);
+        checkEvery($number > 10, "$name: no moment was reached");
     }
 }
 $stores = false;

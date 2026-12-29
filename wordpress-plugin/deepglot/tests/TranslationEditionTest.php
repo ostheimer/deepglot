@@ -251,8 +251,9 @@ try {
     checkEdition($reads['complete'][0] === $reads['complete'][1], 'A complete page reads more than before');
     checkEdition($reads['new text'][1] - $reads['new text'][0] <= 2, 'A page with new texts reads too much');
 
-    // The same for a page of single values, without and with groups of other pages.
-    foreach ([41, 40] as $groups => $limit) {
+    // The same for a page of single values, without and with groups of other pages. Without a
+    // position one more query makes sure that no selection exists: then the position would be lost.
+    foreach ([42, 40] as $groups => $limit) {
         $reset($old);
         if ($groups) $foreign();
         elsewhere(static function () use ($wpdb, $source, $limit) {

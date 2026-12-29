@@ -1,7 +1,8 @@
 <?php
 /**
- * Issue #513: WP Rocket stores no page while the position is lost, also if its
- * copy is lost with it. A site that never had a group stores its pages as before.
+ * Issue #513: WP Rocket stores no page while the position is lost or damaged,
+ * also if its copy is lost with it. A site that never had a group stores its
+ * pages as before.
  */
 
 use Deepglot\Api\Client;
@@ -34,10 +35,26 @@ $wpdb = new class {
     }
 };
 
-// The page is rendered while there is no position. The real filter decides when it is finished.
+// The filter belongs to the first page of a request, so the damaged position gets a process of its own.
+$damaged = in_array('damaged', $argv, true);
+if ($damaged) $rows = [CURSOR => 'a:2:{s:8:"ident'];
+else {
+    exec(escapeshellarg(PHP_BINARY) . ' -d auto_prepend_file=' . escapeshellarg(__DIR__ . '/WordPressTestBootstrap.php')
+        . ' ' . escapeshellarg(__FILE__) . ' damaged 2>&1', $output, $status);
+    checkRocket($status === 0, implode("\n", $output));
+}
+
+// The page is rendered without a readable position. The real filter decides when it is finished.
 (new TranslationCache())->getMany(['Neutraler Absatz.'], 'de', 'en');
-$guard = $filters['do_rocket_generate_caching_files'];
+$guard = $filters['do_rocket_generate_caching_files'] ?? static fn($allow) => $allow;
 $record = ['identity' => 'fixture', 'cursor' => '3'];
+if ($damaged) {
+    checkRocket($guard(true) === false, 'Rocket stored a page although the position is still damaged');
+    foreach ([[], [CURSOR => $record], [TranslationBlocks::COPY => $record], [Client::BLOCK_OWNER => 'fixture']] as $rows) {
+        checkRocket($guard(true) === false, 'Rocket stored a page rendered with a damaged position: ' . json_encode(array_keys($rows)));
+    }
+    exit;
+}
 foreach ([
     'a position exists by now' => [CURSOR => $record],
     'the position is lost, its copy is not' => [TranslationBlocks::COPY => $record],
