@@ -125,8 +125,8 @@ versionAssert(
 );
 
 versionAssert(
-    preg_match('/^Tested up to:\s*7\.1$/m', $wordpressReadme) === 1,
-    'WordPress.org tested version must be 7.1'
+    preg_match('/^Tested up to:\s*7\.2$/m', $wordpressReadme) === 1,
+    'WordPress.org tested version must be 7.2'
 );
 versionAssert(
     preg_match('/^ \* License:\s*GPLv2 or later$/m', $plugin) === 1,

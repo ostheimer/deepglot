@@ -1,6 +1,8 @@
 # Deepglot WordPress Plugin
 
-This directory contains the Deepglot WordPress plugin (**v0.12.23**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+This directory contains the Deepglot WordPress plugin (**v0.12.24**). It captures the rendered HTML via output buffering, translates it through the Deepglot API, rewrites internal links, and injects SEO metadata — plus an opt-in client-side layer for dynamically loaded content. See the [repository README](https://github.com/ostheimer/deepglot/blob/main/README.md) for the full feature list.
+
+v0.12.24 switches reviewed revisions of a German to English page as a whole. The service offers each revision hidden. The plugin stores the complete copy, confirms it with a checksum, and shows it only after a separate activation. One selection per page decides which revision visitors get. It is written before the feed position, so a stopped update can be continued from either record. If the position is lost or damaged, a revision that visitors have already seen stays visible without contacting the service, even if one more record is lost, and WP Rocket stores no German to English pages until the position is restored. Old copies of the page in WP Rocket, W3 Total Cache, and LiteSpeed Cache are purged before the switch. WP Super Cache, CDNs, and other page caches are not purged and can show the previous revision until their copy expires. Only WP Rocket has the write guard. The multilingual sitemap respects Yoast SEO and Ostheimer SEO noindex settings and explicit index overrides; translation and URL synchronization still include these pages. The plugin no longer adds a missing canonical on pages marked noindex. Existing canonicals and language links are preserved. Upgrade the service first, and do not downgrade while a revision is active. Avoid downgrading without one, too: v0.12.23 does not find a single correction that v0.12.24 applied to a text from a group. That text returns to the source language until it is translated again, and stays there if automatic translation is off. Upgrading again restores the correction.
 
 v0.12.23 preserves closing HTML tags inside scripts and styles in every language. Structured data remains available for translation. When a repair reveals a different source string, the plugin uses an exact local translation or keeps the full source. It does not submit these new keys for automatic translation. A missing visible translation still prevents full-page caching. A fallback limited to structured data does not delay page synchronization.
 
@@ -383,8 +385,8 @@ a SHA-256 sidecar next to the ZIP:
 wordpress-plugin/build-zip.sh "$(git rev-parse --verify HEAD)" wordpress-plugin/dist
 ```
 
-For the v0.12.23 package this creates `deepglot-0.12.23.zip` and
-`deepglot-0.12.23.zip.sha256`. Build the same commit into two empty output
+For the v0.12.24 package this creates `deepglot-0.12.24.zip` and
+`deepglot-0.12.24.zip.sha256`. Build the same commit into two empty output
 directories and compare the ZIP hashes when validating a release candidate.
 The `WordPress plugin release` GitHub Actions workflow performs this check on
 `wp-plugin-v*` tags, verifies the tag against the plugin header and stable tag,
