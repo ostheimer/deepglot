@@ -1,7 +1,7 @@
 {
-  "version": "0.12.23",
+  "version": "0.12.24",
   "directoryUrl": "https://wordpress.org/plugins/deepglot/",
-  "downloadUrl": "https://downloads.wordpress.org/plugin/deepglot.0.12.23.zip",
-  "releaseZipUrl": "https://github.com/ostheimer/deepglot/releases/download/wp-plugin-v0.12.23/deepglot-0.12.23.zip",
-  "releaseChecksumUrl": "https://github.com/ostheimer/deepglot/releases/download/wp-plugin-v0.12.23/deepglot-0.12.23.zip.sha256"
+  "downloadUrl": "https://downloads.wordpress.org/plugin/deepglot.0.12.24.zip",
+  "releaseZipUrl": "https://github.com/ostheimer/deepglot/releases/download/wp-plugin-v0.12.24/deepglot-0.12.24.zip",
+  "releaseChecksumUrl": "https://github.com/ostheimer/deepglot/releases/download/wp-plugin-v0.12.24/deepglot-0.12.24.zip.sha256"
 }
