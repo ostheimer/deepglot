@@ -15,6 +15,19 @@ const DEDICATED = [
   { name: "allocation", variable: "DEEPGLOT_ALLOCATION_TEST_DATABASE_URL", matches: /^translation-allocation\.test\.ts$/ },
 ];
 
+/**
+ * Takes every path below tests/integration and returns the files to run. Test
+ * files the run would not pick up (subfolder, other ending) are an error.
+ */
+export function findTestFiles(entries: string[]): string[] {
+  const tests = entries.filter((entry) => /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry));
+  const ignored = tests.filter((entry) => /[/\\]/.test(entry) || !entry.endsWith(".test.ts"));
+  if (ignored.length > 0) {
+    throw new Error(`Only *.test.ts directly in tests/integration is run, not: ${ignored.sort().join(", ")}`);
+  }
+  return tests.sort();
+}
+
 /** Sorts every test file into exactly one group, so that none can be left out. */
 export function planIntegrationRun(
   files: string[],

@@ -711,6 +711,8 @@ delivery can cause a second copy. Verify the actual receipt in the inbox.
 Run the shared-counter integration test only against a fresh, disposable local
 PostgreSQL database with the project schema. Set
 `DEEPGLOT_ALLOCATION_TEST_DATABASE_URL` to that same test database URL.
+The address must use host `127.0.0.1` and a database named like
+`deepglot_…test…` (for example `deepglot_test_allocation`).
 The test refuses existing translation counters and replaces its own rows.
 It uses simulated provider and notification responses.
 

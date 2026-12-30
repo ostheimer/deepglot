@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import test from "node:test";
-import { planIntegrationRun, readTapResult } from "../helpers/integration-groups";
+import { findTestFiles, planIntegrationRun, readTapResult } from "../helpers/integration-groups";
 import { isLocalTestDatabaseUrl, testDatabaseUrl } from "../helpers/test-database";
 
 test("only test databases on 127.0.0.1 pass the guard", () => {
@@ -77,6 +77,13 @@ test("the integration runner fails on GitHub before running without its database
   });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /DEEPGLOT_BUDGET_TEST_DATABASE_URL is not set/);
+});
+
+test("a test file the run would not pick up is an error", () => {
+  assert.deepEqual(findTestFiles(["b.test.ts", "client.php", "sub", "a.test.ts"]), ["a.test.ts", "b.test.ts"]);
+  for (const file of ["sub/a.test.ts", "a.test.tsx", "a.test.mts", "a.test.js", "a.spec.ts"]) {
+    assert.throws(() => findTestFiles(["a.test.ts", file]), (error: Error) => error.message.endsWith(file), file);
+  }
 });
 
 test("skipped and todo tests are found in the report", () => {

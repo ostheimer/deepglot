@@ -121,7 +121,8 @@ jobs:
           for group in budget order allocation; do
             psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE deepglot_test_$group"
             url="postgresql://ci:ci@127.0.0.1:5432/deepglot_test_$group?sslmode=disable"
-            DATABASE_URL="$url" DATABASE_URL_UNPOOLED="$url" npx prisma db push
+            # DEEPGLOT_DATABASE_URL takes precedence in prisma.config.ts.
+            DEEPGLOT_DATABASE_URL="$url" DATABASE_URL="$url" DATABASE_URL_UNPOOLED="$url" npx prisma db push
           done
           psql "postgresql://ci:ci@127.0.0.1:5432/deepglot_test_order" -v ON_ERROR_STOP=1 \
             --single-transaction -f scripts/sql/professional-order-integrity.sql

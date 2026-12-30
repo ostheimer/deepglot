@@ -32,7 +32,10 @@ export function testDatabaseUrl(
   }
   // The address is left out of the message: it may hold a password.
   if (!isLocalTestDatabaseUrl(value)) {
-    throw new Error(`${variable} must point to a deepglot test database on 127.0.0.1`);
+    throw new Error(
+      `${variable} must be postgresql://[user[:password]@]127.0.0.1[:port]/deepglot_…test…[?sslmode=disable], ` +
+      "with _test as its own part of the database name, e.g. deepglot_test_order",
+    );
   }
   return value;
 }

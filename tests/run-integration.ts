@@ -6,11 +6,11 @@ import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { planIntegrationRun, readTapResult } from "./helpers/integration-groups";
+import { findTestFiles, planIntegrationRun, readTapResult } from "./helpers/integration-groups";
 import { isGitHubActions } from "./helpers/test-database";
 
 const directory = path.join("tests", "integration");
-const files = readdirSync(directory).filter((file) => file.endsWith(".test.ts")).sort();
+const files = findTestFiles(readdirSync(directory, { recursive: true, encoding: "utf8" }));
 const groups = planIntegrationRun(files, process.env);
 const reports = mkdtempSync(path.join(tmpdir(), "deepglot-integration-"));
 const total = { tests: 0, skipped: 0, todo: 0 };
