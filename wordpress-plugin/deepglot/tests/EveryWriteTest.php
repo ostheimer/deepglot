@@ -6,6 +6,8 @@
  * after every single change of the storage, and the position is lost at every
  * such moment. EarlierProcessTest looks at the end of a process instead, but
  * loses more records. Issue #513: neither may WP Rocket store the old page then.
+ * Issues #502 and #501: a new key or address ends before any single write, and
+ * nothing of the former project or service stays.
  */
 
 use Deepglot\Api\Client;
@@ -48,13 +50,14 @@ final class EveryWriteDb
     public function delete($table, $where)
     {
         if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value']) return 0;
+        if (!strpos($where['option_name'], 'refresh_lock')) moment('before ' . $where['option_name']);
         unset($GLOBALS['db'][$where['option_name']]);
         return 1;
     }
 }
 $wpdb = new EveryWriteDb();
 $db = $memory = $persistent = $feed = [];
-$atMoment = $atRequest = $failing = null;
+$atMoment = $atRequest = $failing = $refused = null;
 $atWrite = static function (string $name) { moment("before $name"); };
 // A persistent object cache is shared, but each request also remembers what it has read from it.
 $shared = $down = $unknownStatement = $refuseVisible = false;
@@ -81,6 +84,7 @@ function update_option($key, $value, $autoload = null)
 {
     $old = get_option($key, null);
     if ($old === $value || ($old !== null && !isset($GLOBALS['db'][$key]))) return false;
+    if ($GLOBALS['refused'] === $key) return false;
     moment("before $key");
     $GLOBALS['db'][$key] = maybe_serialize($value);
     moment("after $key");
@@ -126,7 +130,7 @@ function wp_cache_delete($key, $group)
 function get_transient($key) { return get_option('_transient_' . $key); }
 function set_transient($key, $value, $ttl) { return update_option('_transient_' . $key, $value); }
 function delete_transient($key) { return delete_option('_transient_' . $key); }
-function add_action($hook, $callback) {}
+function add_action($hook, $callback, $priority = 10, $arguments = 1) { $GLOBALS['hooks'][$hook][$priority][] = $callback; }
 function apply_filters($hook, $value) { return $value; }
 /** The purge of a page announces its address to another cache. Here it stands for the files of WP Rocket. */
 function do_action($hook, $url = null) { if ($hook === 'litespeed_purge_url' && strpos($url, '/en/article/')) $GLOBALS['file'] = null; }
@@ -528,4 +532,217 @@ foreach (['former copy' => $kept[COPY], 'no copy' => null] as $what => $former) 
 }
 $shared = false;
 
-echo "EveryWriteTest: OK ($processes processes, $looks pages)\n";
+// Issues #502 and #501. The site gets the key of another project, or the address of another service.
+/** The purge of the whole site that WP Rocket offers. */
+function rocket_clean_domain() { $GLOBALS['file'] = null; $GLOBALS['purges']++; }
+function doing_action($hook) { return $GLOBALS['early'] && $hook === 'plugins_loaded'; }
+function sanitize_text_field($value) { return trim($value); }
+/** Unlike above, the settings are stored by the plugin itself. */
+$plain = new class extends Options {
+    public function getRoutingMode(): string { return 'SUBDIRECTORY'; }
+    public function isEnabled(): bool { return true; }
+    public function getDomainMappings(): array { return []; }
+    public function getUrlSlugMappings(): array { return []; }
+};
+$refresh = static fn() => elsewhere(static fn() => (new SettingsSync($plain, new Client($plain)))->refreshRuntimeConfig(null, null, true));
+$project = static fn(string $generation): array => ['version' => '2026-12-30T00:00:00.000Z', 'sourceLanguage' => 'de', 'targetLanguages' => ['en', 'fr'],
+    'targetLanguageGenerations' => ['en' => $generation, 'fr' => "$generation-fr"], 'autoRedirect' => false, 'displayAiNotice' => false, 'automaticTranslation' => true];
+/** The next poll and the background run it plans. */
+$next = static function () use ($refresh, $plain): void {
+    $refresh();
+    elsewhere(static fn() => (new SettingsSync($plain, new Client($plain)))->drainCacheInvalidationsInBackground(Client::configurationIdentityForOptions($plain)));
+};
+/** Like the settings page: nothing of the old identity but the languages is kept. */
+$save = static fn(string $key, string $url) => elsewhere(static fn() => update_option(Options::OPTION_KEY,
+    ['api_key' => $key, 'api_base_url' => $url, 'target_languages' => ['en', 'fr'], 'target_language_generations' => [], 'saas_project_version' => ''] + $settings));
+$all = static fn(): array => array_merge($read(), elsewhere(static fn() => [
+    (new TranslationCache())->get('Einzeln', 'de', 'en'), (new TranslationCache())->get('Einzeln', 'de', 'fr')]));
+$end = static function (int $stop, callable $run, callable $check) use (&$atMoment, &$db): ?string {
+    $writes = 0;
+    $ended = null;
+    $atMoment = static function (string $what) use (&$writes, &$ended, &$atMoment, $stop, $check) {
+        $hook = $atMoment;
+        $atMoment = null;
+        $check($what);
+        $atMoment = $hook;
+        if (strpos($what, 'before') === 0 && !strpos($what, 'refresh_lock') && ++$writes === $stop) throw new DomainException($ended = $what);
+    };
+    try { $run(); } catch (DomainException $error) {}
+    $atMoment = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    return $ended;
+};
+$stored = static fn(string $name) => unserialize($GLOBALS['db'][$name] ?? 'a:0:{}');
+$none = array_fill(0, count($uses) + 2, null);
+$prepare('edition');
+$selected = $db;
+$purges = 0;
+$file = null;
+$early = false;
+$serviceGeneration = $project('generation-1');
+$feed = [];
+$refresh();
+elsewhere(static function () { foreach (['en', 'fr'] as $language) (new TranslationCache())->set('Einzeln', 'de', $language, 'Old single value.'); });
+$whole = array_merge($page($a), ['Old single value.', 'Old single value.']);
+checkEvery($all() === $whole, 'Fixture: the old project is incomplete');
+$known = $db;
+$stops = 0;
+$correction = array_replace($none, [17 => 'Corrected by hand.', 37 => 'Corrected by hand.']);
+// An earlier plugin version named no service beside a selection.
+$unnamed = static function () use (&$db, $stored): void {
+    $db[ACTIVE] = serialize(array_map(static fn($entry) => array_diff_key($entry, ['service' => 1]), $stored(ACTIVE)));
+};
+foreach ([
+    'another project' => ['other', 'https://service.invalid', 'generation-2', [9 => $single(9, $source[17], 'Corrected by hand.')], $correction],
+    'another project without events' => ['other', 'https://service.invalid', 'generation-2', [], $none],
+    // The same generation, but the event has a lower number than the one of the edition.
+    'another service' => ['other', 'https://copy.invalid', 'generation-1', [1 => $single(1, $source[17], 'Corrected by hand.')], $correction],
+    'another service, same key' => ['fixture', 'https://copy.invalid', 'generation-1', [1 => $single(1, $source[17], 'Corrected by hand.')], $correction],
+    'the same project' => ['other', 'https://service.invalid', 'generation-1', [], array_merge($page($a), [null, null])],
+] as $name => [$newKey, $address, $generation, $sends, $expected]) {
+    foreach (['', ', updated plugin'] as $updated) {
+        for ($stop = 1, $ended = ''; $ended !== null; $stop++) {
+            [$db, $persistent, $feed] = [$known, [], $sends];
+            if ($updated) $unnamed();
+            $save($newKey, $address);
+            $serviceGeneration = $project($generation);
+            $file = 'page of the old project';
+            $check = static function (string $when) use ($all, $stored, $expected, $generation, $name, $updated, $stop): void {
+                // Until then nobody knows whose key this is.
+                if (!($stored(Options::OPTION_KEY)['target_language_generations'] ?? [])) return;
+                foreach ($all() as $i => $value) checkEvery($value === null || $value === $expected[$i], "$name$updated, end before write $stop, $when: '$value'");
+            };
+            $ended = $end($stop, $refresh, $check);
+            $check('ended');
+            for ($i = 0; $i < 2; $i++) $next();
+            checkEvery($all() === $expected, "$name$updated, ended before write $stop ($ended): " . json_encode(array_diff_assoc($all(), $expected)));
+            checkEvery($file === null, "$name$updated, ended before write $stop ($ended): Rocket serves a page of the old project");
+            checkEvery(!isset($db['deepglot_page_purge_pending']), 'The purge never ends');
+            $before = $purges;
+            $refresh();
+            checkEvery($purges === $before, "$name: purged again without a change");
+            $stops++;
+        }
+        checkEvery($stop > 4, "$name: no write was reached");
+    }
+}
+checkEvery(isset(unserialize($selected[ACTIVE])['/en/article/']['service']), 'A selection names no service');
+
+// The purge waits for init, but the process ends before. The next one makes up for it.
+[$db, $feed, $serviceGeneration, $early, $file] = [$known, [], $project('generation-2'), true, 'page of the old project'];
+$save('other', 'https://service.invalid');
+$refresh();
+$early = false;
+checkEvery($file !== null && $all() === $none, 'Fixture: the purge did not wait');
+$refresh();
+checkEvery($file === null, 'Rocket still serves a page of the old project');
+
+// The purge waits for init. Before, another process changes to a third project: its own purge has
+// already run, or is still pending as well. The first process has its own memory of the storage.
+foreach ([false, true] as $shared) foreach ([false, true] as $pending) {
+    [$db, $persistent, $feed, $serviceGeneration, $hooks] = [$known, [], [], $project('generation-2'), []];
+    $label = 'Two changes' . ($shared ? ', object cache' : '') . ($pending ? ', both purges pending' : '');
+    $save('other', 'https://service.invalid');
+    elsewhere(static function () use ($plain, $project, $save, $refresh, $pending, $label, &$early, &$serviceGeneration, &$hooks, &$file) {
+        $early = true;
+        (new SettingsSync($plain, new Client($plain)))->refreshRuntimeConfig(null, null, true);
+        $mine = $hooks['init'];
+        elsewhere(static fn() => (new TranslationCache())->set('Einzeln', 'de', 'en', 'Of the second project.'));
+        $serviceGeneration = $project('generation-3');
+        $save('third', 'https://service.invalid');
+        $early = $pending;
+        $refresh();
+        $early = false;
+        ksort($mine);
+        foreach ($mine as $callbacks) foreach ($callbacks as $callback) $callback();
+        // A slow request stores its old page now. Only the pending purge removes it.
+        $file = 'page of the second project';
+    });
+    checkEvery($all() === $none, "$label: " . json_encode(array_filter($all())));
+    $refresh();
+    checkEvery($all() === $none && ($file === null) === $pending, "$label: the newer purge was " . ($pending ? 'forgotten' : 'repeated'));
+}
+$shared = false;
+
+// A poll has read the epochs and waits for the service until its lease expires. Meanwhile the key changes to another project and back.
+foreach ([false, true] as $shared) {
+    [$db, $persistent, $feed] = [$known, [], []];
+    $label = 'Two changes during a poll' . ($shared ? ', object cache' : '');
+    $save('fixture', 'https://service.invalid');
+    $overtaken = $latest = null;
+    $atRequest = static function () use (&$atRequest, &$db, &$persistent, &$serviceGeneration, &$overtaken, &$latest, $project, $save, $refresh, $stored) {
+        $atRequest = null;
+        $overtaken = array_key_exists(TranslationCache::LANGUAGE_EPOCHS_OPTION, $GLOBALS['memory']);
+        foreach (['other' => 'generation-2', 'fixture' => 'generation-1'] as $newKey => $generation) {
+            unset($db['deepglot_runtime_refresh_lock'], $persistent['deepglot_runtime_refresh_lock']);
+            $save($newKey, 'https://service.invalid');
+            $serviceGeneration = $project($generation);
+            $refresh();
+            if ($newKey === 'other') elsewhere(static fn() => (new TranslationCache())->set('Einzeln', 'de', 'en', 'Of the other project.'));
+        }
+        $latest = $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+    };
+    $refresh();
+    checkEvery($overtaken === true, "$label: the epochs were not read before");
+    checkEvery(!in_array('Of the other project.', $all(), true), "$label: a text of the other project is back");
+    foreach ($latest as $language => $epoch) checkEvery($stored(TranslationCache::LANGUAGE_EPOCHS_OPTION)[$language] >= $epoch, "$label: an epoch went back");
+    unset($db['deepglot_runtime_refresh_lock']);
+}
+$shared = false;
+
+// The database refuses the settings: visitors try again only after a while, not with every request.
+[$db, $feed, $serviceGeneration] = [$known, [], $project('generation-2')];
+$save('other', 'https://service.invalid');
+$refused = Options::OPTION_KEY;
+$visit = static fn() => elsewhere(static fn() => (new SettingsSync($plain, new Client($plain)))->maybeRefreshRuntimeConfig());
+$visit();
+$epochs = $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+for ($i = 0; $i < 3; $i++) $visit();
+checkEvery($epochs && $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION) === $epochs, 'Refused settings: every request retires all texts');
+$refused = null;
+delete_transient('deepglot_runtime_refresh_backoff');
+$visit();
+checkEvery($all() === $none && $stored(Options::OPTION_KEY)['target_language_generations'], 'Refused settings: not made up for');
+
+// The texts cannot be retired: the new generation is not named either.
+[$db, $feed, $serviceGeneration, $refused] = [$known, [], $project('generation-2'), TranslationCache::LANGUAGE_EPOCHS_OPTION];
+$save('other', 'https://service.invalid');
+checkEvery(is_wp_error($refresh()) && !$stored(Options::OPTION_KEY)['target_language_generations'], 'The generation was stored without retiring the texts');
+$refused = null;
+$refresh();
+checkEvery($all() === $none, 'Not made up for');
+
+// There and back. What the other project or service sent in between never appears.
+foreach ([['other', 'https://service.invalid', 'generation-2'], ['other', 'https://copy.invalid', 'generation-1']] as [$newKey, $address, $generation]) {
+    $db = $known;
+    $save($newKey, $address);
+    [$feed, $serviceGeneration] = [[9 => $single(9, $source[17], 'Of the other one.')], $project($generation)];
+    $next();
+    checkEvery($read()[17] === 'Of the other one.', "$address: correction not visible");
+    $save('fixture', 'https://service.invalid');
+    [$feed, $serviceGeneration] = [[2 => $switch(2, $a, $idA)], $project('generation-1')];
+    for ($i = 0; $i < 3; $i++) {
+        $i ? $next() : $refresh();
+        foreach ($read() as $at => $value) checkEvery($value === null || $value === $page($a)[$at], "$address, back again: '$value'");
+    }
+    checkEvery($read() === $page($a), "$address, back again: incomplete");
+}
+
+// Only the plugin is updated: every page stays the same, also before each write and if the position is lost.
+// Earlier versions did not always name the service of the position either.
+$bare = serialize(array_diff_key(unserialize($known[CURSOR]), ['service' => 1, 'blockGeneration' => 1]));
+foreach ([$known, [CURSOR => $bare, COPY => $bare] + $known] as $begin) for ($stop = 1, $ended = ''; $ended !== null; $stop++) {
+    [$db, $feed, $serviceGeneration] = [$begin, [], $project('generation-1')];
+    $unnamed();
+    $same = static function (string $when) use ($all, $whole): void { checkEvery($all() === $whole, "Updated plugin, $when: the page changed"); };
+    $before = $purges;
+    $same('at first');
+    $ended = $end($stop, $refresh, $same);
+    $refresh();
+    $same('afterwards');
+    checkEvery($purges === $before && isset($stored(ACTIVE)['/en/article/']['service']), 'Updated plugin: purged, or the service is not named');
+    unset($db[CURSOR]);
+    checkEvery($read() === $page($a), 'Updated plugin: the edition is gone with the position');
+}
+
+echo "EveryWriteTest: OK ($processes processes, $looks pages, $stops interrupted new keys or addresses)\n";

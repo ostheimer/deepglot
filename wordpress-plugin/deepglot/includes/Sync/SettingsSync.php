@@ -19,6 +19,9 @@ class SettingsSync
     private const RUNTIME_REFRESH_FAILURE_BACKOFF = 60;
     private const CACHE_INVALIDATION_CURSOR_OPTION = 'deepglot_url_cache_invalidation_cursor';
     private const CACHE_INVALIDATION_DRAIN_HOOK = 'deepglot_drain_cache_invalidations';
+    private const LANGUAGE_EPOCHS_OPTION = 'deepglot_language_cache_epochs';
+    /** Page caches were not purged yet since the change with this token. */
+    private const PURGE_PENDING_OPTION = 'deepglot_page_purge_pending';
     private const MAX_BACKGROUND_INVALIDATION_PAGES = 2;
 
     /** In-process fallback for isolated callers without WordPress option storage. */
@@ -282,38 +285,39 @@ class SettingsSync
         $previousSettings = get_option(Options::OPTION_KEY, []);
         $previousSettings = is_array($previousSettings) ? $previousSettings : [];
         $previousMedia = get_option(Options::MEDIA_REPLACEMENTS_OPTION_KEY, []);
+        // First retire the stored texts, then name the new language generation.
+        // After an interruption in between the next run still sees the change
+        // and repeats it. In the other order it would never notice, and texts of
+        // another project would stay.
+        $expectedSettings = $previousSettings;
+        if ($identity === Client::configurationIdentityFor(
+            (string) ($previousSettings['api_key'] ?? ''), (string) ($previousSettings['api_base_url'] ?? Options::defaults()['api_base_url'])
+        )) $expectedSettings = $this->options->withRuntimeProject($previousSettings, $runtimeConfig);
+        $invalidatedTargets = $this->retireLanguages($previousSettings, $expectedSettings);
+        if ($invalidatedTargets === null) {
+            return new \WP_Error('deepglot_epoch_not_stored', 'The database refused to store the language state.');
+        }
         $applied = $this->options->applyRuntimeConfig($runtimeConfig, $fetchKey, $fetchBaseUrl);
 
         if ($applied) {
             $currentSettings = get_option(Options::OPTION_KEY, []);
             $currentSettings = is_array($currentSettings) ? $currentSettings : [];
-            $removedTargets = array_diff(
-                (array) ($previousSettings['target_languages'] ?? []),
-                (array) ($currentSettings['target_languages'] ?? [])
-            );
-            $previousGenerations = (array) ($previousSettings['target_language_generations'] ?? []);
-            $currentGenerations = (array) ($currentSettings['target_language_generations'] ?? []);
-            $changedGenerations = [];
-            foreach ((array) ($currentSettings['target_languages'] ?? []) as $target) {
-                if (isset($currentGenerations[$target]) && ($previousGenerations[$target] ?? null) !== $currentGenerations[$target]) {
-                    $changedGenerations[] = $target;
-                }
-            }
-            $invalidatedTargets = array_unique(array_merge($removedTargets, $changedGenerations));
-            if ($invalidatedTargets !== []) {
-                $epochs = get_option('deepglot_language_cache_epochs', []);
-                $epochs = is_array($epochs) ? $epochs : [];
-                foreach ($invalidatedTargets as $removedTarget) {
-                    $epochs[$removedTarget] = max(0, (int) ($epochs[$removedTarget] ?? 0)) + 1;
-                }
-                update_option('deepglot_language_cache_epochs', $epochs, false);
-            }
+            // Only what the announced change did not cover.
+            $invalidatedTargets = array_unique(array_merge($invalidatedTargets, $this->retireLanguages($expectedSettings, $currentSettings) ?? []));
+            $pending = class_exists(TranslationBlocks::class) ? TranslationBlocks::stored(self::PURGE_PENDING_OPTION) : null;
+            $purge = is_string($pending);
             foreach (['source_language', 'target_languages', 'visible_target_languages', 'automatic_target_languages', 'target_language_generations', 'automatic_translation'] as $runtimeKey) {
-                if (($previousSettings[$runtimeKey] ?? null) !== ($currentSettings[$runtimeKey] ?? null)) {
-                    $this->purgeMediaPageCaches();
-                    break;
-                }
+                $purge = $purge || ($previousSettings[$runtimeKey] ?? null) !== ($currentSettings[$runtimeKey] ?? null);
             }
+            if ($purge) {
+                $this->purgeMediaPageCaches();
+                if (is_string($pending)) $this->finishPurge($pending);
+            }
+        } elseif ($invalidatedTargets !== []
+            && $identity === Client::configurationIdentityFor($this->options->getApiKey(), $this->options->getApiBaseUrl())) {
+            // Every attempt retires the texts again. Visitors therefore wait
+            // before the next one, unless the key or address has just changed.
+            return new \WP_Error('deepglot_settings_not_stored', 'The database refused to store the runtime settings.');
         }
 
         if ($previousMedia !== get_option(Options::MEDIA_REPLACEMENTS_OPTION_KEY, [])) {
@@ -383,6 +387,45 @@ class SettingsSync
         }
 
         return $runtimeConfig;
+    }
+
+    /**
+     * Make all stored texts of removed languages and replaced language
+     * generations unreadable.
+     *
+     * @return string[]|null The languages, null if this could not be stored.
+     */
+    private function retireLanguages(array $from, array $to): ?array
+    {
+        $targets = array_diff((array) ($from['target_languages'] ?? []), (array) ($to['target_languages'] ?? []));
+        foreach ((array) ($to['target_languages'] ?? []) as $target) {
+            $generation = $to['target_language_generations'][$target] ?? null;
+            if ($generation !== null && ($from['target_language_generations'][$target] ?? null) !== $generation) $targets[] = $target;
+        }
+        $targets = array_values(array_unique($targets));
+        if ($targets === []) return [];
+        // Stored pages still hold these texts until the purge that follows. An
+        // interruption right after this only causes one needless purge.
+        if (class_exists(TranslationBlocks::class)
+            && !TranslationBlocks::write(self::PURGE_PENDING_OPTION, $this->createRuntimeRefreshLockToken())) return null;
+        // This request may have read them before it waited for the service.
+        if (class_exists(TranslationCache::class)) TranslationCache::forget(self::LANGUAGE_EPOCHS_OPTION);
+        $epochs = get_option(self::LANGUAGE_EPOCHS_OPTION, []);
+        $epochs = is_array($epochs) ? $epochs : [];
+        foreach ($targets as $target) $epochs[$target] = max(0, (int) ($epochs[$target] ?? 0)) + 1;
+        update_option(self::LANGUAGE_EPOCHS_OPTION, $epochs, false);
+        return get_option(self::LANGUAGE_EPOCHS_OPTION, []) === $epochs ? $targets : null;
+    }
+
+    /**
+     * Forget the pending purge once it has run, which may be only at init. By
+     * then another process may have announced a newer one, which stays.
+     */
+    private function finishPurge(string $token): void
+    {
+        $finish = fn(): bool => $this->compareAndDeleteOption(self::PURGE_PENDING_OPTION, $token);
+        if (function_exists('doing_action') && doing_action('plugins_loaded')) add_action('init', $finish, 1, 0);
+        else $finish();
     }
 
     private function applyAndSchedule(array $batch, string $identity, string $cursor, $probe = null): void
@@ -667,6 +710,11 @@ class SettingsSync
      */
     private function compareAndDeleteRuntimeRefreshLock(string $lockToken): bool
     {
+        return $this->compareAndDeleteOption(self::RUNTIME_REFRESH_LOCK_OPTION, $lockToken);
+    }
+
+    private function compareAndDeleteOption(string $name, string $value): bool
+    {
         global $wpdb;
 
         if (
@@ -682,8 +730,8 @@ class SettingsSync
         $deleted = $wpdb->delete(
             $wpdb->options,
             [
-                'option_name' => self::RUNTIME_REFRESH_LOCK_OPTION,
-                'option_value' => $lockToken,
+                'option_name' => $name,
+                'option_value' => $value,
             ],
             ['%s', '%s']
         );
@@ -693,7 +741,7 @@ class SettingsSync
         }
 
         if (function_exists('wp_cache_delete')) {
-            wp_cache_delete(self::RUNTIME_REFRESH_LOCK_OPTION, 'options');
+            wp_cache_delete($name, 'options');
             wp_cache_delete('alloptions', 'options');
         }
 
