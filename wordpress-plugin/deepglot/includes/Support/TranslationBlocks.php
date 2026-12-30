@@ -415,6 +415,7 @@ final class TranslationBlocks
     private static function keepCopy(array $record): void
     {
         if (!$record) return;
+        TranslationEditions::nameService($record);
         $settings = get_option(Options::OPTION_KEY, []);
         // Name the service of a group that an older version stored. See adopt().
         if (isset($record['blockGeneration'], $record['identity']) && !isset($record['service'])

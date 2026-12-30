@@ -1372,6 +1372,13 @@ class Options
             : '';
     }
 
+    /** The given settings with the languages this runtime answer is going to store. */
+    public function withRuntimeProject(array $settings, array $runtimeConfig): array
+    {
+        $this->applyRuntimeProjectSettings($settings, $runtimeConfig['project'] ?? null);
+        return $settings;
+    }
+
     /**
      * Applies one complete, versioned project snapshot from runtime-config.
      * Malformed, internally inconsistent or older snapshots are ignored as a

@@ -194,12 +194,33 @@ final class TranslationEditions
         return true;
     }
 
-    /** @return array<string, array> Those of the current language generation. */
+    /** A copy of the service at another address counts its events differently. Older plugin versions named no service. */
+    private static function ofService(array $entry): bool
+    {
+        return !isset($entry['service']) || $entry['service'] === TranslationBlocks::service();
+    }
+
+    /**
+     * Name the service of selections an older plugin version stored. They
+     * belong to the one of the position. Only for the owner of the writer lock.
+     */
+    public static function nameService(array $record): void
+    {
+        $service = $record['service'] ?? (self::readable($record) ? TranslationBlocks::service() : null);
+        $rows = $next = self::rows();
+        foreach ($next as $path => $entry) {
+            // An undecided switch is settled first.
+            if ($service !== null && !array_key_exists('before', $entry)) $next[$path] += ['service' => $service];
+        }
+        if ($next !== $rows) TranslationBlocks::write(self::ACTIVE, $next, $record);
+    }
+
+    /** @return array<string, array> Those of the current service and language generation. */
     private static function active($record): array
     {
         $entries = self::entries($record);
         $generation = $entries ? TranslationBlocks::englishGeneration() : null;
-        return $generation ? array_filter($entries, static fn($entry) => ($entry['generation'] ?? null) === $generation) : [];
+        return $generation ? array_filter($entries, static fn($entry) => ($entry['generation'] ?? null) === $generation && self::ofService($entry)) : [];
     }
 
     /**
@@ -213,7 +234,7 @@ final class TranslationEditions
         // The copy also holds the texts of the page that did not change.
         $copy = self::copy($id);
         $keys = array_unique(array_map('strval', array_merge($digests, array_keys($copy['texts'] ?? []))));
-        $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site(),
+        $active[$path] = ['id' => $id, 'event' => $event, 'last' => $event, 'site' => self::site(), 'service' => TranslationBlocks::service(),
             'generation' => TranslationBlocks::englishGeneration(), 'keys' => implode('', $keys), 'edits' => [],
             'before' => $active[$path] ?? null];
         return TranslationBlocks::write(self::ACTIVE, $active);
@@ -228,7 +249,10 @@ final class TranslationEditions
     public static function edit(array $edits): bool
     {
         $entries = $next = self::entries(TranslationBlocks::record());
+        $generation = $next ? TranslationBlocks::englishGeneration() : null;
         foreach ($next as $path => $entry) {
+            // Events of another project or service say nothing about this selection.
+            if (!self::ofService($entry) || ($generation !== null && ($entry['generation'] ?? null) !== $generation)) continue;
             foreach ($edits as $digest => [$event, $value]) {
                 [$last, $known] = $entry['edits'][$digest] ?? [0, false];
                 // A replayed event may come without its value. Keep the known one.
