@@ -552,6 +552,8 @@ class SettingsSync
                     || count($data['paths']) > 100) return false;
                 if ($data['sourceLang'] === $this->options->getSourceLanguage()
                     && in_array($target, $this->options->getTargetLanguages(), true)) {
+                    // Never readable as a value. Refuse it before anything is visible.
+                    if (preg_match('/\A[\p{Z}\s]*\z/u', $data['value']) === 1) return false;
                     $replacements[$digest] = $entry;
                     foreach ($data['paths'] as $path) {
                         if (is_string($path) && $path !== '') $paths[$target][] = $path;
@@ -586,24 +588,39 @@ class SettingsSync
                 $edits[$entry['cacheKey']] = [(int) $entry['id'], is_string($value) ? base64_encode($value) : false];
             }
             $digests = array_column($batch['entries'], 'cacheKey');
-            if (!TranslationBlocks::announceEdits($prior, $digests)) return false;
-            if (!TranslationEditions::edit($edits)) return false;
-            $receipt = TranslationBlocks::markReplay($receipt);
-            $cache = new TranslationCache();
-            if (!$cache->applyDigests($digests, $replacements, $receipt)) return false;
+            $select = static fn() => TranslationEditions::edit($edits, (int) $nextCursor);
+            $store = static fn() => (new TranslationCache())->applyDigests($digests, $replacements, $receipt);
             if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {
-                // Publish later single edits before removing cached HTML. Keep
-                // the old cursor until purge succeeds so a retry is harmless.
-                $receipt['blocks'] = array_diff_key(TranslationBlocks::values($prior), array_flip($digests));
+                // Later single edits become visible like a group, with one commit
+                // of the position. A text of a group therefore stays in the
+                // position with its new value. Keep the old cursor until purge
+                // succeeds so a retry is harmless.
+                $known = TranslationBlocks::values($prior);
+                $receipt['blocks'] = array_diff_key($known, array_flip($digests));
+                foreach ($edits as $digest => [, $value]) {
+                    if ($value !== false && isset($replacements[$digest], $known[$digest])) $receipt['blocks'][$digest] = $value;
+                }
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
                 foreach (['blockGeneration', 'service', 'site'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
-                $visible = $receipt;
-                $visible['cursor'] = $cursor;
-                return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths);
+                $receipt = TranslationBlocks::markReplay($receipt);
+                // All other texts change with their single value. Until that is done, Rocket stores no page.
+                $visible = ['cursor' => $cursor, 'switching' => true] + $receipt;
+                return TranslationBlocks::publish($prior, $visible, $receipt, $this->options, $paths, [], $select, $store);
             }
+            // Without a group the text changes with its single value. If this
+            // ends before the position names it, Rocket must not store a page
+            // that a slow request has rendered with the old text.
+            if ($paths && $prior) {
+                $switching = ['switching' => true] + $prior;
+                if (!TranslationBlocks::commit($prior, $switching)) return false;
+                $prior = $switching;
+            }
+            if (!TranslationBlocks::announceEdits($prior, $digests) || !$select()) return false;
+            $receipt = TranslationBlocks::markReplay($receipt);
+            if (!$store()) return false;
             if ($paths && function_exists('get_site_url')
                 && !(new TranslationPageCache($this->options))->purge($paths)) return false;
-            return TranslationBlocks::commit($prior, $receipt);
+            return TranslationBlocks::commit($prior, $receipt) && TranslationEditions::settle($receipt);
         }
         return true;
     }

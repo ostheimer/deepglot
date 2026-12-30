@@ -495,6 +495,35 @@ test("texts of an earlier group are refused before anything is stored", options,
   await f.page("observe", first);
 });
 
+test("a group after an active edition may only share a text the edition did not change", options, async t => {
+  const f = await fixture(t);
+  const { publishBlock } = await import("@/lib/wordpress-block");
+  const { a } = await f.stageBoth();
+  await f.receive();
+  await f.activate(a);
+  await f.apply(shownFirst);
+  await f.poll();
+  const other = "/en/other/";
+  const own = await f.db.translation.create({ data: { projectId: f.projectId, originalText: "Nur dort", translatedText: "Only there",
+    originalHash: computeTranslationHash("Nur dort", "de", "en"), source: "OPENAI", langFrom: "de", langTo: "en", wordCount: 2,
+    contexts: { create: { urlPath: other } } } });
+  const [rose, , , , edge] = await f.rows();
+  /** Every group starts with "prepare". Later steps need this first event. */
+  const prepare = async (name: string, ids: string[], writes: string[]) => {
+    const contexts = await Promise.all(ids.map(async translationId => [f.digest((await f.db.translationContext.findMany({
+      where: { translationId } })).map(context => context.urlPath).sort())]));
+    const cacheKey = "block1:" + sha256(name);
+    const stored = await f.db.$transaction(tx => publishBlock(tx, f.projectId, cacheKey, { stage: "prepare", path: other, ids, writes, contexts,
+      client: sha256("client"), site: sha256("site"), intent: sha256(name) }));
+    assert.equal(await f.db.urlCacheInvalidation.count({ where: { projectId: f.projectId, cacheKey } }), stored ? 1 : 0);
+    return stored;
+  };
+  assert.equal(await prepare("changes a text the edition changed", [own.id, rose.id], [own.id, rose.id]), false);
+  assert.equal(await prepare("changes a text the edition only shows", [own.id, edge.id], [own.id, edge.id]), false);
+  assert.equal(await prepare("only shows a text the edition changed", [own.id, rose.id], [own.id]), false);
+  assert.equal(await prepare("shares a text nobody changed", [own.id, edge.id], [own.id]), true);
+});
+
 test("an installation that loses its state before the first confirmation never gets the replaced text back", options, async t => {
   const f = await fixture(t);
   const { updateProjectTranslationContent } = await import("@/lib/translation-workflow");

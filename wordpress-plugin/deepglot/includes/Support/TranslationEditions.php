@@ -158,7 +158,9 @@ final class TranslationEditions
      * the position does. Only if the copy is lost as well, the selection counts
      * by itself: the page may have been seen. A position that is still marked
      * as switching says that it was not, also without an identity (first
-     * event) or after a new key.
+     * event) or after a new key. Later edits are decided in the same way.
+     * Their batch is named separately ("pending"), and without any group only
+     * the cursor of the position names it.
      *
      * @return array<string, array>
      */
@@ -168,14 +170,16 @@ final class TranslationEditions
         foreach (self::rows() as $path => $entry) {
             if (array_key_exists('before', $entry)) {
                 $before = $entry['before'];
-                unset($entry['before']);
+                $pending = $entry['pending'] ?? null;
+                unset($entry['before'], $entry['pending']);
                 // This request may have found no position before the switch began.
                 if (!isset($record['switching']) && !self::readable($record)) {
                     $record = TranslationBlocks::committed();
                     // Found now: it may be newer than the selections read before.
                     if (isset($record['switching']) || self::readable($record)) return self::entries($record);
                 }
-                if (($record['selected'] ?? null) !== $entry['event']
+                if (($record['selected'] ?? null) !== ($pending ?? $entry['event'])
+                    && ($pending === null || (int) ($record['cursor'] ?? 0) !== $pending)
                     && (isset($record['switching']) || self::readable($record))) $entry = $before;
             }
             if (is_array($entry)) $entries[$path] = $entry;
@@ -241,12 +245,14 @@ final class TranslationEditions
     }
 
     /**
-     * A copy never changes, so a later single edit is kept beside it.
+     * A copy never changes, so a later single edit is kept beside it. Like a
+     * selection it has no effect before the commit that names its batch.
      *
      * @param array<string, array{int, string|bool}> $edits Digest => event and
      *        value: Base64 text, true for the source, false if it is only known to be outdated.
+     * @param int $pending Last event of the batch.
      */
-    public static function edit(array $edits): bool
+    public static function edit(array $edits, int $pending): bool
     {
         $entries = $next = self::entries(TranslationBlocks::record());
         $generation = $next ? TranslationBlocks::englishGeneration() : null;
@@ -261,6 +267,7 @@ final class TranslationEditions
                 $next[$path]['edits'][$digest] = [$event, $value];
                 $next[$path]['last'] = max($next[$path]['last'], $event);
             }
+            if ($next[$path] !== $entry) $next[$path] += ['before' => $entry, 'pending' => $pending];
         }
         return $next === $entries || TranslationBlocks::write(self::ACTIVE, $next);
     }

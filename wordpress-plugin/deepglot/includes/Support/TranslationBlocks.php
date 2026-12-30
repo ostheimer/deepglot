@@ -59,7 +59,7 @@ final class TranslationBlocks
     public static function values(array $record, ?array $keys = null): array
     {
         if (isset($record['announced'])) {
-            // These were just being replaced. Their new values may already have been seen.
+            // An earlier plugin version was just replacing these. Their new values may already have been seen.
             $digests = array_flip((array) $record['announced']);
             unset($record['announced']);
             return array_diff_key(self::values($record, $keys), $digests);
@@ -514,8 +514,8 @@ final class TranslationBlocks
     }
 
     /**
-     * Single edits are stored before the position names them. If it is lost in
-     * between, pages may already show an edit. The copy therefore lists them,
+     * Without a group, single edits are stored before the position names them.
+     * If it is lost in between, pages may already show an edit. The copy therefore lists them,
      * so that a restored position does not bring the replaced text back.
      */
     public static function announceEdits(array $prior, array $digests): bool
@@ -580,9 +580,13 @@ final class TranslationBlocks
      * Do not acknowledge a purge that an older Rocket writer could undo.
      * Once the group is visible, its superseded single values are only a
      * hazard: a lost or damaged group must become a miss, never an old text.
+     *
+     * @param callable|null $select Stores beside the editions what this commit makes visible.
+     * @param callable|null $store  Replaces single values, only after the commit.
      */
     public static function publish(
-        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = [], ?callable $select = null
+        array $prior, array $visible, array $finished, Options $options, array $paths, array $superseded = [],
+        ?callable $select = null, ?callable $store = null
     ): bool {
         $known = self::fences();
         // Groups stored by an older plugin version have no token yet, even if a list exists.
@@ -593,7 +597,7 @@ final class TranslationBlocks
             ? array_map('strval', array_keys($finished['blocks'] + array_flip($superseded))) : $changed);
         $visible['fence'] = $finished['fence'] = $fence;
         if (!self::pack($prior, $visible, $finished)) return false;
-        if (!$superseded) {
+        if (!$superseded && !$select) {
             if (!self::commit($prior, $visible)) return false;
         } else {
             // Rocket serves a stored page before WordPress starts. Remove the old
@@ -605,7 +609,7 @@ final class TranslationBlocks
             // event. From the first visible text on, a lost position or a
             // damaged group page can therefore only lead to the same edition.
             if ($select) $visible['selected'] = (int) $finished['cursor'];
-            if (($paths && !(new TranslationPageCache($options))->purge($paths, true))
+            if (($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded))
                 || !self::announceOwner() || ($select && !$select($prior))
                 || !self::commit($switching, $visible)) {
                 // Not visible: a later loss must not bring this edition up. Until
@@ -632,6 +636,7 @@ final class TranslationBlocks
         if (self::stored(self::FENCE_COPY) !== $fence) return false;
         if ($select && !TranslationEditions::settle($visible)) return false;
         if ($superseded && !(new TranslationCache())->deleteByDigests($superseded)) return false;
+        if ($store && !$store()) return false;
         if ($paths && !(new TranslationPageCache($options))->purge($paths, (bool) $superseded)) return false;
         return self::commit($visible, $finished);
     }
@@ -802,15 +807,14 @@ final class TranslationBlocks
         unset($next['resumeGeneration']);
         unset($next['blockReceipt'], $next['switching'], $next['selected']);
         $digests = array_map('strval', array_keys($changes));
-        if ($edition === null && !TranslationEditions::edit(
-            array_map(static fn($value) => [(int) $id, $value], $changes)
-        )) return false;
         $next = self::markReplay(['cursor' => $id] + $next);
         $finished = $next;
         $next['cursor'] = $cursor;
         $finished['blockReceipt'] = $block['receipt'];
         return self::publish($prior, $next, $finished, $options, ['en' => array_values(array_unique($paths))], $digests,
-            $edition === null ? null : static fn(array $record) => TranslationEditions::select($edition, $path, (int) $id, $digests, $record));
+            $edition === null
+                ? static fn() => TranslationEditions::edit(array_map(static fn($value) => [(int) $id, $value], $changes), (int) $id)
+                : static fn(array $record) => TranslationEditions::select($edition, $path, (int) $id, $digests, $record));
     }
 
     /** Until a replay has caught up, readers use the copies of the selected editions. */
