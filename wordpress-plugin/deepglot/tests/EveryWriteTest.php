@@ -50,6 +50,7 @@ final class EveryWriteDb
     public function delete($table, $where)
     {
         if (($GLOBALS['db'][$where['option_name']] ?? null) !== $where['option_value']) return 0;
+        if (!strpos($where['option_name'], 'refresh_lock')) moment('before ' . $where['option_name']);
         unset($GLOBALS['db'][$where['option_name']]);
         return 1;
     }
@@ -129,7 +130,7 @@ function wp_cache_delete($key, $group)
 function get_transient($key) { return get_option('_transient_' . $key); }
 function set_transient($key, $value, $ttl) { return update_option('_transient_' . $key, $value); }
 function delete_transient($key) { return delete_option('_transient_' . $key); }
-function add_action($hook, $callback) {}
+function add_action($hook, $callback, $priority = 10, $arguments = 1) { $GLOBALS['hooks'][$hook][$priority][] = $callback; }
 function apply_filters($hook, $value) { return $value; }
 /** The purge of a page announces its address to another cache. Here it stands for the files of WP Rocket. */
 function do_action($hook, $url = null) { if ($hook === 'litespeed_purge_url' && strpos($url, '/en/article/')) $GLOBALS['file'] = null; }
@@ -574,6 +575,7 @@ $end = static function (int $stop, callable $run, callable $check) use (&$atMome
 $stored = static fn(string $name) => unserialize($GLOBALS['db'][$name] ?? 'a:0:{}');
 $none = array_fill(0, count($uses) + 2, null);
 $prepare('edition');
+$selected = $db;
 $purges = 0;
 $file = null;
 $early = false;
@@ -615,7 +617,7 @@ foreach ([
             for ($i = 0; $i < 2; $i++) $next();
             checkEvery($all() === $expected, "$name$updated, ended before write $stop ($ended): " . json_encode(array_diff_assoc($all(), $expected)));
             checkEvery($file === null, "$name$updated, ended before write $stop ($ended): Rocket serves a page of the old project");
-            checkEvery(!isset($stored(TranslationCache::LANGUAGE_EPOCHS_OPTION)['__purge']), 'The purge never ends');
+            checkEvery(!isset($db['deepglot_page_purge_pending']), 'The purge never ends');
             $before = $purges;
             $refresh();
             checkEvery($purges === $before, "$name: purged again without a change");
@@ -624,7 +626,7 @@ foreach ([
         checkEvery($stop > 4, "$name: no write was reached");
     }
 }
-checkEvery(isset(unserialize($known[ACTIVE])['/en/article/']['service']), 'A selection names no service');
+checkEvery(isset(unserialize($selected[ACTIVE])['/en/article/']['service']), 'A selection names no service');
 
 // The purge waits for init, but the process ends before. The next one makes up for it.
 [$db, $feed, $serviceGeneration, $early, $file] = [$known, [], $project('generation-2'), true, 'page of the old project'];
@@ -634,6 +636,47 @@ $early = false;
 checkEvery($file !== null && $all() === $none, 'Fixture: the purge did not wait');
 $refresh();
 checkEvery($file === null, 'Rocket still serves a page of the old project');
+
+// The purge waits for init. Before, another process changes to a third project: its own purge has
+// already run, or is still pending as well. The first process has its own memory of the storage.
+foreach ([false, true] as $shared) foreach ([false, true] as $pending) {
+    [$db, $persistent, $feed, $serviceGeneration, $hooks] = [$known, [], [], $project('generation-2'), []];
+    $label = 'Two changes' . ($shared ? ', object cache' : '') . ($pending ? ', both purges pending' : '');
+    $save('other', 'https://service.invalid');
+    elsewhere(static function () use ($plain, $project, $save, $refresh, $pending, $label, &$early, &$serviceGeneration, &$hooks, &$file) {
+        $early = true;
+        (new SettingsSync($plain, new Client($plain)))->refreshRuntimeConfig(null, null, true);
+        $mine = $hooks['init'];
+        elsewhere(static fn() => (new TranslationCache())->set('Einzeln', 'de', 'en', 'Of the second project.'));
+        $serviceGeneration = $project('generation-3');
+        $save('third', 'https://service.invalid');
+        $early = $pending;
+        $refresh();
+        $early = false;
+        ksort($mine);
+        foreach ($mine as $callbacks) foreach ($callbacks as $callback) $callback();
+        // A slow request stores its old page now. Only the pending purge removes it.
+        $file = 'page of the second project';
+    });
+    checkEvery($all() === $none, "$label: " . json_encode(array_filter($all())));
+    $refresh();
+    checkEvery($all() === $none && ($file === null) === $pending, "$label: the newer purge was " . ($pending ? 'forgotten' : 'repeated'));
+}
+$shared = false;
+
+// The database refuses the settings: visitors try again only after a while, not with every request.
+[$db, $feed, $serviceGeneration] = [$known, [], $project('generation-2')];
+$save('other', 'https://service.invalid');
+$refused = Options::OPTION_KEY;
+$visit = static fn() => elsewhere(static fn() => (new SettingsSync($plain, new Client($plain)))->maybeRefreshRuntimeConfig());
+$visit();
+$epochs = $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+for ($i = 0; $i < 3; $i++) $visit();
+checkEvery($epochs && $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION) === $epochs, 'Refused settings: every request retires all texts');
+$refused = null;
+delete_transient('deepglot_runtime_refresh_backoff');
+$visit();
+checkEvery($all() === $none && $stored(Options::OPTION_KEY)['target_language_generations'], 'Refused settings: not made up for');
 
 // The texts cannot be retired: the new generation is not named either.
 [$db, $feed, $serviceGeneration, $refused] = [$known, [], $project('generation-2'), TranslationCache::LANGUAGE_EPOCHS_OPTION];
