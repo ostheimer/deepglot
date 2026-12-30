@@ -115,19 +115,25 @@ jobs:
       - name: Verify Visual Editor persistence acceptance
         run: npm run acceptance:visual-editor
 
-      - name: Run PostgreSQL integration tests
-        run: npm run test:integration
-
-      # Deployment-wide counters need a database no other test writes to.
-      - name: Run translation allowance tests on a fresh database
-        env:
-          DATABASE_URL: "postgresql://ci:ci@127.0.0.1:5432/deepglot_allowance?sslmode=disable"
-          DATABASE_URL_UNPOOLED: "postgresql://ci:ci@127.0.0.1:5432/deepglot_allowance?sslmode=disable"
-          DEEPGLOT_ALLOCATION_TEST_DATABASE_URL: "postgresql://ci:ci@127.0.0.1:5432/deepglot_allowance?sslmode=disable"
+      # Some tests expect a database nothing else writes to.
+      - name: Prepare dedicated test databases
         run: |
-          psql "postgresql://ci:ci@127.0.0.1:5432/deepglot" -v ON_ERROR_STOP=1 -c "CREATE DATABASE deepglot_allowance"
-          npx prisma db push
-          node --import tsx --test tests/integration/translation-allocation.test.ts
+          for group in budget order allocation; do
+            psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -c "CREATE DATABASE deepglot_test_$group"
+            url="postgresql://ci:ci@127.0.0.1:5432/deepglot_test_$group?sslmode=disable"
+            # DEEPGLOT_DATABASE_URL takes precedence in prisma.config.ts.
+            DEEPGLOT_DATABASE_URL="$url" DATABASE_URL="$url" DATABASE_URL_UNPOOLED="$url" npx prisma db push
+          done
+          psql "postgresql://ci:ci@127.0.0.1:5432/deepglot_test_order" -v ON_ERROR_STOP=1 \
+            --single-transaction -f scripts/sql/professional-order-integrity.sql
+
+      # Fails on a missing database and on every skipped or todo test.
+      - name: Run PostgreSQL integration tests
+        env:
+          DEEPGLOT_BUDGET_TEST_DATABASE_URL: "postgresql://ci:ci@127.0.0.1:5432/deepglot_test_budget?sslmode=disable"
+          DEEPGLOT_ORDER_TEST_DATABASE_URL: "postgresql://ci:ci@127.0.0.1:5432/deepglot_test_order?sslmode=disable"
+          DEEPGLOT_ALLOCATION_TEST_DATABASE_URL: "postgresql://ci:ci@127.0.0.1:5432/deepglot_test_allocation?sslmode=disable"
+        run: npm run test:integration:ci
 
       - name: Install Playwright browser
         run: npx playwright install --with-deps chromium

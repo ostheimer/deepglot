@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
 import { Prisma } from "@prisma/client";
+import { databaseUrl } from "../helpers/budget-database";
 import { db } from "@/lib/db";
 import { commitWorkspaceTransfer, previewWorkspaceTransfer } from "@/lib/workspace-transfer";
-
-const databaseUrl = process.env.DEEPGLOT_BUDGET_TEST_DATABASE_URL;
 
 async function fixture() {
   const id = crypto.randomUUID();
@@ -50,7 +49,7 @@ async function waitForTransferLockWaiter() {
   while (Date.now() < deadline) {
     const rows = await db.$queryRaw<Array<{ waiting: bigint }>>`
       SELECT count(*)::bigint AS waiting FROM pg_stat_activity
-      WHERE wait_event_type = 'Lock' AND query LIKE '%"Organization"%' AND query LIKE '%FOR UPDATE%'`;
+      WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%"Organization"%' AND query LIKE '%FOR UPDATE%'`;
     if (Number(rows[0]?.waiting ?? 0) > 0) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }

@@ -158,6 +158,10 @@ the fixture; apply `professional-order-integrity.sql` with `psql
 --single-transaction` and rerun it to prove idempotency. Run focused unit and
 integration tests using `DEEPGLOT_ORDER_TEST_DATABASE_URL` pointed only at the
 disposable instance. Never point that test variable at Neon or customer data.
+The address must use host `127.0.0.1` and a database named like
+`deepglot_…test…` (for example `deepglot_test_order`). Run the order tests one
+file after another (`--test-concurrency=1`), because parallel files cause write
+conflicts in the shared database; `npm run test:integration:ci` does this.
 
 Before activation, record merchant, invoice issuer, tax treatment, credit-note
 ownership, vendor agreement and refund execution policy. The Checkout adapter

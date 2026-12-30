@@ -3,9 +3,10 @@ import { randomUUID } from "node:crypto";
 import { after, test } from "node:test";
 import type Stripe from "stripe";
 import type { ProfessionalOrderStripe } from "../../src/lib/professional-order-stripe";
+import { connectTestDatabase } from "../helpers/test-database";
 
-const testUrl = process.env.DEEPGLOT_ORDER_TEST_DATABASE_URL;
-const allowed = testUrl?.startsWith("postgresql://andreas@127.0.0.1:55472/postgres");
+const testUrl = connectTestDatabase("DEEPGLOT_ORDER_TEST_DATABASE_URL");
+const allowed = Boolean(testUrl);
 after(async () => { if (allowed) await (await import("../../src/lib/db")).db.$disconnect(); });
 
 test("completed historical order keeps provenance while its project transfers and is deleted", { skip: !allowed }, async () => {
