@@ -408,6 +408,8 @@ class SettingsSync
         // interruption right after this only causes one needless purge.
         if (class_exists(TranslationBlocks::class)
             && !TranslationBlocks::write(self::PURGE_PENDING_OPTION, $this->createRuntimeRefreshLockToken())) return null;
+        // This request may have read them before it waited for the service.
+        if (class_exists(TranslationCache::class)) TranslationCache::forget(self::LANGUAGE_EPOCHS_OPTION);
         $epochs = get_option(self::LANGUAGE_EPOCHS_OPTION, []);
         $epochs = is_array($epochs) ? $epochs : [];
         foreach ($targets as $target) $epochs[$target] = max(0, (int) ($epochs[$target] ?? 0)) + 1;

@@ -664,6 +664,32 @@ foreach ([false, true] as $shared) foreach ([false, true] as $pending) {
 }
 $shared = false;
 
+// A poll has read the epochs and waits for the service until its lease expires. Meanwhile the key changes to another project and back.
+foreach ([false, true] as $shared) {
+    [$db, $persistent, $feed] = [$known, [], []];
+    $label = 'Two changes during a poll' . ($shared ? ', object cache' : '');
+    $save('fixture', 'https://service.invalid');
+    $overtaken = $latest = null;
+    $atRequest = static function () use (&$atRequest, &$db, &$persistent, &$serviceGeneration, &$overtaken, &$latest, $project, $save, $refresh, $stored) {
+        $atRequest = null;
+        $overtaken = array_key_exists(TranslationCache::LANGUAGE_EPOCHS_OPTION, $GLOBALS['memory']);
+        foreach (['other' => 'generation-2', 'fixture' => 'generation-1'] as $newKey => $generation) {
+            unset($db['deepglot_runtime_refresh_lock'], $persistent['deepglot_runtime_refresh_lock']);
+            $save($newKey, 'https://service.invalid');
+            $serviceGeneration = $project($generation);
+            $refresh();
+            if ($newKey === 'other') elsewhere(static fn() => (new TranslationCache())->set('Einzeln', 'de', 'en', 'Of the other project.'));
+        }
+        $latest = $stored(TranslationCache::LANGUAGE_EPOCHS_OPTION);
+    };
+    $refresh();
+    checkEvery($overtaken === true, "$label: the epochs were not read before");
+    checkEvery(!in_array('Of the other project.', $all(), true), "$label: a text of the other project is back");
+    foreach ($latest as $language => $epoch) checkEvery($stored(TranslationCache::LANGUAGE_EPOCHS_OPTION)[$language] >= $epoch, "$label: an epoch went back");
+    unset($db['deepglot_runtime_refresh_lock']);
+}
+$shared = false;
+
 // The database refuses the settings: visitors try again only after a while, not with every request.
 [$db, $feed, $serviceGeneration] = [$known, [], $project('generation-2')];
 $save('other', 'https://service.invalid');
