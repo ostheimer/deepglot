@@ -1,18 +1,17 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import test from "node:test";
+import { databaseUrl } from "../helpers/budget-database";
 import { db } from "@/lib/db";
 import { preflightAiSpend, reserveAiSpend } from "@/lib/ai-budget";
 import { deleteProjectWithAiSpendGuard } from "@/lib/ai-budget-project-deletion";
-
-const databaseUrl = process.env.DEEPGLOT_BUDGET_TEST_DATABASE_URL;
 
 async function waitForScopeWaiters(expected: number) {
   const deadline = Date.now() + 4000;
   while (Date.now() < deadline) {
     const rows = await db.$queryRaw<Array<{ waiting: bigint }>>`
       SELECT count(*)::bigint AS waiting FROM pg_stat_activity
-      WHERE wait_event_type = 'Lock' AND query LIKE '%"Organization"%'
+      WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%"Organization"%'
         AND query LIKE '%FOR UPDATE%'
     `;
     if (Number(rows[0]?.waiting ?? 0) >= expected) return;

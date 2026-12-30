@@ -13,6 +13,7 @@
     "lint": "node ./node_modules/eslint/bin/eslint.js .",
     "test": "node --import tsx --test src/lib/*.test.ts",
     "test:integration": "node --import tsx --test tests/integration/*.test.ts",
+    "test:integration:ci": "node --import tsx tests/run-integration.ts",
     "test:e2e": "playwright test",
     "test:wp": "set -e; for test in wordpress-plugin/deepglot/tests/*.php; do php -d auto_prepend_file=wordpress-plugin/deepglot/tests/WordPressTestBootstrap.php \"$test\"; done; node wordpress-plugin/deepglot/tests/DynamicTranslatorAssetTest.js; node wordpress-plugin/deepglot/tests/PageViewTrackerAssetTest.js; node wordpress-plugin/deepglot/tests/SwitcherVisualEditorTest.js",
     "test:e2e:headed": "playwright test --headed",

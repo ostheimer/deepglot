@@ -5,9 +5,10 @@ import { reserveDispatch, reserveRecovery, TranslationRecoveryLimit } from "@/li
 import { superviseAllowance } from "@/lib/translation-allocation";
 import { resolveTranslationProviderConfig } from "@/lib/translation-config";
 import { translateTexts } from "@/lib/translation";
+import { testDatabaseUrl } from "../helpers/test-database";
 
 // Only a fresh disposable database: these are deployment-wide, persistent rows.
-const isolated = process.env.DEEPGLOT_ALLOCATION_TEST_DATABASE_URL;
+const isolated = testDatabaseUrl("DEEPGLOT_ALLOCATION_TEST_DATABASE_URL");
 test("shared allocation survives refusals, simultaneous attempts and stale deployments",
   { skip: !isolated || isolated !== resolveDatabaseUrl() }, async t => {
     const { db } = await import("@/lib/db");
