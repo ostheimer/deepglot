@@ -11,7 +11,8 @@ function set_transient(string $key, $value, int $ttl = 0): bool { $GLOBALS['_dg_
 function delete_transient(string $key): bool { if (($GLOBALS['_dg_url_cache_stubborn'] ?? '') === $key) return true; unset($GLOBALS['_dg_url_cache_transients'][$key]); return true; }
 function get_option(string $key, $default = false) { return $GLOBALS['_dg_url_cache_options'][$key] ?? $default; }
 function update_option(string $key, $value, $autoload = null): bool {
-    if ($key === 'deepglot_url_cache_invalidation_cursor' && !empty($GLOBALS['_dg_url_cache_fail_cursor'])) return false;
+    // The mark before the change can still be written, the new position cannot.
+    if ($key === 'deepglot_url_cache_invalidation_cursor' && !empty($GLOBALS['_dg_url_cache_fail_cursor']) && !isset($value['switching'])) return false;
     $GLOBALS['_dg_url_cache_options'][$key] = $value;
     return true;
 }
@@ -58,7 +59,8 @@ $GLOBALS['_dg_url_cache_options']['deepglot_language_cache_epochs'] = ['en' => 2
 $apply->invoke($sync, ['cacheInvalidations' => ['entries' => [[
     'id' => '3', 'urlPath' => '/en/test', 'cacheKey' => sha1('de|en|Anders'), 'targetLang' => 'en',
 ]]]], 'test-identity', '1');
-if ($GLOBALS['_dg_url_cache_options']['deepglot_url_cache_invalidation_cursor'] !== $cursor) {
+// Pages stay marked as changing until a retry has succeeded, so that Rocket stores none of them.
+if ($GLOBALS['_dg_url_cache_options']['deepglot_url_cache_invalidation_cursor'] !== ['switching' => true] + $cursor) {
     throw new RuntimeException('A reported successful deletion without transient readback must not advance the cursor.');
 }
 if (get_option('deepglot_language_cache_epochs', []) !== ['en' => 2, 'fr' => 3]) {

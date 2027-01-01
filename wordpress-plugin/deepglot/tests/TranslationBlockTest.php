@@ -101,14 +101,13 @@ foreach ([0, 2] as $epoch) foreach ([false, true] as $warm) {
 }
 
 function w3tc_flush_url($url) {
-    if (isset($GLOBALS['expectedAtPurge'])) {
-        checkBlock((new TranslationCache())->get('steht','de','en') === $GLOBALS['expectedAtPurge'], 'Old override at purge');
-    }
+    // The first purge comes before the new text is visible, the last one after it.
+    $GLOBALS['atPurge'] = (new TranslationCache())->get('steht','de','en');
 }
-$expectedAtPurge = 'remains';
 $regular = ['id' => '4', 'targetLang' => 'en', 'cacheKey' => sha1('de|en|steht'), 'urlPath' => '/en/flowers/',
     'replacement' => ['sourceLang' => 'de', 'value' => 'remains', 'paths' => ['/en/flowers/']]];
 checkBlock($run($regular, 3) && empty($opts[CURSOR]['blockReceipt']), 'Regular override not retired');
+checkBlock($atPurge === 'remains', 'Old override at the last purge');
 $regular['replacement']['value'] = 'stale';
 checkBlock(!$run($regular, 3) && $cache->get('steht','de','en') === 'remains', 'Rejected replay wrote a stale value');
 $before[2] = 'remains';

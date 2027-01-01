@@ -7,7 +7,8 @@
  * such moment. EarlierProcessTest looks at the end of a process instead, but
  * loses more records. Issue #513: neither may WP Rocket store the old page then.
  * Issues #502 and #501: a new key or address ends before any single write, and
- * nothing of the former project or service stays.
+ * nothing of the former project or service stays. Issue #496: the same holds for
+ * single corrections and for groups without an edition on the page of an edition.
  */
 
 use Deepglot\Api\Client;
@@ -226,8 +227,10 @@ $read = static fn(): array => elsewhere(static function () use ($uses): array {
     return array_map(static fn($text) => $hits[$text] ?? null, $uses);
 });
 
+$first = $version('A');
+$first[17] = 'First correction.';
 /** Stored so far: the starting texts, and 33 groups of other pages in the position unless there is none yet. */
-$prepare = static function (string $start) use (&$db, &$memory, &$persistent, &$feed, &$shared, $settings, $source, $offer, $switch, $drain, $old, $a, $b, $idA, $idB): void {
+$prepare = static function (string $start) use ($single, &$db, &$memory, &$persistent, &$feed, &$shared, $settings, $source, $offer, $switch, $drain, $old, $a, $b, $idA, $idB): void {
     $db = $memory = $persistent = $feed = [];
     $shared = false;
     update_option(Options::OPTION_KEY, $settings);
@@ -235,16 +238,23 @@ $prepare = static function (string $start) use (&$db, &$memory, &$persistent, &$
     if ($start !== 'no position') {
         $identity = Client::configurationIdentityFor($settings['api_key'], $settings['api_base_url']);
         $blocks = [];
-        for ($i = 0; $i < 33; $i++) $blocks[sha1("other $i")] = base64_encode("Other $i.");
-        $record = ['identity' => $identity, 'cursor' => '1', 'blocks' => $blocks, 'blockEpoch' => 0, 'blockGeneration' => 'generation-1',
+        // Many groups are kept apart from the position.
+        $large = strpos($start, 'large');
+        for ($i = 0; $i < ($large ? 605 : 33); $i++) $blocks[sha1("other $i")] = base64_encode("Other $i." . ($large ? str_repeat('x', 700) : ''));
+        $record = ['identity' => $identity, 'cursor' => $start === 'corrected edition' ? '0' : '1', 'blocks' => $blocks, 'blockEpoch' => 0, 'blockGeneration' => 'generation-1',
             'service' => TranslationBlocks::service(), 'blockReceipt' => hash('sha256', 'other'), 'fence' => []];
-        foreach ([CURSOR => $record, COPY => $record, Client::BLOCK_OWNER => $identity] as $name => $value) update_option($name, $value);
+        $record = $start === 'no groups' ? ['identity' => $identity, 'cursor' => '1'] : $record;
+        foreach ([CURSOR => $record, COPY => $record] + ($start === 'no groups' ? [] : [Client::BLOCK_OWNER => $identity]) as $name => $value) update_option($name, $value);
     }
     (new TranslationCache())->setMany(array_combine($source, $old), 'de', 'en');
     elsewhere(static fn() => TranslationEditions::accept($offer($idA, $a)));
     elsewhere(static fn() => TranslationEditions::accept($offer($idB, $b)));
-    if ($start === 'edition') {
+    if (strpos($start, 'edition') === 0) {
         $feed = [2 => $switch(2, $a, $idA)];
+        $drain();
+    }
+    if ($start === 'corrected edition') foreach ([1 => $switch(1, $a, $idA), 2 => $single(2, $source[17], 'First correction.')] as $id => $event) {
+        $feed[$id] = $event;
         $drain();
     }
 };
@@ -258,8 +268,10 @@ $stop = static function () use ($drain, &$db, &$atMoment): void {
 };
 /** The switch ends right before it becomes visible. Only the copy of the position names it. */
 $interrupt = static function () use ($drain, $key, $source, &$db, &$atMoment): void {
-    $text = static function (string $name) use (&$db, $key, $source) { return unserialize($db[$name] ?? '')['blocks'][$key($source[0])] ?? null; };
-    $ahead = static fn(): bool => $text(COPY) !== $text(CURSOR);
+    $texts = static function (string $name) use (&$db, $key, $source) {
+        return array_map(static fn($at) => unserialize($db[$name] ?? '')['blocks'][$key($source[$at])] ?? null, [0, 17]);
+    };
+    $ahead = static fn(): bool => $texts(COPY) !== $texts(CURSOR);
     $atMoment = static function (string $what) use ($ahead) {
         if ($what === 'before ' . CURSOR && $ahead()) throw new DomainException();
     };
@@ -287,6 +299,14 @@ foreach (['A' => ['single values', $old, $a, true, [3 => $switch(3, $a, $idA)]],
     $cases["interrupted switch to $name, withdrawn"] = array_replace($case, [4 => []]);
     if ($name !== 'A, no edition') $cases["interrupted switch to $name, withdrawn, correction elsewhere"] = array_replace($case, [4 => [4 => $elsewhere]]);
 }
+// Without a commit of its own such a correction was visible early, or came back.
+$correct = [3 => $single(3, $source[17], 'Corrected by hand.')];
+$cases['correction of a single text, no groups'] = array_replace($cases['correction of a single text'], ['no groups']);
+$cases['correction of a corrected text'] = ['corrected edition', $first, $corrected($first), false, $correct];
+$cases['interrupted correction within A'] = ['edition', $a, $corrected($a), true, $correct];
+$cases['interrupted correction within A, withdrawn, correction elsewhere'] = ['edition', $a, $corrected($a), true, [4 => $elsewhere]];
+$cases['group without an edition after A'] = ['edition', $a, $b, false, [3 => $switch(3, $b, null)]];
+$cases['interrupted group after A, no edition, withdrawn, correction elsewhere'] = ['edition', $a, $b, true, [4 => $elsewhere]];
 
 $cases['interrupted first event'] = ['no position', $old, $a, true, [3 => $switch(3, $a, $idA)]];
 $cases['interrupted first event, no edition'] = ['no position', $old, $a, true, [3 => $switch(3, $a, null)]];
@@ -303,10 +323,10 @@ $unlocked = static function (): bool {
     $reader = fopen(__DIR__ . '/../includes/Support/TranslationBlocks.php', 'rb');
     return flock($reader, LOCK_SH | LOCK_NB);
 };
-// A single correction replaces its text before the position names it.
-$group = true;
-$first = $key($source[0]);
-$look = static function (string $when, bool $trace) use ($read, $page, &$from, &$to, &$seen, &$lost, &$looks, &$last, &$group, $first, &$atMoment, &$db, &$persistent, &$stores, &$rendered, &$file, $unlocked): void {
+// Text the position itself must hold before it is visible. Null if a correction changes only a single value,
+// false on a site without any group, where the value alone decides.
+$group = $key($source[0]);
+$look = static function (string $when, bool $trace) use ($read, $page, &$from, &$to, &$seen, &$lost, &$looks, &$last, &$group, &$atMoment, &$db, &$persistent, &$stores, &$rendered, &$file, $unlocked): void {
     // Without any change the page is the same.
     $free = $stores && $unlocked();
     if ($last === [$db, $persistent, $seen, $free]) return;
@@ -332,7 +352,8 @@ $look = static function (string $when, bool $trace) use ($read, $page, &$from, &
     checkEvery($new || !$seen, "$when: a request that began later shows the old version again");
     // With an intact position nothing is visible before the position itself holds it.
     $position = maybe_unserialize($db[CURSOR] ?? '');
-    checkEvery($lost || !$new || !$group || ($position['blocks'][$first] ?? null) === base64_encode($to[0]), "$when: visible too early");
+    checkEvery($lost || !$new || $group === false || max((int) ($position['cursor'] ?? 0), (int) ($position['selected'] ?? 0)) >= 3
+        && ($group === null || ($position['blocks'][$group] ?? null) === base64_encode($to[$group === $GLOBALS['key']($GLOBALS['source'][17]) ? 17 : 0])), "$when: visible too early");
     $seen = $seen || $new;
     $last = [$db, $persistent, $seen, $free];
 };
@@ -409,10 +430,11 @@ $run = static function (string $label, array $begin, array $history, string $kin
 };
 foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
     $prepare($start);
-    $feed += [3 => $start === 'edition' ? $switch(3, $b, $idB) : $switch(3, $a, strpos($name, 'no edition') ? null : $idA)];
+    $feed += strpos($name, 'interrupted correction') === 0 ? $correct
+        : [3 => $start === 'edition' ? $switch(3, $b, strpos($name, 'no edition') ? null : $idB) : $switch(3, $a, strpos($name, 'no edition') ? null : $idA)];
     if ($interrupted) $interrupt();
     $begin = $db;
-    $group = strpos($name, 'correction') !== 0;
+    $group = strpos($name, 'no groups') ? false : (strpos($name, 'correction of a single text') === 0 ? null : $key($source[strpos($name, 'group') === false && preg_match('/correction (within|of)/', $name) ? 17 : 0]));
     foreach (['poll', 'background run'] as $kind) {
         foreach ($interrupted ? [true, false] : [false] as $early) {
             // Without the switch in the feed the two kinds and what was read before hardly differ.
@@ -420,6 +442,8 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
             foreach (['none', 'keeps it', 'forgets it', 'no trace'] as $cache) {
                 // Rarely different, so that a part of the cases is enough.
                 if ($cache !== 'none' && strpos($name, 'interrupted first event') === 0) continue;
+                // These go the same ways as the cases above. One kind each is enough.
+                if (preg_match('/after A|no groups|corrected text|interrupted correction/', $name) && $cache !== ($kind === 'poll' ? 'none' : 'keeps it')) continue;
                 if ($cache === 'no trace' && ($kind === 'poll' || !$interrupted)) continue;
                 if ($cache === 'forgets it' && $kind === 'poll' && !$early && $interrupted) continue;
                 foreach ($cache === 'none' && $kind === 'poll' ? ['lost', 'damaged'] : ['lost'] as $how) {
@@ -435,20 +459,23 @@ foreach ($cases as $name => [$start, $from, $to, $interrupted, $sends]) {
     for ($number = 1; $run("$name, statement refused", $begin, $sends, 'background run', false, 'none', 'lost', $number) !== null; $number++);
     $unknownStatement = false;
 }
-$group = true;
 
 // WP Rocket stores pages, also slow ones that began earlier. Another record may be lost with the position.
 $stores = true;
 foreach (['first switch to A', 'A to B', 'first event of the site', 'interrupted switch to A', 'interrupted switch to B', 'interrupted first event',
-    'first switch to A, stopped earlier', 'A to B, stopped earlier'] as $name) {
+    'first switch to A, stopped earlier', 'A to B, stopped earlier',
+    'correction of a single text', 'interrupted correction within A'] as $name) {
     [$start, $from, $to, $interrupted, $sends] = $cases[str_replace(', stopped earlier', '', $name)];
     $prepare($start);
     $feed += $sends;
+    $group = $name === 'correction of a single text' ? null : $key($source[strpos($name, 'correction') === false ? 0 : 17]);
     if ($interrupted) $interrupt();
     elseif (strpos($name, 'stopped')) $stop();
     $begin = $db;
     foreach (['lost', 'lost with its copy', 'lost with the owner', 'lost with the selection',
         'damaged', 'damaged and its copy lost', 'damaged and the owner lost', 'damaged and the selection lost'] as $how) {
+        // Without position and copy the feed starts again. A correction is then visible shortly before its stored page is removed.
+        if (strpos($name, 'correction') !== false && strpos($how, 'copy')) continue;
         // What the process has read before makes no difference here, so each half of the cases covers one of both.
         for ($number = 1; $run("$name, pages are stored", $begin, $sends, 'poll', strpos($how, 'lost') === 0, 'none', $how, $number) !== null; $number++);
         checkEvery($number > 10, "$name: no moment was reached");
@@ -463,7 +490,7 @@ foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted swi
     $prepare($start);
     $feed += $sends;
     if ($interrupted) $interrupt();
-    $group = $interrupted;
+    $group = $key($source[$interrupted ? 0 : 17]);
     $kept = $db;
     foreach ($interrupted ? ['', ', no copy of the position'] : [''] as $copy) {
         $begin = $kept;
@@ -476,7 +503,164 @@ foreach (['interrupted switch to A', 'interrupted switch to B', 'interrupted swi
         }
     }
 }
-$group = true;
+$group = $key($source[0]);
+
+// The process ends before any write. Then something is lost or damaged, or the key changes, and a request
+// that is still running stores an old value. A text on several pages has the same version on all of them,
+// and one that nobody has seen never appears after its event was withdrawn.
+$pages = [$uses, [$source[17], 'Only here'], [$source[17]]];
+$shown = static fn(): array => array_map(static fn($texts) => elsewhere(static fn() => (new TranslationCache())->getMany($texts, 'de', 'en')[$source[17]] ?? null), $pages);
+$endings = 0;
+foreach (['edition', 'edition, large', 'single values', 'no groups'] as $start) foreach ([
+    'correction' => [$single(3, $source[17], 'Corrected by hand.'), 'Corrected by hand.'],
+    'group without an edition' => [$switch(3, $b, null), $b[17]],
+] as $what => [$event, $value]) {
+    $edition = strpos($start, 'edition') === 0;
+    if (!$edition && $what !== 'correction') continue;
+    $prepare($start);
+    (new TranslationCache())->set('Only here', 'de', 'en', 'Only here (en).');
+    $begin = $db;
+    $slow = elsewhere(static fn() => TranslationBlocks::record());
+    $feed = [3 => $event];
+    for ($stop = 1, $ended = ''; $ended !== null; $stop++) {
+        $db = $begin;
+        $writes = 0;
+        $ended = null;
+        $atMoment = static function (string $at) use (&$writes, &$ended, $stop) {
+            if (strpos($at, 'before') === 0 && !strpos($at, 'refresh_lock') && ++$writes === $stop) throw new DomainException($ended = $at);
+        };
+        try { $drain(); } catch (DomainException $error) {}
+        $atMoment = null;
+        unset($db['deepglot_runtime_refresh_lock']);
+        $kept = $db;
+        $visible = $shown();
+        checkEvery(!in_array($value, $visible, true) || !elsewhere(static fn() => TranslationBlocks::storable($slow)),
+            "$start, $what ended before write $stop ($ended): Rocket may store a page with the old text");
+        // Without an edition nothing but the single value holds the text.
+        if (!$edition) continue;
+        foreach (['nothing', CURSOR, CURSOR . ' ' . COPY, CURSOR . ' ' . ACTIVE, CURSOR . ' ' . Client::BLOCK_OWNER, "deepglot_edition_$idA", 'group page', 'key'] as $how) {
+            if ($how === 'group page' && $start === 'edition') continue;
+            // Before the first poll with a new key, and without its group, a single value counts as always.
+            foreach (in_array($how, ['group page', 'key'], true) ? [false] : [false, true] as $late) {
+                $db = $kept;
+                foreach (explode(' ', $how) as $name) unset($db[$name]);
+                if ($how === 'group page') foreach (array_keys($db) as $name) if (strpos($name, 'deepglot_group_' . $key($source[17])[0]) === 0) $db[$name] = 'damaged';
+                if ($how === 'key') $db[Options::OPTION_KEY] = serialize(['api_key' => 'other', 'target_language_generations' => []] + $settings);
+                // The answer was requested before, and names the text of that time.
+                if ($late && $visible === [$a[17], $a[17], $a[17]]) elsewhere(static fn() => (new TranslationCache())->set($source[17], 'de', 'en', 'Late old value.'));
+                $label = "$start, $what ended before write $stop ($ended), then lost or damaged: $how" . ($late ? ', late value' : '');
+                $now = $shown();
+                checkEvery(count(array_unique(array_filter($now, 'is_string'))) < 2, "$label: pages differ " . json_encode($now));
+                checkEvery(!in_array('Late old value.', $now, true), "$label: an old value is shown");
+                if ($how === CURSOR) checkEvery(!in_array(null, $now, true), "$label: gap");
+                $seen = in_array($value, array_merge($visible, $now), true);
+                $feed = [4 => $elsewhere];
+                for ($i = 0; $i < 3; $i++) $drain();
+                checkEvery($seen || !in_array($value, $shown(), true), "$label: withdrawn, but appears later " . json_encode($shown()));
+                $feed = [3 => $event];
+                $endings++;
+            }
+        }
+    }
+    checkEvery($stop > 8, "$what: no write was reached");
+}
+
+// Nothing is lost and nothing ends early, but one text of the edition was withdrawn before. The next corrections
+// arrive together, one for this text. No text goes back to the version before.
+foreach ([false, true] as $cached) {
+    $prepare('edition');
+    $shared = $cached;
+    $feed = [3 => array_diff_key($single(3, $source[17], ''), ['replacement' => 1])];
+    $drain();
+    checkEvery($read()[17] === null && $read()[5] === $a[5], 'Fixture: the text was not withdrawn');
+    $feed = [4 => $single(4, $source[17], 'Corrected by hand.'), 5 => $single(5, $source[5], 'Also corrected.')];
+    $steps = [];
+    $atMoment = static function (string $at) use (&$atMoment, &$steps, $read) {
+        [$hook, $atMoment] = [$atMoment, null];
+        [$steps[], $atMoment] = [[$read()[5], $read()[17]], $hook];
+    };
+    $drain();
+    $atMoment = null;
+    $steps[] = [$read()[5], $read()[17]];
+    $changes = array_values(array_filter($steps, static fn($step, $at) => !$at || $step !== $steps[$at - 1], ARRAY_FILTER_USE_BOTH));
+    checkEvery($changes === [[$a[5], null], ['Also corrected.', 'Corrected by hand.']], 'Corrections of one batch appear one by one, or go back: ' . json_encode($changes));
+}
+$shared = false;
+
+// Position and copy were lost, so that a correction arrives while the position holds no group. It ends right after
+// its commit, and the single value is gone as well: the correction still counts beside the edition.
+$prepare('edition');
+unset($db[CURSOR], $db[COPY]);
+$feed = $correct;
+$atMoment = static function (string $at) use (&$db) {
+    if ($at === 'before ' . ACTIVE && isset($db[CURSOR])) throw new DomainException();
+};
+$ended = false;
+try { $drain(); } catch (DomainException $error) { $ended = true; }
+$atMoment = null;
+checkEvery($ended && unserialize($db[CURSOR])['cursor'] === '3', 'Fixture: the correction did not end after its commit');
+foreach (array_keys($db) as $name) if (strpos($name, '_transient_') === 0 && strpos($name, $key($source[17]))) unset($db[$name]);
+checkEvery($read() === $page($corrected($a)), 'A committed correction does not count beside the edition');
+
+// A text of the edition that was withdrawn and corrected is held by its single value alone. The next correction
+// of it becomes visible together with the others, in any order, and on every page at once.
+$withdraw = static fn(int $id, int $at): array => array_diff_key($single($id, $source[$at], ''), ['replacement' => 1]);
+$deliver = static function (array $events) use (&$feed, $drain): void {
+    foreach ($events as $id => $event) {
+        $feed = [$id => $event];
+        $drain();
+    }
+};
+foreach ([[17, 5], [5, 17]] as $order) {
+    $prepare('edition');
+    $deliver([3 => $withdraw(3, 5), 4 => $single(4, $source[5], 'Five, first.'), 5 => $withdraw(5, 17)]);
+    $feed = [];
+    foreach ($order as $i => $at) $feed[6 + $i] = $single(6 + $i, $source[$at], "Corrected $at.");
+    $steps = [[$read()[5], $read()[17]]];
+    $atMoment = static function (string $when) use (&$atMoment, &$steps, $read) {
+        [$hook, $atMoment] = [$atMoment, null];
+        $now = [$read()[5], $read()[17]];
+        if ($now !== end($steps)) $steps[] = $now;
+        $atMoment = $hook;
+    };
+    $drain();
+    $atMoment = null;
+    checkEvery($steps === [['Five, first.', null], ['Corrected 5.', 'Corrected 17.']], 'Order ' . implode(', ', $order) . ': a correction goes back to an older one: ' . json_encode($steps));
+}
+// The same text on another page, while a further single value of the edition has expired.
+$prepare('edition');
+$deliver([3 => $withdraw(3, 5), 4 => $single(4, $source[5], 'Five, first.'), 5 => $withdraw(5, 20), 6 => $single(6, $source[20], 'Twenty.')]);
+foreach (array_keys($db) as $name) if (strpos($name, '_transient_') === 0 && strpos($name, $key($source[20]))) unset($db[$name]);
+$begin = $db;
+$feed = [7 => $single(7, $source[5], 'Five, second.')];
+for ($stop = 1, $ended = ''; $ended !== null; $stop++) {
+    $db = $begin;
+    $writes = 0;
+    $ended = null;
+    $atMoment = static function (string $at) use (&$writes, &$ended, $stop) {
+        if (strpos($at, 'before') === 0 && !strpos($at, 'refresh_lock') && ++$writes === $stop) throw new DomainException($ended = $at);
+    };
+    try { $drain(); } catch (DomainException $error) {}
+    $atMoment = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    $other = elsewhere(static fn() => (new TranslationCache())->getMany([$source[5]], 'de', 'en')[$source[5]] ?? null);
+    checkEvery($read()[5] === $other, "Ended before write $stop ($ended): the page shows '{$read()[5]}', another one '$other'");
+}
+checkEvery($stop > 8 && $other === 'Five, second.', 'Fixture: no write was reached');
+
+// An older plugin version has settled an interrupted correction and left its batch behind. The next one still counts.
+$prepare('edition');
+$db[ACTIVE] = serialize(array_map(static fn($entry) => $entry + ['pending' => 3], unserialize($db[ACTIVE])));
+$deliver([4 => $single(4, $source[17], 'Corrected by hand.')]);
+unset($db[CURSOR], $db[COPY]);
+checkEvery($read() === $page($corrected($a)), 'A correction after a batch left behind is lost beside the edition');
+
+// A value nobody can read is refused as a whole, before anything has changed.
+$prepare('edition');
+$feed = [3 => $single(3, $source[17], " \u{a0} ")];
+$kept = [$db[CURSOR], $db[ACTIVE]];
+$drain();
+checkEvery($read() === $page($a) && [$db[CURSOR], $db[ACTIVE]] === $kept, 'An empty correction has changed something');
 
 // The position itself cannot be written when the switch would become visible.
 foreach (['first switch to A', 'A to B'] as $name) {
