@@ -2,6 +2,7 @@
 
 use Deepglot\Api\Client;
 use Deepglot\Config\Options;
+use Deepglot\Support\TranslationBlocks;
 use Deepglot\Support\TranslationCache;
 use Deepglot\Sync\SettingsSync;
 
@@ -89,6 +90,20 @@ try {
         && $cache->get('Sample', 'de', 'fr') === 'Après', 'Mapped domain not updated.');
     checkPage(!$run(4, 'en', ' ', ['/en/']) && get_option($cursor)['cursor'] === '3',
         'Invalid values must remain retryable.');
+    // A page that cannot be removed does not keep all others out of the page cache. A slow
+    // request that has rendered the former text stores nothing, not even after further attempts.
+    file_put_contents($files[0], 'Before');
+    $failDelete = true;
+    $slow = [get_option($cursor)];
+    foreach (['Four', 'Five'] as $attempt) {
+        checkPage(!$run(4, 'en', $attempt, ['/en/']) && get_option($cursor)['cursor'] === '3'
+            && $cache->get('Sample', 'de', 'en') === $attempt, 'A failed purge must be retried.');
+        foreach ($slow as $former) checkPage(!TranslationBlocks::storable($former), 'A page with the former text may be stored.');
+        checkPage(TranslationBlocks::storable($slow[] = get_option($cursor)), 'A failed purge keeps other pages out of the page cache.');
+    }
+    $failDelete = false;
+    checkPage($run(4, 'en', 'Before', ['/en/']) && !file_exists($files[0])
+        && !array_diff_key(get_option($cursor), ['identity' => 1, 'cursor' => 1, 'editEpoch' => 1, 'fence' => 1]), 'The retry has left a mark behind.');
     // An older plugin advances the same cursor but knows only the ordinary transient.
     $options[$cursor] = ['identity' => 'fixture', 'cursor' => '4'];
     $cache->set('Sample', 'de', 'en', 'Downgrade');

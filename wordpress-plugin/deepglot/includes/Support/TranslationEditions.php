@@ -168,10 +168,12 @@ final class TranslationEditions
     {
         $entries = [];
         foreach (self::rows() as $path => $entry) {
+            $pending = $entry['pending'] ?? null;
+            // An older plugin version settles an edit without removing its batch.
+            unset($entry['pending']);
             if (array_key_exists('before', $entry)) {
                 $before = $entry['before'];
-                $pending = $entry['pending'] ?? null;
-                unset($entry['before'], $entry['pending']);
+                unset($entry['before']);
                 // This request may have found no position before the switch began.
                 if (!isset($record['switching']) && !self::readable($record)) {
                     $record = TranslationBlocks::committed();
@@ -270,6 +272,13 @@ final class TranslationEditions
             if ($next[$path] !== $entry) $next[$path] += ['before' => $entry, 'pending' => $pending];
         }
         return $next === $entries || TranslationBlocks::write(self::ACTIVE, $next);
+    }
+
+    /** Whether a selected edition shows this text, even if only its single value is left. */
+    public static function holds(string $digest): bool
+    {
+        foreach (self::active(TranslationBlocks::record()) as $entry) if (self::contains($entry, $digest)) return true;
+        return false;
     }
 
     private static function contains(array $entry, string $digest): bool

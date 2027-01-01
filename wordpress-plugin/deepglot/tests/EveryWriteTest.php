@@ -602,6 +602,59 @@ checkEvery($ended && unserialize($db[CURSOR])['cursor'] === '3', 'Fixture: the c
 foreach (array_keys($db) as $name) if (strpos($name, '_transient_') === 0 && strpos($name, $key($source[17]))) unset($db[$name]);
 checkEvery($read() === $page($corrected($a)), 'A committed correction does not count beside the edition');
 
+// A text of the edition that was withdrawn and corrected is held by its single value alone. The next correction
+// of it becomes visible together with the others, in any order, and on every page at once.
+$withdraw = static fn(int $id, int $at): array => array_diff_key($single($id, $source[$at], ''), ['replacement' => 1]);
+$deliver = static function (array $events) use (&$feed, $drain): void {
+    foreach ($events as $id => $event) {
+        $feed = [$id => $event];
+        $drain();
+    }
+};
+foreach ([[17, 5], [5, 17]] as $order) {
+    $prepare('edition');
+    $deliver([3 => $withdraw(3, 5), 4 => $single(4, $source[5], 'Five, first.'), 5 => $withdraw(5, 17)]);
+    $feed = [];
+    foreach ($order as $i => $at) $feed[6 + $i] = $single(6 + $i, $source[$at], "Corrected $at.");
+    $steps = [[$read()[5], $read()[17]]];
+    $atMoment = static function (string $when) use (&$atMoment, &$steps, $read) {
+        [$hook, $atMoment] = [$atMoment, null];
+        $now = [$read()[5], $read()[17]];
+        if ($now !== end($steps)) $steps[] = $now;
+        $atMoment = $hook;
+    };
+    $drain();
+    $atMoment = null;
+    checkEvery($steps === [['Five, first.', null], ['Corrected 5.', 'Corrected 17.']], 'Order ' . implode(', ', $order) . ': a correction goes back to an older one: ' . json_encode($steps));
+}
+// The same text on another page, while a further single value of the edition has expired.
+$prepare('edition');
+$deliver([3 => $withdraw(3, 5), 4 => $single(4, $source[5], 'Five, first.'), 5 => $withdraw(5, 20), 6 => $single(6, $source[20], 'Twenty.')]);
+foreach (array_keys($db) as $name) if (strpos($name, '_transient_') === 0 && strpos($name, $key($source[20]))) unset($db[$name]);
+$begin = $db;
+$feed = [7 => $single(7, $source[5], 'Five, second.')];
+for ($stop = 1, $ended = ''; $ended !== null; $stop++) {
+    $db = $begin;
+    $writes = 0;
+    $ended = null;
+    $atMoment = static function (string $at) use (&$writes, &$ended, $stop) {
+        if (strpos($at, 'before') === 0 && !strpos($at, 'refresh_lock') && ++$writes === $stop) throw new DomainException($ended = $at);
+    };
+    try { $drain(); } catch (DomainException $error) {}
+    $atMoment = null;
+    unset($db['deepglot_runtime_refresh_lock']);
+    $other = elsewhere(static fn() => (new TranslationCache())->getMany([$source[5]], 'de', 'en')[$source[5]] ?? null);
+    checkEvery($read()[5] === $other, "Ended before write $stop ($ended): the page shows '{$read()[5]}', another one '$other'");
+}
+checkEvery($stop > 8 && $other === 'Five, second.', 'Fixture: no write was reached');
+
+// An older plugin version has settled an interrupted correction and left its batch behind. The next one still counts.
+$prepare('edition');
+$db[ACTIVE] = serialize(array_map(static fn($entry) => $entry + ['pending' => 3], unserialize($db[ACTIVE])));
+$deliver([4 => $single(4, $source[17], 'Corrected by hand.')]);
+unset($db[CURSOR], $db[COPY]);
+checkEvery($read() === $page($corrected($a)), 'A correction after a batch left behind is lost beside the edition');
+
 // A value nobody can read is refused as a whole, before anything has changed.
 $prepare('edition');
 $feed = [3 => $single(3, $source[17], " \u{a0} ")];

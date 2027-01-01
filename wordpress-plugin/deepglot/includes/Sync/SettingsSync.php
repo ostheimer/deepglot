@@ -593,12 +593,15 @@ class SettingsSync
             if (($prior['identity'] ?? '') === $identity && !empty($prior['blocks'])) {
                 // Later single edits become visible like a group, with one commit
                 // of the position. A text of a group therefore stays in the
-                // position with its new value. Keep the old cursor until purge
+                // position with its new value, and a text of an edition returns
+                // to it: otherwise its old single value would be read again as
+                // soon as the page is complete. Keep the old cursor until purge
                 // succeeds so a retry is harmless.
                 $known = TranslationBlocks::values($prior);
                 $receipt['blocks'] = array_diff_key($known, array_flip($digests));
                 foreach ($edits as $digest => [, $value]) {
-                    if ($value !== false && isset($replacements[$digest], $known[$digest])) $receipt['blocks'][$digest] = $value;
+                    if ($value !== false && isset($replacements[$digest])
+                        && (isset($known[$digest]) || TranslationEditions::holds((string) $digest))) $receipt['blocks'][$digest] = $value;
                 }
                 $receipt['blockEpoch'] = $prior['blockEpoch'];
                 foreach (['blockGeneration', 'service', 'site'] as $name) if (isset($prior[$name])) $receipt[$name] = $prior[$name];
@@ -619,7 +622,17 @@ class SettingsSync
             $receipt = TranslationBlocks::markReplay($receipt);
             if (!$store()) return false;
             if ($paths && function_exists('get_site_url')
-                && !(new TranslationPageCache($this->options))->purge($paths)) return false;
+                && !(new TranslationPageCache($this->options))->purge($paths)) {
+                // The new text is visible, so other pages may be stored again. The
+                // count differs from every earlier position: a slow request that
+                // has rendered the old text must still not store it.
+                if (isset($prior['switching'])) {
+                    $next = ['attempt' => ($prior['attempt'] ?? 0) + 1] + $prior;
+                    unset($next['switching']);
+                    TranslationBlocks::commit($prior, $next);
+                }
+                return false;
+            }
             return TranslationBlocks::commit($prior, $receipt) && TranslationEditions::settle($receipt);
         }
         return true;
