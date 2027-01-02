@@ -76,7 +76,7 @@ chainCheck(str_contains($query(), 'chain_view=' . hash('sha256', json_encode([$n
 chainCheck(str_contains($query(), 'chain_context=' . hash('sha256', json_encode([[$key, null, $neighbor], [$key, $neighbor, null]]))), 'Wrong neighbors');
 chainCheck(!str_contains(TranslationChain::query($identity, '1'), 'chain_view='), 'Changed cursor');
 chainCheck(!str_contains(TranslationChain::query('other', '0'), 'chain_view='), 'Changed identity');
-$reader = fopen(__DIR__ . '/../includes/Support/TranslationBlocks.php', 'rb');
+$reader = Deepglot\Support\WriterLock::open();
 flock($reader, LOCK_SH);
 $render($path, str_replace('<p>Baum</p>', '', $html));
 fclose($reader);

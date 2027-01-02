@@ -69,7 +69,7 @@ final class TranslationChain
     /** Do not share Rocket's reader lock. Merge concurrent answers for this nonce against persisted state. */
     private static function save(?array $old, array $next): void
     {
-        $writer = fopen(__FILE__, 'rb');
+        $writer = WriterLock::openForChainProbe();
         if (!$writer) return;
         try {
             if (!flock($writer, LOCK_EX)) return;

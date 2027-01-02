@@ -4,6 +4,7 @@
 use Deepglot\Api\Client;
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationBlocks;
+use Deepglot\Support\WriterLock;
 use Deepglot\Support\TranslationCache;
 use Deepglot\Support\TranslationEditions;
 use Deepglot\Sync\SettingsSync;
@@ -92,7 +93,20 @@ function get_transient($key) { return get_option('_transient_' . $key); }
 function set_transient($key, $value, $ttl) { return update_option('_transient_' . $key, $value); }
 function delete_transient($key) { return delete_option('_transient_' . $key); }
 function add_action($hook, $callback) {}
-function apply_filters($hook, $value) { return $value; }
+function apply_filters($hook, $value) {
+    return $hook === 'deepglot_writer_lock_file' && !empty($GLOBALS['lockFile']) ? $GLOBALS['lockFile'] : $value;
+}
+/** Grants the probe of the folder and refuses the lock itself. */
+final class RefusedLockFile
+{
+    public $context;
+    private bool $probe = false;
+    public function stream_open($path): bool { $this->probe = str_ends_with($path, '-probe'); return true; }
+    public function stream_lock($operation): bool { return $this->probe; }
+    public function stream_close(): void {}
+    public function url_stat() { return ['mode' => 0100644]; }
+}
+stream_wrapper_register('refused', RefusedLockFile::class);
 function do_action($hook, $url = null) {}
 function untrailingslashit($value) { return rtrim($value, '/'); }
 function wp_parse_args($value, $defaults) { return $value + $defaults; }
@@ -336,6 +350,26 @@ foreach ($damages as $damage => $break) {
     elsewhere(static fn() => TranslationBlocks::repair());
     $atWrite = null;
     checkRecovery($db[CURSOR] === $theirs, "$damage: another writer was overwritten");
+}
+
+// A lock that is refused for good, with an intact and with a lost position:
+// nothing moves, that is noted, and it resumes once the lock is granted.
+foreach (['intact' => null] + $damages as $damage => $break) {
+    $db = $begin;
+    $memory = $latest = [];
+    $feed = $history + [6 => $single(6, 'Einzeln')];
+    if ($break) $break();
+    $broken = $db;
+    $lockFile = 'refused://lock';
+    $scheduled = false;
+    $drain();
+    $noted = $db[WriterLock::FAILING] ?? null;
+    unset($db[WriterLock::FAILING]);
+    checkRecovery($noted !== null && $db === $broken && $scheduled, "$damage: a refused lock must be noted and change nothing");
+    $lockFile = null;
+    $db[WriterLock::FAILING] = $noted;
+    $drain();
+    checkRecovery($read() === $expect(['Einzeln' => 6] + $start) && !isset($db[WriterLock::FAILING]), "$damage: no progress once the lock is granted");
 }
 
 // The repair fails, but the service would answer: the feed is never read from

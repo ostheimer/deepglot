@@ -32,6 +32,7 @@ if (!function_exists('wp_unslash')) {
 }
 
 require_once dirname(__DIR__) . '/includes/Support/RequestInput.php';
+require_once dirname(__DIR__) . '/includes/Support/WriterLock.php';
 
 // This file is prepended and also runs as one of the tests.
 if (!trait_exists('DeepglotInsertStatements', false)) {

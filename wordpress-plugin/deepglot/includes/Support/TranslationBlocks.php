@@ -281,10 +281,9 @@ final class TranslationBlocks
     /** Serialize every local writer, including regular edits after the refresh lease expired. */
     public static function withWriter(callable $apply): bool
     {
-        $writer = fopen(__FILE__, 'rb');
+        $writer = WriterLock::acquire();
         if (!$writer) return false;
         try {
-            if (!flock($writer, LOCK_EX | LOCK_NB)) return false;
             $prior = get_option(self::CURSOR, []);
             // A request may have started before the first position existed. Lost since then, it is no new beginning.
             return is_array($prior) && self::matchesStorage($prior) && !self::awaitsRepair($prior)
@@ -355,11 +354,10 @@ final class TranslationBlocks
         $intact = is_array($record);
         // A stale object cache would make every writer give up.
         if ($intact && get_option(self::CURSOR, []) !== $record) TranslationCache::forgetCursor();
-        $writer = fopen(__FILE__, 'rb');
+        // Also a visitor whose page is being stored holds this lock.
+        $writer = WriterLock::acquire();
         if (!$writer) return $intact;
         try {
-            // Also a visitor whose page is being stored holds this lock.
-            if (!flock($writer, LOCK_EX | LOCK_NB)) return $intact;
             $raw = self::raw(self::CURSOR);
             // WordPress reports an empty value like a missing row.
             if ($raw === null && method_exists($wpdb, 'get_row')
@@ -553,7 +551,7 @@ final class TranslationBlocks
         add_filter('do_rocket_generate_caching_files', static function ($allow) use ($record) {
             static $reader = null;
             if (!$allow || $reader) return $allow;
-            $handle = fopen(__FILE__, 'rb');
+            $handle = WriterLock::open();
             if (!$handle || !flock($handle, LOCK_SH | LOCK_NB)) return false;
             if (!self::storable($record)) {
                 fclose($handle);
