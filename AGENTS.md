@@ -7,27 +7,30 @@ its main client. Setup and product documentation are in `README.md`; operations 
 ## Program for this project
 
 Claude Code and Codex both work on this project, independently and at the same time, on different
-issues. (Owner's decision, 2026-12-28; replaces the Codex-only assignment of 2026-12-09)
+issues. (Owner's decision, 2026-12-28; replaces the Codex-only assignment of 2026-12-09. Claude Code
+lead moved on 2027-01-02.)
 
-- **One lead:** the PM in Claude Code (chat "PM deepglot" on the owner's Mac) decides priorities and
-  resolves conflicts. Codex has its own PM (chat "PM deepglot" in Codex), who runs the Codex work
-  independently. If a Claude Code project with its own coordinator is set up for Deepglot, the
-  coordinator becomes the lead. The lead moves only when this section is updated; from then on the
-  Mac chat is no longer PM. There are never two leads.
+- **One lead:** the coordinator of the Claude Code project "Deepglot" decides priorities and resolves
+  conflicts. The chat "PM deepglot" on the owner's Mac is no longer PM. Codex has its own PM (chat
+  "PM deepglot" in Codex), who runs the Codex work independently. The lead moves only when this
+  section is updated. There are never two leads.
 - **One program per issue:** set `bearbeitung:claude` or `bearbeitung:codex` on the issue before
   starting. Never start on an issue that carries the other label. Without a label an issue belongs to
   the lead; the Codex PM may claim it by setting `bearbeitung:codex` first. Read the issue again after
   setting the label: if both labels are there or work is already announced, stop and let the lead
   decide. Remove the label when done.
-- **Coordination** between the two PMs goes through the GitHub issue or directly from chat to chat.
+- **Coordination** between the lead and the Codex PM goes through the GitHub issue.
   Decisions and evidence always go into the issue. Each work chat uses its own worktree.
 - **Writes to production or customer systems:** only one chat at a time, across both programs. Announce
   the access in the issue, then check the other labelled issues. If an announced access is still open
   there, wait. Record the end in the issue.
 - **Mac or cloud:** production, database and schema changes, plugin releases, websites and credentials
   are handled on the owner's Mac only. Cloud sessions take work that can be fully tested inside this
-  repository. Every merge to `main` deploys production, so cloud sessions open pull requests and only
-  the lead merges them.
+  repository. The lead assigns Mac-only work in a GitHub issue to a Claude Code chat on the Mac.
+  Every merge to `main` deploys production, so cloud sessions open pull requests and only the lead
+  merges them, itself or through a session it instructs. The same applies to pull requests from Claude
+  Code chats on the Mac. Before merging, the lead checks the labelled issues for an announced
+  production access that is still open, and waits if there is one.
 - Overlaps with other projects are coordinated through a GitHub issue.
 
 ## Stack
