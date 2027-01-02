@@ -33,28 +33,18 @@ final class WriterLock
         return self::openFile($file === '' ? '' : $file . '-chain', 'TranslationChain.php');
     }
 
-    /** @return resource|false */
-    private static function openFile(string $file, string $fallback)
-    {
-        if ($file !== '') {
-            // Another system user may have created it. A local disk then locks it read-only too.
-            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A folder without write access is expected.
-            $handle = @fopen($file, 'c+b') ?: @fopen($file, 'rb');
-            if ($handle) return $handle;
-        }
-        return fopen(__DIR__ . '/' . $fallback, 'rb');
-    }
-
     /** The exclusive lock without waiting. Release it with fclose(). @return resource|null */
     public static function acquire()
     {
         $handle = self::open();
-        if ($handle && flock($handle, LOCK_EX | LOCK_NB)) {
+        $busy = 0;
+        if ($handle && flock($handle, LOCK_EX | LOCK_NB, $busy)) {
             if (get_option(self::FAILING, null) !== null) delete_option(self::FAILING);
             return $handle;
         }
         if ($handle) fclose($handle);
-        self::noteFailure();
+        // Another holder is normal operation. Only a refusal is a fault.
+        if (!$busy) self::noteFailure();
         return null;
     }
 
@@ -77,6 +67,54 @@ final class WriterLock
         }
     }
 
+    /** @return resource|false */
+    private static function openFile(string $file, string $fallback)
+    {
+        if ($file !== '') {
+            $handle = self::openShared($file);
+            if ($handle) return $handle;
+            // Others lock this file. Locking another one would let two writers in.
+            clearstatcache(true, $file);
+            if (file_exists($file)) return false;
+        }
+        return fopen(__DIR__ . '/' . $fallback, 'rb');
+    }
+
+    /** Writable if possible, and readable for every other system user. @return resource|false */
+    private static function openShared(string $file)
+    {
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A folder without write access is expected.
+        $handle = @fopen($file, 'c+b');
+        if ($handle) {
+            clearstatcache(true, $file);
+            // A strict umask, for example on the command line, would shut out the web server.
+            // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged, WordPress.WP.AlternativeFunctions.file_system_operations_chmod -- Only the owner may, others already can read.
+            if (file_exists($file) && (fileperms($file) & 0644) !== 0644) @chmod($file, 0644);
+            return $handle;
+        }
+        // A local disk also locks a file that is open for reading only.
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- See above.
+        return @fopen($file, 'rb');
+    }
+
+    /**
+     * Some mounted folders refuse every lock. Then the plugin file serves as
+     * before. A separate file is probed, so that no held lock is touched, and
+     * only a writable one decides: every request has to come to the same answer.
+     */
+    private static function refusesLocks(string $file): bool
+    {
+        static $answers = [];
+        if (isset($answers[$file])) return $answers[$file];
+        // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- See openShared().
+        $probe = @fopen($file . '-probe', 'c+b');
+        if (!$probe) return false;
+        $busy = 0;
+        $refused = !flock($probe, LOCK_EX | LOCK_NB, $busy) && !$busy;
+        fclose($probe);
+        return $answers[$file] = $refused;
+    }
+
     private static function file(): string
     {
         $file = '';
@@ -88,6 +126,7 @@ final class WriterLock
                 $file = rtrim($directory, '/\\') . '/' . self::FILE;
             }
         }
-        return (string) (function_exists('apply_filters') ? apply_filters('deepglot_writer_lock_file', $file) : $file);
+        if (function_exists('apply_filters')) $file = (string) apply_filters('deepglot_writer_lock_file', $file);
+        return $file !== '' && self::refusesLocks($file) ? '' : $file;
     }
 }

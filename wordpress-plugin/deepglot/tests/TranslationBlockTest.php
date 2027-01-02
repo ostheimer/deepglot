@@ -26,7 +26,6 @@ function set_transient($key, $value, $ttl) {
     return true;
 }
 function delete_transient($key) { unset($GLOBALS['values'][$key]); return true; }
-function delete_option($key) { unset($GLOBALS['opts'][$key]); return true; }
 function apply_filters($hook, $value) { return $value; }
 function untrailingslashit($value) { return rtrim($value, '/'); }
 function do_action($hook, $url = null) {

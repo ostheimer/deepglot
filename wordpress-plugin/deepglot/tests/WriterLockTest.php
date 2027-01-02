@@ -26,11 +26,21 @@ final class NfsLikeFile
 {
     public $context;
     public static bool $refuseAll = false;
+    public static bool $refuseFolder = false;
+    public static bool $unopenable = false;
     private bool $writable = false;
-    public function stream_open($path, $mode): bool { $this->writable = strpbrk($mode, '+wacx') !== false; return true; }
+    private bool $probe = false;
+    public function stream_open($path, $mode): bool
+    {
+        $this->writable = strpbrk($mode, '+wacx') !== false;
+        $this->probe = str_ends_with($path, '-probe');
+        return !self::$unopenable || $this->probe;
+    }
+    public function url_stat($path, $flags) { return ['mode' => 0100644]; }
     public function stream_lock($operation): bool
     {
-        return !(($operation & ~LOCK_NB) === LOCK_EX && (!$this->writable || self::$refuseAll));
+        if (self::$refuseFolder) return false;
+        return !(($operation & ~LOCK_NB) === LOCK_EX && (!$this->writable || (self::$refuseAll && !$this->probe)));
     }
     public function stream_close(): void {}
 }
@@ -50,6 +60,7 @@ checkLock(is_file($uploads . '/deepglot-writer.lock'), 'The lock must use its ow
 $other = WriterLock::open();
 flock($other, LOCK_EX);
 checkLock(!TranslationBlocks::withWriter($apply) && $ran === 1, 'A held lock must refuse the writer');
+checkLock(!isset($opts[WriterLock::FAILING]), 'A busy lock is not a fault');
 fclose($other);
 checkLock(TranslationBlocks::withWriter($apply) && $ran === 2, 'A released lock must admit the writer again');
 checkLock(!isset($opts[WriterLock::FAILING]), 'A success must clear the recorded refusal');
@@ -88,13 +99,49 @@ checkLock(TranslationBlocks::withWriter($apply) && $ran === 4 && WriterLock::blo
 checkLock($notice() === '', 'The notice must go away with the fault');
 
 // Offloaded uploads and a missing folder function fall back to the plugin file.
+$nameOf = static function (): string {
+    $handle = WriterLock::open();
+    $name = (string) stream_get_meta_data($handle)['uri'];
+    fclose($handle);
+    return $name;
+};
+
+// A folder that refuses every lock: the plugin file serves as before, for every holder.
+NfsLikeFile::$refuseFolder = true;
+$lockFile = 'nfslike://folder';
+checkLock(str_ends_with($nameOf(), 'TranslationBlocks.php'), 'A refusing folder must not be used');
+checkLock(TranslationBlocks::withWriter($apply) && $ran === 5 && !isset($opts[WriterLock::FAILING]),
+    'The writer must work as before');
+$probe = WriterLock::openForChainProbe();
+checkLock(str_ends_with((string) stream_get_meta_data($probe)['uri'], 'TranslationChain.php'), 'Chain fallback expected');
+fclose($probe);
+NfsLikeFile::$refuseFolder = false;
+
+// A lock file that others use but this user cannot open: no other file instead.
+$lockFile = 'nfslike://foreign';
+NfsLikeFile::$unopenable = true;
+$level = error_reporting(E_ALL & ~E_WARNING);
+checkLock(WriterLock::open() === false && !TranslationBlocks::withWriter($apply) && $ran === 5,
+    'An unreadable lock file must not be bypassed');
+error_reporting($level);
+checkLock(isset($opts[WriterLock::FAILING]), 'That is a fault');
+NfsLikeFile::$unopenable = false;
+checkLock(TranslationBlocks::withWriter($apply) && $ran === 6, 'Usable again');
+
+// A strict umask must not shut out another system user.
+$lockFile = $folder . '/strict.lock';
+$umask = umask(0077);
+fclose(WriterLock::open());
+umask($umask);
+clearstatcache();
+checkLock((fileperms($lockFile) & 0777) === 0644, 'The lock file must stay readable');
+
 $lockFile = null;
 $uploads = 's3://bucket/uploads';
 $handle = WriterLock::open();
 checkLock(str_ends_with((string) stream_get_meta_data($handle)['uri'], 'TranslationBlocks.php'), 'Fallback expected');
 fclose($handle);
 
-unlink($folder . '/deepglot-writer.lock');
-unlink($folder . '/deepglot-writer.lock-chain');
+array_map('unlink', glob($folder . '/*'));
 rmdir($folder);
 echo "WriterLockTest: OK\n";

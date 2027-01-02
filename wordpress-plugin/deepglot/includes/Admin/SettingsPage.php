@@ -193,7 +193,8 @@ class SettingsPage
             return;
         }
 
-        $when = wp_date((string) get_option('date_format') . ', ' . (string) get_option('time_format'), $since);
+        // A fixed 24 hour time: translations may add their word for "o'clock".
+        $when = wp_date((string) get_option('date_format') . ', H:i', $since);
         ?>
         <div class="notice notice-error">
             <p>

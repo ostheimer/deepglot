@@ -951,4 +951,4 @@ msgstr "Deepglot: Geänderte Übersetzungen werden nicht übernommen."
 #. translators: %s: date and time of the first refusal
 #: includes/Admin/SettingsPage.php
 msgid "Since %s, your server has been refusing the file lock that Deepglot needs for this. Visitors still see the previous texts. Ask your web host to allow file locks in the uploads folder."
-msgstr "Seit %s verweigert dein Server die Dateisperre, die Deepglot dafür braucht. Besucher sehen weiter die bisherigen Texte. Bitte deinen Webhoster, Dateisperren im Upload-Ordner zu erlauben."
+msgstr "Seit %s Uhr, verweigert dein Server die Dateisperre, die Deepglot dafür braucht. Besucher sehen weiter die bisherigen Texte. Bitte deinen Webhoster, Dateisperren im Upload-Ordner zu erlauben."
