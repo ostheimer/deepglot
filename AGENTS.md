@@ -28,7 +28,9 @@ lead moved on 2027-01-02.)
   are handled on the owner's Mac only. Cloud sessions take work that can be fully tested inside this
   repository. The lead assigns Mac-only work in a GitHub issue to a Claude Code chat on the Mac.
   Every merge to `main` deploys production, so cloud sessions open pull requests and only the lead
-  merges them, itself or through a session it instructs.
+  merges them, itself or through a session it instructs. The same applies to pull requests from Claude
+  Code chats on the Mac. Before merging, the lead checks the labelled issues for an announced
+  production access that is still open, and waits if there is one.
 - Overlaps with other projects are coordinated through a GitHub issue.
 
 ## Stack
