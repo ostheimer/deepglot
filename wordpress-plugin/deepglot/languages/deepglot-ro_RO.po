@@ -943,3 +943,12 @@ msgstr "Switcher instanță"
 #: assets/js/block-switcher.js:52
 msgid "Find the ID under Settings → Deepglot → Language switcher."
 msgstr "Puteți găsi ID-ul în Setări → Deepglot → Comutator de limbă."
+
+#: includes/Admin/SettingsPage.php
+msgid "Deepglot: Changed translations are not being applied."
+msgstr "Deepglot: traducerile modificate nu sunt aplicate."
+
+#. translators: %s: date and time of the first refusal
+#: includes/Admin/SettingsPage.php
+msgid "Since %s, your server has been refusing the file lock that Deepglot needs for this. Visitors still see the previous texts. Ask your web host to allow file locks in the uploads folder."
+msgstr "Din %s, serverul tău refuză blocarea de fișier de care Deepglot are nevoie pentru aceasta. Vizitatorii văd în continuare textele anterioare. Cere furnizorului de găzduire să permită blocarea fișierelor în dosarul de încărcări."

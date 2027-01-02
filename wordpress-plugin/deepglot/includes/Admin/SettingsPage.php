@@ -7,6 +7,7 @@ use Deepglot\Config\Options;
 use Deepglot\Config\SwitcherTemplates;
 use Deepglot\Support\RequestInput;
 use Deepglot\Support\UrlTranslationSync;
+use Deepglot\Support\WriterLock;
 
 /**
  * Admin settings page with guided onboarding wizard.
@@ -34,6 +35,7 @@ class SettingsPage
         add_action('admin_enqueue_scripts', [$this, 'enqueueStyles']);
         add_action('admin_notices', [$this, 'maybeRenderQuotaNotice']);
         add_action('admin_notices', [$this, 'maybeRenderInvalidApiKeyNotice']);
+        add_action('admin_notices', [$this, 'maybeRenderBlockedLockNotice']);
 
         if ($this->urlSync !== null) {
             add_action('admin_post_deepglot_url_sync_preview', [$this, 'handleUrlSyncPreview']);
@@ -176,6 +178,30 @@ class SettingsPage
                 <a href="<?php echo esc_url($settingsUrl); ?>" target="_blank" rel="noopener noreferrer">
                     <?php esc_html_e('Check API key in the Deepglot dashboard', 'deepglot'); ?>
                 </a>
+            </p>
+        </div>
+        <?php
+    }
+
+    /**
+     * Without the writer lock, changed translations never reach the site and
+     * nothing else would say so (#476). The next granted lock clears it.
+     */
+    public function maybeRenderBlockedLockNotice(): void
+    {
+        if (!current_user_can('manage_options') || ($since = WriterLock::blockedSince()) === null) {
+            return;
+        }
+
+        $when = wp_date((string) get_option('date_format') . ', ' . (string) get_option('time_format'), $since);
+        ?>
+        <div class="notice notice-error">
+            <p>
+                <strong><?php esc_html_e('Deepglot: Changed translations are not being applied.', 'deepglot'); ?></strong>
+                <?php
+                /* translators: %s: date and time of the first refusal */
+                echo esc_html(sprintf(__('Since %s, your server has been refusing the file lock that Deepglot needs for this. Visitors still see the previous texts. Ask your web host to allow file locks in the uploads folder.', 'deepglot'), $when));
+                ?>
             </p>
         </div>
         <?php

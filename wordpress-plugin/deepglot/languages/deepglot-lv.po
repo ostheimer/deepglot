@@ -943,3 +943,12 @@ msgstr "Switcher gadījumu"
 #: assets/js/block-switcher.js:52
 msgid "Find the ID under Settings → Deepglot → Language switcher."
 msgstr "ID varat atrast sadaļā Iestatījumi → Deepglot → Valodas pārslēdzējs."
+
+#: includes/Admin/SettingsPage.php
+msgid "Deepglot: Changed translations are not being applied."
+msgstr "Deepglot: mainītie tulkojumi netiek piemēroti."
+
+#. translators: %s: date and time of the first refusal
+#: includes/Admin/SettingsPage.php
+msgid "Since %s, your server has been refusing the file lock that Deepglot needs for this. Visitors still see the previous texts. Ask your web host to allow file locks in the uploads folder."
+msgstr "Kopš %s jūsu serveris atsaka faila bloķēšanu, kas Deepglot tam ir nepieciešama. Apmeklētāji joprojām redz iepriekšējos tekstus. Lūdziet mitināšanas pakalpojuma sniedzējam atļaut failu bloķēšanu augšupielāžu mapē."

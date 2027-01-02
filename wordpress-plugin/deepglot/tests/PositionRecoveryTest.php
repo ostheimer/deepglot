@@ -4,6 +4,7 @@
 use Deepglot\Api\Client;
 use Deepglot\Config\Options;
 use Deepglot\Support\TranslationBlocks;
+use Deepglot\Support\WriterLock;
 use Deepglot\Support\TranslationCache;
 use Deepglot\Support\TranslationEditions;
 use Deepglot\Sync\SettingsSync;
@@ -320,6 +321,8 @@ foreach ($damages as $damage => $break) {
     $other = fopen((new ReflectionClass(TranslationBlocks::class))->getFileName(), 'rb');
     flock($other, LOCK_EX);
     $drain();
+    // Only the refused lock itself is noted.
+    unset($db[WriterLock::FAILING]);
     checkRecovery($db === $broken && $scheduled, "$damage: a running writer was disturbed, or no new run is planned");
     fclose($other);
     $drain();

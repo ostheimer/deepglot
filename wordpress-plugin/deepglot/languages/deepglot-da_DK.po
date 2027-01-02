@@ -943,3 +943,12 @@ msgstr "Switcher forekomst"
 #: assets/js/block-switcher.js:52
 msgid "Find the ID under Settings → Deepglot → Language switcher."
 msgstr "Du kan finde ID'et under Indstillinger → Deepglot → Sprogskifter."
+
+#: includes/Admin/SettingsPage.php
+msgid "Deepglot: Changed translations are not being applied."
+msgstr "Deepglot: Ændrede oversættelser bliver ikke taget i brug."
+
+#. translators: %s: date and time of the first refusal
+#: includes/Admin/SettingsPage.php
+msgid "Since %s, your server has been refusing the file lock that Deepglot needs for this. Visitors still see the previous texts. Ask your web host to allow file locks in the uploads folder."
+msgstr "Siden %s har din server afvist den fillås, som Deepglot skal bruge til dette. Besøgende ser stadig de tidligere tekster. Bed dit webhotel om at tillade fillåse i uploadmappen."
