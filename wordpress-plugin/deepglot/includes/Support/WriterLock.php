@@ -6,9 +6,12 @@ namespace Deepglot\Support;
  * The file lock that serializes writers and keeps page storage away from a
  * running switch.
  *
- * NFS grants an exclusive lock only on a file opened for writing, so the lock
+ * NFS grants an exclusive lock only on a file opened for writing, so each lock
  * has its own file in the uploads folder. A plugin file is often read-only for
  * the web server and is only the last resort.
+ *
+ * Chain probes lock separately: a request that holds the shared lock for page
+ * storage would otherwise wait for itself.
  */
 final class WriterLock
 {
@@ -20,14 +23,26 @@ final class WriterLock
     /** Every holder must use this, or two of them would lock different files. @return resource|false */
     public static function open()
     {
+        return self::openFile(self::file(), 'TranslationBlocks.php');
+    }
+
+    /** @return resource|false */
+    public static function openForChainProbe()
+    {
         $file = self::file();
+        return self::openFile($file === '' ? '' : $file . '-chain', 'TranslationChain.php');
+    }
+
+    /** @return resource|false */
+    private static function openFile(string $file, string $fallback)
+    {
         if ($file !== '') {
             // Another system user may have created it. A local disk then locks it read-only too.
             // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- A folder without write access is expected.
             $handle = @fopen($file, 'c+b') ?: @fopen($file, 'rb');
             if ($handle) return $handle;
         }
-        return fopen(__DIR__ . '/TranslationBlocks.php', 'rb');
+        return fopen(__DIR__ . '/' . $fallback, 'rb');
     }
 
     /** The exclusive lock without waiting. Release it with fclose(). @return resource|null */

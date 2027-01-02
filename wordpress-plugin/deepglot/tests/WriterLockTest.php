@@ -54,6 +54,14 @@ fclose($other);
 checkLock(TranslationBlocks::withWriter($apply) && $ran === 2, 'A released lock must admit the writer again');
 checkLock(!isset($opts[WriterLock::FAILING]), 'A success must clear the recorded refusal');
 
+// A request that holds the shared lock for page storage can still write its chain probe.
+$reader = WriterLock::open();
+flock($reader, LOCK_SH);
+$probe = WriterLock::openForChainProbe();
+checkLock(flock($probe, LOCK_EX | LOCK_NB), 'The chain probe must not wait for the page storage lock');
+fclose($probe);
+fclose($reader);
+
 // NFS: granted, because the file is opened for writing.
 $lockFile = 'nfslike://lock';
 checkLock(TranslationBlocks::withWriter($apply) && $ran === 3, 'NFS must grant the lock');
@@ -87,5 +95,6 @@ checkLock(str_ends_with((string) stream_get_meta_data($handle)['uri'], 'Translat
 fclose($handle);
 
 unlink($folder . '/deepglot-writer.lock');
+unlink($folder . '/deepglot-writer.lock-chain');
 rmdir($folder);
 echo "WriterLockTest: OK\n";
